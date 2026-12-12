@@ -37,12 +37,12 @@
 |---|---|---|
 | 原子落盘与文件锁 | `std/fs` (`fs::sync`, `fs::try_lock`, `fs::open_append`, `fs::seek`, `fs::rename`, `fs::create_new`) | POSIX `flock` + Windows `LockFileEx` 已内置 |
 | 子进程与进程组回收 | `std/proc` (`SpawnOptions { new_process_group, kill_group_on_reap, clear_env, env_set }`, `pid_signal`, `pid_terminate`, `pid_wait_exit`) | 天然支持 `shell.run` 独立进程组与取消杀整组 |
-| 可中断 HTTPS/SSE/WS 与 Unix Socket | `std/dial` + `std/tls` (`TlsWaker` + `tls_waker_wake`) + `std/net` + `pion-packages/{http1,sse,websocket,url}` | `std/fetch::send_stream` 尚无跨线程 cancel waker 且不支持 `unix://`；因此在 `agent_net` 中用约 300 行代码直接基于 `std/tls` (`TlsWaker`) + `http1` + `sse` + `websocket` + `std/fetch/proxy` 逻辑实现**毫秒级可取消流式客户端 + Unix Socket MCP 传输** |
+| 可中断 HTTPS/SSE/WS 与 Unix Socket | `std/dial` + `std/tls` (`TlsWaker` + `tls_waker_wake`) + `std/net` + `pion-packages/{http1,sse,websocket,url}` | `std/fetch::send_stream` 尚无跨线程 cancel waker 且不支持 `unix://`；因此在 `agent_model` 中直接基于 `std/tls` (`TlsWaker`) + `http1` + `sse` + `websocket` + `std/fetch/proxy` 逻辑实现**毫秒级可取消流式客户端 + Unix Socket MCP 传输** |
 | 段压缩 | `pion-packages/zstd` (`compress_with_level`, `compress_with_checksum`, `decompress`, level `0..=9`) | 采用 **RFC 8878 多独立帧 `.jsonl.zst`**（每帧 1 MiB 未压缩数据，level 9 + xxHash64 校验），标准 `zstd -d` 100% 兼容，同时将压缩/解压峰值内存压在 `< 16 MiB` 内 |
 | 编解码与检索 | `pion-packages/{json,uuid,crypto,base64,glob,regex}` | 含 ULID（`uuid`）、SHA-256（`crypto`）、`.gitignore` 语义（`glob`） |
 
 ### 2.2 仓库与包分层（`[EMBED-01]`）
-建议新建独立仓库 `AFK-surf/agent-runtime`（与 `AFK-surf/monoid` 解耦，保持 3 分钟内独立极速 CI，且核心库可复用到 Open Loop 等其他项目），内部严格分为 5 个包：
+建议新建独立仓库 `AFK-surf/agent-runtime`（与 `AFK-surf/monoid` 解耦，保持 3 分钟内独立极速 CI，且核心库可复用到 Open Loop 等其他项目），内部严格分为 7 个包：
 
 ```text
 AFK-surf/agent-runtime/
@@ -119,11 +119,12 @@ AFK-surf/agent-runtime/
 
 ### 3.3 崩溃重启防双跑契约（`[HOST-02]`、`[PERSIST-03]`）
 Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜绝「两边各自续跑导致同一指令执行两次」：
-1. **带水位的幂等投递**：Station 每次 `prompt` 或 `steer` 必带 `(input_id, request_id, content_hash)`；Runtime 在 `SessionState` 中仅保留**最近一条** `last_input_receipt { request_id, content_hash, input_id }`（对齐 Zork `PERSIST-03`）。同 ID 同内容的紧邻重试直接 ACK，同 ID 异内容拒绝，新输入覆盖旧回执。
+1. **带水位的幂等投递**：Station 每次 `prompt` 或 `steer` 必带 `(input_id, request_id, content_hash)`；Runtime 在 `SessionState` 中仅保留**最近一条** `last_input_receipt { request_id, content_hash, input_id }`（对齐 Zork `PERSIST-03`）。其中 `content_hash` 是原始 `text` UTF-8 字节的 SHA-256 小写十六进制。三项完全一致的紧邻重试直接 ACK，拒绝水位回退、同 ID 异内容与请求身份冲突，新输入覆盖旧回执。只有 `StepStarted.input_ids` 消费输入，`TurnFinished` 即使失败或取消也保留未消费的插话。空闲时以相同三元组重投尚未消费的最后一条输入作为 `prompt`，只写 `TurnStarted` 并返回 `{accepted:true, duplicate:true}`。已消费的重复输入不启动回合。
 2. **热交接（仅 Station 重启，runner 存活）**：`stillfail-runner` 持续保活 `agent-runtime` 进程并缓存未确认行；新 Station 接管后从上次确认字节偏移续读 stdout，无需重发 `prompt`，正在跑的模型流和长 `shell.run` 零中断。
-3. **冷恢复（Runtime 自身崩溃或整机重启）**：新 Station 以原 `session_id` 拉起新 `agent-runtime` 进程并发送 `open { resume: session_id, recover_only: true }`：
+3. **冷恢复（Runtime 自身崩溃或整机重启）**：新 Station 以原 `session_id` 拉起新 `agent-runtime` 进程并发送 `open { session_id, recover_only: true }`：
+   - 冷恢复无需提供有效的 `execution`，不执行 MCP 发现，不写 `ConfigUpdated`。成功 `retune` 前拒绝 `prompt`、`steer` 和 `compact`。
    - Runtime 执行恢复折叠：把未完成的 `active_step` 结算为 `StepInterrupted(Recovery)`，把所有无结果的 `pending_tools` 结算为 `ToolResult(Interrupted, "执行被中断，实际结果未知")` 并落盘；若当时有 `active_turn`，将 turn 结为 `Cancelled/Interrupted` 并向 Station 返回结构化恢复摘要；
-   - **硬规则**：冷恢复阶段 Runtime **绝不自主发起新模型请求或重跑任何工具**。由 Monoid Station 按既有 `adopt_turn.pion` 策略标记为中断待人确认，或在新用户输入到来时显式发下一次 `prompt`。
+   - **硬规则**：冷恢复阶段 Runtime **绝不自主发起新模型请求或重跑任何工具**。由 Monoid Station 按既有 `adopt_turn.pion` 策略标记为中断待人确认，或在成功调参且收到新用户输入后显式发下一次 `prompt`。
 
 ---
 
@@ -168,6 +169,11 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 | | `RuntimeFault` | `fingerprint`, `stage`, `message`, `occurred_at_ms` |
 | | `Snapshot` | `state_schema_version`, `state`（派生加速快照，不进入 history/SSE） |
 
+每次真实模型请求分配唯一 `call_id`，成功与失败均使用同一计量结构 `Usage`，包括独立摘要与交接请求。身份字段为 `call_id: String`、`model: String`、`purpose: conversation | compaction | handoff`。以下计数与毫秒时间均用 `Int64`。
+- `at_ms` 为完成时间，`gen_ms` 为生成耗时。
+- `input_tokens` 是含缓存读取与写入的总输入，`cached_input_tokens` 仅计读取，`cache_write_tokens` 包含 5 分钟与 1 小时写入，`cache_write_long_tokens` 仅为其中的 1 小时写入。
+- `output_tokens` 已包含 `reasoning_tokens`。可选 `context_window` 表示上下文窗口，`context_tokens` 表示主对话占用，独立摘要不更新主锚点。
+
 ### 4.3 单一规范载荷与多模态图片（`[TOOL-13]`）
 - `ToolResult.data` 是工具文本与结构化数据的**唯一规范 JSON 载荷**（失败原因在 `data.error`），不得另存平行展示文本；Provider 与 UI 文案均由投影层从 `data` 派生。
 - 大输出（超过阈值如 32 KiB，或 `shell.run` 持续输出）直写会话 `artifacts/live-<invocation-id>.log` 并先 flush 再落盘 `ToolResult`，Event 仅存有界头尾预览 + 文件路径；`fold` 绝不读外部文件，文件事后被删不影响重放。
@@ -175,8 +181,9 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 
 ### 4.4 Segment 切分、多帧 Zstd 压缩与 `SessionQuery`（`[SEGMENT-01]`..`[QUERY-02]`）
 - 活动段始终为未压缩 `<first-event-id>.jsonl`；超过阈值（默认 **32 MiB**）仅标记「允许切段」，等到下一个 `Snapshot` 事件边界时才封存旧段并以该 `Snapshot` 作为新段首条事件。
+- 新建段文件及原子改名后同步父目录，Windows 和明确不支持目录同步的平台跳过此步骤。
 - 后台压缩封存段前，先从尾部反向扫描定位并剔除不完整尾行/半截批次，再把确定保留的原始字节前缀以 **1 MiB 独立帧**流式编码为标准 RFC 8878 `.jsonl.zst`（level 9 + checksum），写入临时文件 `fs::sync` 后原子 `rename`，最后删除旧 `.jsonl`。不阻塞新写入，峰值内存 `< 16 MiB`。
-- **`SessionQuery` 统一只读模块**：
+- **`SessionQuery` 统一只读模块**（由可链接包 `agent_store` 和 `inspect` 共享，冷态和写者在场时均不获取写锁）：
   - 正常恢复：从最新 `.jsonl` 尾部反向流式读取 commit，遇到首个可用 `Snapshot` 即停止并正向 fold 暂存后缀（无需读旧 `.zst` 段）；
   - `before(cursor, limit)` / `after(cursor, limit)`：按文件名首 `event_id` 二分定位 segment，在段内正向扫描配合 `O(limit)` 环形 buffer，跨段向前凑满即停；仅对进入最终窗口的行做完整反序列化。
 
@@ -190,7 +197,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 - 当前代次：`generation`（仅当前 generation 的已发送/待发送条目与 carried tools，**不存历史 generation**）
 - 收件与去重：`unconsumed_inputs`, `last_input_receipt`（仅最后 1 条）
 - 执行态：`active_turn`, `active_step`, `auto_wait`, `wait_deadline`, `last_turn_outcome`, `last_step_failure`, `consecutive_faults`
-- 工具态：`pending_tools`（当前未完成或未投递结果的调用）, `known_tools: Map[String, ToolVersion]`, `tool_states: Map[String, Json]`（仅定义了 fold 的有状态工具）, `pending_notices`
+- 工具态：`pending_tools`（当前未完成或未投递结果的调用）, `known_tools` 与 `announced_tools`（分别记录已读版本与已通告版本）, `tool_states: Map[String, Json]`（仅定义了 fold 的有状态工具）, `pending_notices`
 - 预算与统计：`token_anchor`, `cumulative_usage`, `overview`
 
 **严格禁止写入 `SessionState` 或 `Snapshot`**：`seen_events` 历史去重集合、无限增长的已结算工具表、全历史 generation。
@@ -203,8 +210,8 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 3. `active_turn.cancel_requested` → `FinishTurn(Cancelled)`
 4. `auto_wait != None` → 若整批完成 / 有新唤醒输入 / `now_ms >= deadline_ms` 则 `EndAutoWait(reason)`，否则 `Park(until=deadline_ms)`
 5. `active_turn != None` 且存在 `consecutive_provider_failures > 0`：
-   - 若 `status_code == 400` → `FinishTurn(Failed)`（`[RETRY-02]` 永不盲重试）
    - 若 `failure_reason == Context` → compaction 先尝试独立摘要 `StartStep(Compaction)`，若摘要本身超限或为 handoff 则无文档降级 `ApplyContext(doc=None)`
+   - 其余 `status_code == 400` → `FinishTurn(Failed)`。上下文溢出优先匹配，压缩后必须改变请求内容，禁止原样重发（`[RETRY-02]`）。
    - 若不可重试或达重试上限（默认 10 次）→ `FinishTurn(Failed)`
    - 否则按退避计划 `Park` 后 `StartStep`
 6. 存在待消费输入或待交付工具结果或显式 `compact` 请求：
@@ -227,11 +234,12 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 ```json
 {
   "profile_id": "p_anthropic_1",
+  "execution_revision": "revision-1",
   "protocol": "anthropic_messages | openai_responses | openai_codex_responses | openai_chat_completions",
   "base_url": "https://api.anthropic.com",
   "model": "claude-opus-5-5",
   "thinking": { "mode": "effort | budget | fixed | off", "value": "high" },
-  "auth": { "kind": "api_key | bearer | key_file", "header": "x-api-key", "value": "...", "path": "..." },
+  "auth": { "kind": "none | api_key | bearer | key_file", "header": "x-api-key", "value": "...", "path": "..." },
   "headers": { "x-opencode-session": "{route}" },
   "limits": { "context_window": 200000, "max_output_tokens": 16384 },
   "capabilities": {
@@ -246,12 +254,18 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 - `auth.kind == "key_file"`：每次发请求前从 `path` 重读最新令牌（0600 文件，`O_NOFOLLOW`），天然支持 Monoid 的 Kimi 登录续期与跨站借号 `hot_reloadable` 令牌刷新，无需重启进程。
 - `context_window` 与 `max_output_tokens` 必须由 Station 或目录显式确定；缺失则拒绝 selection，不做猜测性全局兜底（对齐 Zork `[PROVIDER-02]`）。
 
+每个请求使用启动时的不可变配置。仅持久化 `profile_id`、`protocol`、`model`、`thinking`、`limits`、`capabilities`、`execution_revision`。认证信息、请求头、凭据路径及 MCP 令牌仅存在内存中，禁止进入事件、快照、落盘文件或状态应答。只有宿主明确配置 `none` 时允许匿名请求。可选的 `expires_at_ms` 为凭据到期时间。宿主提前展开 `headers`，Runtime 按原值发送。认证头名按大小写无关规则去重，已有 `Bearer ` 前缀时不得重复添加。`limits.read_timeout_ms` 默认 300000 毫秒，适用于 TCP 与 TLS 流读取。`base_url` 为协议根地址，按协议追加 `/v1/messages`、`/responses`、`/chat/completions`，已有端点不重复追加（Anthropic 识别 `/messages` 后缀）。
+
+`retune` 指明 `reason`。仅续期 `credential_refresh` 保持 Token Anchor 与当前代次，换模型或账号 `model_change` 使旧锚点失效。新会话的 `config_revision` 为 1。异步 `retune` 在 `ConfigUpdated` 持久化并递增版本后确认，只作用于后续请求。
+
 ### 6.2 四条首期协议适配器（`[PROVIDER-03]`、`[PROVIDER-04]`）
 所有适配器归一化为统一中性流式事件：`MessageStart` / `TextDelta` / `ReasoningDelta` / `ReasoningEncrypted` / `ToolCallStart` / `ToolCallArgsDelta` / `UsageSnapshot` / `Finished(reason)` / `MessageStop`：
 
+目录中的 Portato、`ollama-local`、`llama-cpp`、`lmstudio` 使用 Anthropic，手填地址 `ollama` 使用 Chat Completions，`splash` 可使用 Anthropic、Responses 或 Chat Completions。实际路由只看显式协议。
+
 1. **`anthropic_messages`**（`POST /v1/messages` + SSE）：
    - 原样保留 `thinking` block 及其 `signature` 至 `provider_context`；
-   - 自动在稳定前缀边界设置 `cache_control: {"type": "ephemeral"}`；
+   - 按可用内容设置至多三个 `cache_control: {"type": "ephemeral"}` 断点，分别位于最后的 system 块、启用工具时的 `call` 定义和从对话尾部回溯的首个有效内容块。跳过空文本、`thinking` 和 `redacted_thinking`。
    - 图片直接走 `tool_result` 内的 `image` base64 块。
 2. **`openai_responses`**（`POST /responses` + SSE）：
    - 原样保留 `reasoning` item（含 `encrypted_content`）至 `provider_context`；
@@ -259,15 +273,18 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 3. **`openai_codex_responses`**（ChatGPT Codex 订阅协议，支持 SSE 及 WebSocket beta）：
    - 遵循协议限制：不发送协议不支持的 `max_output_tokens` 字段（仅用于本地输入预算）；
    - 取消时立即关闭并丢弃未完成 response 所在连接，防止串读旧帧（对齐 Zork 生命周期规则）。
-4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama·Portato·Splash）：
+4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama·Splash）：
    - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，不按供应商名硬编码猜测；
+   - `capabilities.use_max_completion_tokens` 启用时使用 `max_completion_tokens`，否则使用 `max_tokens`。`thinking.mode == "effort"` 时将 `thinking.value` 映射到 `reasoning_effort`。
    - 图片通过紧随完整 tool-result 块的 user 消息传递（传输层适配，领域事件仍为 `ToolResult`）；
    - 带 `runtime_generated = true` 的合成调用在思考模式下按模型显式配置补兼容 reasoning 说明（只存在于 wire 请求，不写入持久记录）。
+
+仅 Anthropic 需要把缓存读和缓存写加进输入总量。OpenAI 系列的 `input_tokens` 或 `prompt_tokens` 已包含缓存，禁止重复累加。
 
 ### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
 - 传输层基于 `std/tls` `TlsWaker` 实现：收到 `cancel` 时立刻调用 `tls_waker_wake` 中断阻塞中的读操作，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
 - 错误直接输出结构化 `FailureReason`（与 Monoid `station/src/agents/runtime.ts` `FailureReason` 1:1 对齐：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
-- **重试规则**：400 一律不自动重试；401/403 立即交由 Station 处理鉴权/冷却换号；429/529/5xx/网络中断按退避重试（可配置上限，若 Station 接管多号池可设小步重试后快速回报 `rate_limit` 让 Station 换号）。
+- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。上下文长度错误优先按 §5.2 维护，其他 400 直接失败。402 或配额耗尽上报不可重试的 `rate_limit`。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由 Station 处理。限流、过载、429、529、5xx 和网络中断按上限退避重试。
 
 ---
 
@@ -278,9 +295,10 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 2. **Compaction（默认策略）**：
    - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不外发流式 delta、usage 单独记账但不更新主锚点）；
    - 保留最近 `keep_recent_tokens`（默认 `20,000`，上限为当前输入预算一半）原文，严格在完整 call/result 组之间切分，支持超长单个 turn；
-   - 移出旧前缀按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。
+   - `kept_range = [start,end)` 的右端取最后一个调用与结果全部闭合的边界。按预算从右向左寻找目标，再向右对齐闭合边界，若存在完整记录则至少移出最早一组。摘要请求发出时固定保留区间，调参不改变在途摘要的切分位置。新代只复制保留区间。未闭合尾部调用用 `runtime_generated` 摘要列出，由 `carried_tools` 结转，结果通过 `late-<id>` 的 `runtime.notice` 交付。
+   - 移出的旧前缀与排除的尾部按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。
 3. **Handoff（可选策略）**：
-   - 在当前 generation 尾部追加合成运行时通知，临时启用 `handoff` 工具收集交接文档（继承 Prompt Cache）；拒绝该 step 内其他一切工具调用。
+   - 在当前 generation 尾部追加合成运行时通知，与主对话保持字节一致的 `tools` 数组。只接受一次 `call({"tool":"handoff","action":"submit handoff","arguments":{"document":"..."}})`，文档不得为空。交接时 `start = end`，不保留原文。
 4. **统一 `ContextApplied` 与无文档降级**：
    - 原子写入 `ContextApplied` + `Snapshot`（此时若段超 32 MiB 触发切段），开启新 generation 并冻结当时未完成工具为 `carried_tools`（新 generation 不伪造旧 call/result 对，后到结果仅追加通知）；
    - 摘要/交接连续失败耗尽（默认 3 次）时，原子写 `ContextFailed` + `ContextApplied(document=None)`，**保留未消费输入、carried tools、tool_states 与 `history.list` 查阅指引**，保证会话永不死锁；
@@ -302,7 +320,7 @@ Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列
 ```
 - `action`（1–80 字，用户语言简短动词短语）直接驱动 Monoid 实时活动胶囊显示，不传给具体工具；
 - `wait`（可选，非负秒数，允许 `0`）控制本批 `auto-wait` 提前唤醒时间，不取消也不限制工具本身运行时长；
-- 每个工具独立持有 opaque `ToolVersion`：初始 generation 与交接时下发全部工具的简短初始说明并记入 `known_tools`；模型按需调 `tool.help` 获取完整说明与 TypeScript 风格参数定义（结果投递到模型请求后才更新 `known_tools`）；工具增删改时通过 `runtime.notice` 合成调用通知模型；执行前版本不匹配则拒执行并返回版本更新提示，绝不产生脏副作用。
+- 每个工具独立持有 opaque `ToolVersion`：初始 generation 与交接时下发全部工具的简短初始说明并记入 `known_tools`；模型按需调 `tool.help` 获取完整说明与 TypeScript 风格参数定义（结果投递到模型请求后才更新 `known_tools`）；`announced_tools` 与 `known_tools` 在创建及切代时均从初始目录版本初始化并写入快照。每步对照 `announced_tools` 计算增删改，通过 `runtime.notice` 通告一次并折入已通告版本。移除同时删除已读版本，改版通告不代表已读新版本。执行前版本不匹配则拒执行并返回版本更新提示，绝不产生脏副作用。
 - *(演进预留)*：因 `projection` 是纯函数，后续如基准测试发现某些前沿模型对高频核心工具原生 schema 显著提效，可在 `projection` 层低成本做 A/B 对照实测，不改动内核与事件格式。
 
 ### 8.2 内置本地工具全清单
@@ -312,7 +330,7 @@ Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列
 | `file.write` | 原子/创建写文件，返回写入字节数 |
 | `file.edit` | 唯一匹配或显式多处替换，冲突报错不盲改 |
 | `file.list` / `file.glob` / `file.grep` | 目录列举、`.gitignore` 感知路径匹配（复用 `pion-packages/glob`）、正则检索（复用 `pion-packages/regex`），结果有界截断 |
-| `shell.run` | 在独立进程组（`new_process_group: true`）执行命令，实时写入 `artifacts/live-<invocation-id>.log`，`ToolResult` 返回退出码、路径与有界 tail；配合 `wait` 天然支持后台长跑与 `tool.cancel` 杀整组 |
+| `shell.run` | 在独立进程组（`new_process_group: true`）执行命令，实时写入 `artifacts/live-<invocation-id>.log`，`ToolResult` 返回退出码、路径与有界 tail；尾部 8192 字节截断处跳过最多三个 UTF-8 续字节。取消或超时终止进程组，默认宽限 2000 毫秒 |
 | `tool.help` | 查询指定工具当前版本的详细说明与参数类型定义 |
 | `tool.cancel` | 先持久化 `ToolCancelRequested`，再通知 `ToolExecutor` 发取消信号，**等到目标真实 `ToolResult` 落盘后才返回**（明确区分已取消/提前完成/失败/未知） |
 | `wait` | 显式等待指定秒数或直到后台工具/新输入到达 |
@@ -320,12 +338,16 @@ Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列
 | `end` | 独立 CLI 模式或需显式确认结束时，确认（含 `acknowledge_outstanding`）本轮结束 |
 
 ### 8.3 Monoid Station MCP 客户端与权限硬门禁（`[MCP-01]`、`[MCP-02]`）
+- `open` 和 `retune` 分别控制 `text_only`（禁用全部工具）、`no_local_tools`（禁用本地文件与 shell 工具）、`host_isolated`（隔离上下文，保留 Station 授权工具）及 `mcp_servers: Array[{ name, unix_sock?, url?, path?, token? }]`（含主 stillfail 服务和多个托管 MCP）。显式指定 Unix 套接字时失败不得静默回退。
+- 默认连接 Station 聚合的 `/mcp` 端点。服务数组也支持 `/mcp/core`、`/mcp/x/<server>` 分拆，不在本地重复挂载第三方 MCP。
 - **双传输优先级**：
-  1. 首选 POSIX Unix Domain Socket `unix://<data>/run/mcp.sock`（复用 Monoid 现行 0600 仅 `/mcp` 端点，凭据不经 TCP 与任何代理）；
-  2. 回退 `http://127.0.0.1:<port>/mcp` + `Authorization: Bearer <mcpToken>`（Windows 或未提供 sock 时）。
+  1. 首选 POSIX Unix Domain Socket `unix://<data>/run/mcp.sock`，路径依次取显式 `path`、`url` 的路径、默认 `/mcp`。只允许上述三类路径。配置非空 token 时必须携带 `Authorization: Bearer <mcpToken>`。
+  2. 回退 `http://127.0.0.1:<port>/mcp` + `Authorization: Bearer <mcpToken>`（未提供 sock 时，强制非空 token）。
 - 协议实现 MCP `2025-11-25` Streamable HTTP（含 SSE 响应与 `tools/list` 分页），把 `stillfail` 全部工具（`chat_post`、`chat_state`、`chat_create`、`session_send`、`station_task`、`vault_*`、`job_*` 等）及 Station 挂载的全部第三方托管 MCP 动态投影进 `ToolRegistry`（命名空间如 `stillfail.<tool>` 与 `mcp.<server>.<tool>`）。
+- 带 `Mcp-Session-Id` 请求收到 404 时，清除旧 ID 并重新执行一次 `initialize`、`notifications/initialized` 和原请求，失败则上报 `tools_lost`。连接断开时禁止重放副作用。`isError` 的文本块或无文本时序列化的 content 经脱敏和截断（4096 字节）后进入失败结果的 `data.error`。
+- `retune` 立即移除被撤销的服务与工具，保留仍获授权的存活目录，异步发现完成后原子切换。
 - **不可达上报**：MCP 端点连接拒绝/断开时，向 Station 上报 `tools_lost` 事件（对齐 Monoid `RuntimeEvent::toolsLost`）。
-- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或 `hostIsolated` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，100% 消除外置 hook 绕过。
+- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重 Station 的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，拒绝缺失或非字符串目标及超过八层的嵌套。
 
 ### 8.4 受监督 `ToolExecutor`（`[TOOL-10]`..`[TOOL-12]`）
 - 一批 `ToolInvocation` 落盘后并发派发到独立受监督工作线程，不设全局工具并发名额；
@@ -375,7 +397,7 @@ sequenceDiagram
     Run-->>St2: 重放未确认行 turn_ended(aborted)
     St2->>St2: 更新 turns.outcome='aborted'，保持停工不重跑
 ```
-*(若在 `Tool` 运行期间是 `agent-runtime` 自身被 `SIGKILL` 杀掉，则新拉起的 `agent-runtime` 以 `open(resume, recover_only=true)` 启动：反向扫描段尾发现 `#T1` 无 `ToolResult` → 落盘 `ToolResult#T1[Interrupted, "结果未知"]` + `TurnFinished[Interrupted]` → 回报 Station，绝不重跑 `#T1`。)*
+*(若在 `Tool` 运行期间是 `agent-runtime` 自身被 `SIGKILL` 杀掉，则新拉起的 `agent-runtime` 以 `open(session_id, recover_only=true)` 启动：反向扫描段尾发现 `#T1` 无 `ToolResult` → 落盘 `ToolResult#T1[Interrupted, "结果未知"]` + `TurnFinished[Interrupted]` → 回报 Station，绝不重跑 `#T1`。)*
 
 ---
 
@@ -384,23 +406,29 @@ sequenceDiagram
 ### 10.1 宿主通信协议（NDJSON JSON-RPC over stdio，参考 `pi --mode rpc` + Codex）
 所有消息为单行 UTF-8 JSON，经 `stillfail-runner` 托管 stdin/stdout，行级确认偏移以支持无损热交接：
 
-**Station → Runtime 请求**：
-- `open`: `{ id, method: "open", params: { session_id?, data_dir, workspace, tmp_dir, recover_only?, execution: ProviderExecution, system_prompt, mcp: { unix_sock?, url?, token }, context_cap?, end_confirmation?, host_isolated? } }`
-- `prompt`: `{ id, method: "prompt", params: { host_turn_id, input_id, request_id, text } }`
-- `steer`: `{ id, method: "steer", params: { input_id, request_id, text } }`
-- `cancel`: `{ id, method: "cancel", params: { host_turn_id? } }`
-- `compact`: `{ id, method: "compact", params: { strategy?: "compaction" | "handoff" } }`
-- `retune`: `{ id, method: "retune", params: { execution: ProviderExecution, system_prompt?, context_cap? } }`（回合间换模型/换号/续期不重启进程）
-- `background_tools`: `{ id, method: "background_tools", params: {} }`（立即提前结束当前 `auto-wait`，工具保持后台运行）
-- `query_history`: `{ id, method: "query_history", params: { before?, after?, limit } }`
-- `shutdown`: `{ id, method: "shutdown", params: { grace_ms } }`
+**Station → Runtime 请求**
 
-**Runtime → Station 通知与应答**：
-- `response`: `{ id, result | error }`（其中 `open` 返回 `{ session_id, recovered?: { interrupted_turn, interrupted_tools[] }, runtime_version }`）
-- `event`: `{ event: "turn_started" | "live" | "usage" | "compacted" | "turn_ended" | "tools_lost" | "fault", ... }`
-  - `live` 字段直接对齐 Monoid `station/src/agents/runtime.ts` 的 `LiveEvent`（`start`/`delta`/`end`/`phase`/`tasks`/`plan`），零二次翻译；
-  - `turn_ended` 直接携带结构化 `{ outcome: "completed" | "aborted" | "failed", failure_reason?, status_code?, message?, usage }`；
-  - `usage` 直接携带 `{ input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, context_tokens }`。
+无副作用探测 `agent-runtime --version` 输出 `agent-runtime <version> (protocol=monoid-rpc/1)`，不访问网络或写盘。
+
+请求为 `{ id, method, params }`，以下列出各方法的 `params`。
+
+- `open` 接收 `{ session_id?, data_dir, workspace, tmp_dir?, recover_only?, execution?, system_prompt, context_cap?, end_confirmation?, text_only?, no_local_tools?, host_isolated?, mcp_servers? }`。省略 `session_id` 时新建，传入时续开。会话目录为 `<data_dir>/<session_id>/`。仅 `recover_only: true` 时可省略 `execution`，恢复后须按 §3.3 先 `retune` 才能开始工作。
+- `status {}` 完全只读，繁忙时立即应答，绝不排队等待回合结束。与 `open` 一样返回有界对账快照 `{ session_id, runtime_version, protocol_version: 1, config_revision, binding: { profile_id, model, protocol, workspace }, last_input_receipt?, unconsumed_input_ids: Array[String], last_consumed_input_id?: String, active_turn?: { host_turn_id, phase }, last_turn_outcome?, usage_watermark, background_tasks[], last_event_seq, recovered?: { interrupted_turn?, interrupted_tools[] } }`。热接管时可据此恢复被回收的 stdout 前缀中的收件和终态信息。`unconsumed_input_ids` 按接收顺序列出已落盘但尚未被 `StepStarted.input_ids` 消费的输入。`last_consumed_input_id` 是最近一次消费的最大输入序号。水位以十进制字符串传输，未消费的插话不得换新 ID 重投。
+- `prompt`、`steer` 均接收 `{ host_turn_id, input_id, request_id, content_hash, text }`。遵守 §3.3。无活跃回合时新插话返回 `{ accepted: false, code: "not_running" }`，不启动回合。
+- `cancel`、`background_tools` 均接收 `{ host_turn_id? }`。目标不匹配返回 `{ ignored: true }`。后者提前结束当前自动等待，工具继续后台执行。
+- `compact { strategy?: "compaction" | "handoff" }` 单独开启一回合，成功时先发 `compacted` 再发 `turn_ended`。
+- `retune { reason, execution, system_prompt?, context_cap?, text_only?, no_local_tools?, host_isolated?, mcp_servers? }` 遵守 §6.1、§8.3。
+- `query_history { before?, after?, limit }` 按 §4.4 分页。
+- `shutdown { grace_ms }` 请求优雅退出。
+
+**Runtime → Station 通知与应答**
+
+- 应答为 `{ id, result | error }`。以 `prompt` 的成功应答确认输入已提交。
+- 每条通知含进程内严格单调递增的 `seq: Int64`、`session_id` 和适用时的 `host_turn_id`。`turn_started` 含 `unprompted: Bool`，宿主 prompt 触发时为 false。宿主以 `last_event_seq` 去除重复通知。持久事件可附 `event_id`，瞬时 live 增量永不落盘。
+- `live` 携带 Monoid `LiveEvent`（`start`、`delta`、`end`、`phase`、`tasks`、`plan`）。内部以 `kind` 区分事件，`start`、`delta`、`end` 共用同一 `id`，起始项带 `step`，增量带 `field` 与 `text`。使用扁平结构 `{ event: "live", seq, session_id, host_turn_id, live: LiveEvent }`。
+- 每次真实模型请求终态（包括带计量的失败、摘要与交接）发一次 `{ event: "usage", seq, session_id, host_turn_id, final: true, usage: Usage }`，按 §4.2 的 `call_id` 去重计费。`turn_ended.usage` 仅为本轮汇总，不再计费。
+- `turn_ended` 含 `{ outcome: "completed" | "aborted" | "failed", failure_reason?, status_code?, message?, usage }`。Runtime 只给出 §6.3 的九种原因，`exited` 与 `other` 由宿主合成。
+- `tools_lost` 必含 `why: String`，`fault` 必含 `fatal: Bool` 区分进程级不可恢复故障与单回合失败。
 
 ### 10.2 Monoid 仓库集成触点清单（遵守 Node ↔ Pion 双端同步红线）
 后续 Milestone 2 接入 `AFK-surf/monoid` 时，严格按现有驱动边界一并更新（先核对 `stillfail` skill 的全量 runtime 清单规则）：
@@ -429,7 +457,7 @@ sequenceDiagram
   - 同一份事件日志重放两次，state 与 provider projection 逐字节一致；
   - 精确崩溃窗口：`StepStarted` 后崩溃、`ToolInvocation` 落盘后崩溃、尾行写坏、半截 batch 整体丢弃；
   - 运行中插话唤醒 `auto-wait`、流式输出中插话不中断流、`cancel` 取消在途流并落盘所有工具终态、迟到结果不改写前缀且不重开 turn；
-  - Token Anchor 校准、Compaction 超长单 turn 切分、摘要连续失败无文档降级、HTTP 400 不重试；
+  - Token Anchor 校准、Compaction 超长单 turn 切分、摘要连续失败无文档降级、普通 HTTP 400 不重试、上下文溢出先压缩再续跑；
   - `SPEAKS` 工具硬门禁拦截。
 - **真实组件综合套件（一次性隔离沙箱）**：
   - 真实 `fs::sync` + `fs::try_lock` 跨进程双会话并发不冲突、同会话双写者被拒；

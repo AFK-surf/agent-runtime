@@ -1,0 +1,115 @@
+import "json"
+
+pub enum Decision {
+  InterruptStep(String)
+  InterruptTools(Array[String])
+  FinishTurn(String,String)
+  EndAutoWait(String)
+  Park(Option[Int64])
+  StartStep(String)
+  ApplyContext
+  ConfirmEnd
+}
+
+pub struct DecisionWorld {
+  pub now_ms : Int64
+  pub live_tools : Array[String]
+  pub tool_changes : Array[json::Json]
+  pub outstanding : Array[json::Json]
+  pub estimated_input_tokens : Int64
+  pub input_budget : Int64
+  pub provider_retry_limit : Int64
+  pub context_attempt_limit : Int64
+  pub compact : String
+  pub background : Bool
+}
+
+pub fn outstanding(s : SessionState) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for inv in s.pending_tools {
+    if field(inv,"result").is_null() {
+      out.push(obj([("invocation_id",field(inv,"invocation_id")),("tool",field(inv,"tool")),("action",field(inv,"action"))]))
+    }
+  }
+  out
+}
+
+pub fn facts(s : SessionState,now : Int64,live : Array[String]) -> DecisionWorld {
+  let limits = field(s.selection,"limits")
+  let context = count(limits,"context_window")
+  let cap = count(s.context_config,"context_cap",context)
+  let window = if context>cap { cap } else { context }
+  DecisionWorld::{now_ms:now,live_tools:live,tool_changes:[],outstanding:outstanding(s),
+    estimated_input_tokens:estimate(s),input_budget:window-count(limits,"max_output_tokens"),
+    provider_retry_limit:count(s.context_config,"provider_retry_limit",10L),
+    context_attempt_limit:count(s.context_config,"context_attempt_limit",3L),
+    compact:"",background:false}
+}
+
+fn maintain(s : SessionState,w : DecisionWorld) -> Decision {
+  if s.context_attempts>=w.context_attempt_limit { return Decision::ApplyContext }
+  if w.compact=="handoff" || (w.compact=="" && text(s.context_config,"strategy")=="handoff") {
+    return Decision::StartStep("Handoff")
+  }
+  Decision::StartStep("Compaction")
+}
+
+/// Called only between effects. A streaming model owns its step until it
+/// reports completion or cancellation to the writer.
+pub fn decide(s : SessionState,w : DecisionWorld) -> Decision {
+  if !s.active_step.is_null() { return Decision::InterruptStep("Recovery") }
+  let lost : Array[String] = []
+  let mut batch_done = true
+  let mut deliver = false
+  for inv in s.pending_tools {
+    if field(inv,"result").is_null() {
+      let id = text(inv,"invocation_id")
+      if !includes(w.live_tools,id) { lost.push(id) }
+      if text(inv,"step_id")==text(s.auto_wait,"step_id") { batch_done = false }
+    } else { deliver = true }
+    if !enabled(inv,"delivered") { deliver = true }
+  }
+  if lost.length()>0 { return Decision::InterruptTools(lost) }
+  if enabled(s.active_turn,"cancel_requested") { return Decision::FinishTurn("Cancelled","") }
+  if !s.auto_wait.is_null() {
+    if batch_done { return Decision::EndAutoWait("BatchCompleted") }
+    for input in s.unconsumed_inputs {
+      if enabled(input,"wake") { return Decision::EndAutoWait("NewInput") }
+    }
+    let deadline = count(s.auto_wait,"deadline_ms")
+    if w.background || w.now_ms>=deadline { return Decision::EndAutoWait("TimedOut") }
+    return Decision::Park(Some(deadline))
+  }
+  if s.active_turn.is_null() { return Decision::Park(None) }
+  if s.consecutive_provider_failures>0L {
+    let err = field(s.last_step_failure,"error")
+    if text(err,"failure_reason")=="context" {
+      if text(s.last_step_failure,"purpose","Conversation")!="Conversation" || w.compact=="handoff" {
+        return Decision::ApplyContext
+      }
+      return Decision::StartStep("Compaction")
+    }
+    if count(err,"status_code")==400L || !enabled(err,"retryable") || s.consecutive_provider_failures>=w.provider_retry_limit {
+      return Decision::FinishTurn("Failed",text(err,"message"))
+    }
+    let n = if s.consecutive_provider_failures>7L { 7 } else { s.consecutive_provider_failures.to_int() }
+    let until = count(s.last_step_failure,"failed_at_ms")+(125L << n)
+    if w.now_ms<until { return Decision::Park(Some(until)) }
+    return Decision::StartStep(text(s.last_step_failure,"purpose","Conversation"))
+  }
+  if s.context_attempts>0L || w.compact!="" { return maintain(s,w) }
+  if s.confirmed && s.unconsumed_inputs.length()==0 && (w.outstanding.length()==0 || s.acknowledged) {
+    return Decision::FinishTurn("Finished","")
+  }
+  if s.unconsumed_inputs.length()>0 || deliver || s.pending_notices.length()>0 || !s.answered {
+    if w.estimated_input_tokens>0L && w.estimated_input_tokens >= w.input_budget/100L*85L+(w.input_budget%100L*85L+99L)/100L {
+      return maintain(s,w)
+    }
+    return Decision::StartStep("Conversation")
+  }
+  if (s.end_confirmation && !s.confirmed) || (w.outstanding.length()>0 && !s.acknowledged) {
+    if s.confirmation_attempts>=3L { return Decision::FinishTurn("Failed","end_confirmation_exhausted") }
+    return Decision::ConfirmEnd
+  }
+  Decision::FinishTurn("Finished","")
+}

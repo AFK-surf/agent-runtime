@@ -1,0 +1,226 @@
+import "json"
+import "crypto"
+
+pub enum FailureReason {
+  Auth
+  Refused
+  Blocked
+  Denied
+  RateLimit
+  Overloaded
+  Network
+  Context
+  Model
+}
+
+pub fn failure_name(reason : FailureReason) -> String {
+  match reason {
+    Auth => "auth"
+    Refused => "refused"
+    Blocked => "blocked"
+    Denied => "denied"
+    RateLimit => "rate_limit"
+    Overloaded => "overloaded"
+    Network => "network"
+    Context => "context"
+    Model => "model"
+  }
+}
+
+pub enum ModelEvent {
+  MessageStart(String)
+  TextDelta(String)
+  ReasoningDelta(String)
+  ReasoningEncrypted(json::Json)
+  ToolCallStart(Int,String,String)
+  ToolCallArgsDelta(Int,String)
+  UsageSnapshot(json::Json)
+  Finished(String)
+  MessageStop
+}
+
+pub fn obj(fields : Array[(String,json::Json)] = []) -> json::Json { json::Json::obj(fields) }
+pub fn str(value : String) -> json::Json { json::Json::str(value) }
+pub fn num(value : Int64) -> json::Json { json::Json::int(value) }
+pub fn arr(items : Array[json::Json]) -> json::Json { json::Json::arr(items) }
+pub fn flag(value : Bool) -> json::Json { json::Json::bool(value) }
+pub fn field(value : json::Json, key : String) -> json::Json { value.get(key).unwrap_or(json::Json::Null) }
+pub fn text(value : json::Json, key : String, fallback : String = "") -> String {
+  value.get_str(key).unwrap_or(fallback)
+}
+pub fn count(value : json::Json, key : String, fallback : Int64 = 0L) -> Int64 {
+  value.get_i64(key).unwrap_or(fallback)
+}
+pub fn enabled(value : json::Json, key : String) -> Bool { value.get_bool(key).unwrap_or(false) }
+pub fn items(value : json::Json, key : String) -> Array[json::Json] { value.get_array(key).unwrap_or([]) }
+pub fn put(value : json::Json, key : String, item : json::Json) -> json::Json {
+  json::Json::Object(value.as_obj().unwrap_or(json::JsonObject::empty()).set(key,item))
+}
+pub fn remove_keys(value : json::Json, keys : Array[String]) -> json::Json {
+  value.without_keys(keys).unwrap_or(value)
+}
+pub fn encode(value : json::Json) -> String { json::stringify(value).unwrap_or("null") }
+pub fn decode(line : String) -> Result[json::Json,String] {
+  let value = json::parse_with_limits(line,json::JsonLimits::{
+    max_depth:128,max_bytes:134217728,max_elements:4000000,
+    max_string_bytes:33554432,duplicate_keys:json::DuplicateKeyPolicy::Reject
+  })?
+  Ok(value)
+}
+pub fn hash(value : json::Json) -> String {
+  crypto::sha256_hex(encode(value).to_bytes())
+}
+pub fn includes(names : Array[String],key : String) -> Bool {
+  for name in names { if key == name { return true } }
+  false
+}
+
+pub struct Request {
+  pub id : json::Json
+  pub method : String
+  pub params : json::Json
+}
+
+pub fn parse_request(line : String) -> Result[Request,String] {
+  let value = decode(line)?
+  let id = field(value,"id")
+  let method = text(value,"method")
+  let params = field(value,"params")
+  if (id.as_str().is_none() && id.as_i64().is_none()) || params.as_obj().is_none() || text(value,"jsonrpc","2.0") != "2.0" {
+    return Err("Invalid request")
+  }
+  if !includes(["open","status","prompt","steer","cancel","compact","retune","background_tools","query_history","shutdown"],method) {
+    return Err("Method not found")
+  }
+  Ok(Request::{id:id,method:method,params:params})
+}
+
+pub fn response(id : json::Json, result : Result[json::Json,String]) -> json::Json {
+  let base = obj([("jsonrpc",str("2.0")),("id",id)])
+  match result {
+    Ok(value) => put(base,"result",value)
+    Err(msg) => {
+      let code = if msg == "Method not found" { -32601L } else if id.is_null() { -32600L } else { -32000L }
+      put(base,"error",obj([("code",num(code)),("message",str(msg))]))
+    }
+  }
+}
+
+pub fn notification(kind : String, data : json::Json) -> json::Json { put(data,"event",str(kind)) }
+
+/// Whitelist the reproducible part of an execution. Auth and arbitrary headers
+/// belong to the running connection, never to a segment or a snapshot.
+pub fn selection(execution : json::Json) -> Result[json::Json,String] {
+  let limits = field(execution,"limits")
+  let max_out = count(limits,"max_output_tokens")
+  if max_out <= 0L || count(limits,"context_window") <= max_out || text(execution,"model") == "" {
+    return Err("Invalid model or token limits")
+  }
+  if !includes(["anthropic_messages","openai_responses","openai_codex_responses","openai_chat_completions"],text(execution,"protocol")) {
+    return Err("Unsupported protocol")
+  }
+  let mut safe = obj()
+  for key in ["profile_id","protocol","model","limits","thinking","capabilities","execution_revision"] {
+    if execution.get(key).is_some() { safe = put(safe,key,field(execution,key)) }
+  }
+  Ok(safe)
+}
+
+pub enum Admission {
+  Accept
+  Duplicate
+  NotRunning
+}
+
+/// String watermarks preserve the exact value across JSON clients.
+pub fn input_number(value : json::Json) -> Int64 {
+  if value.as_i64() is Some(n) { return n }
+  let digits = value.as_str().unwrap_or("")
+  if digits=="" || (digits.length()>1 && digits.starts_with("0")) { return -1L }
+  let mut n = 0L
+  for i in 0..digits.length() {
+    let d = (digits.code_unit_at(i)-48).to_int64()
+    if d<0L || d>9L || n>(9223372036854775807L-d)/10L { return -1L }
+    n=n*10L+d
+  }
+  n
+}
+
+pub fn admit(s : SessionState,params : json::Json,steer : Bool) -> Result[Admission,String] {
+  let id = input_number(field(params,"input_id"))
+  let request = text(params,"request_id")
+  let host = text(params,"host_turn_id")
+  let digest = text(params,"content_hash")
+  if id<0L || request=="" || host=="" || params.get_str("text").is_none() || crypto::sha256_hex(text(params,"text").to_bytes()) != digest {
+    return Err("invalid input receipt")
+  }
+  let receipt = s.last_input_receipt
+  let last = input_number(field(receipt,"input_id"))
+  if id == last && request==text(receipt,"request_id") && digest==text(receipt,"content_hash") {
+    return Ok(Admission::Duplicate)
+  }
+  if id<=last || request==text(receipt,"request_id") { return Err("input conflict") }
+  if steer {
+    if s.active_turn.is_null() || host!=text(s.active_turn,"host_turn_id") || enabled(s.active_turn,"cancel_requested") {
+      return Ok(Admission::NotRunning)
+    }
+  } else if !s.active_turn.is_null() { return Err("turn already running") }
+  Ok(Admission::Accept)
+}
+
+pub fn targeted(s : SessionState,params : json::Json) -> Bool {
+  !s.active_turn.is_null() && (params.get("host_turn_id").is_none() ||
+    text(params,"host_turn_id")==text(s.active_turn,"host_turn_id"))
+}
+
+let RUNTIME_VERSION : String = pkg_version()
+
+pub fn status(s : SessionState,recovered : json::Json,last_seq : Int64 = 0L) -> json::Json {
+  let binding = obj([("profile_id",str(text(s.selection,"profile_id"))),("model",str(text(s.selection,"model"))),
+    ("protocol",str(text(s.selection,"protocol"))),("workspace",str(s.workspace))])
+  let mut result = obj([("session_id",str(s.session_id)),("runtime_version",str(RUNTIME_VERSION)),("protocol_version",num(1L)),
+    ("config_revision",num(s.config_revision)),("binding",binding),("last_event_seq",num(last_seq)),
+    ("usage_watermark",s.cumulative_usage),("background_tasks",background_tasks(s))])
+  let pending : Array[json::Json] = []
+  for input in s.unconsumed_inputs { pending.push(str(input_number(field(input,"input_id")).to_string())) }
+  result=put(result,"unconsumed_input_ids",arr(pending))
+  if s.overview.get("last_consumed_input_id").is_some() {
+    result=put(result,"last_consumed_input_id",field(s.overview,"last_consumed_input_id"))
+  }
+  if !s.active_turn.is_null() {
+    let phase = if enabled(s.active_turn,"cancel_requested") { "cancelling" }
+    else if !s.active_step.is_null() { "streaming" }
+    else if !s.auto_wait.is_null() { "waiting" } else { "running" }
+    result = put(result,"active_turn",obj([("host_turn_id",field(s.active_turn,"host_turn_id")),("phase",str(phase))]))
+  }
+  for pair in [("last_input_receipt",s.last_input_receipt),("last_turn_outcome",s.last_turn_outcome),("recovered",recovered)] {
+    let (key,value) = pair
+    if !value.is_null() { result = put(result,key,value) }
+  }
+  result
+}
+
+pub fn usage_json(u : Usage) -> json::Json {
+  let purpose = match u.purpose {
+    Conversation => "conversation"
+    Compaction => "compaction"
+    Handoff => "handoff"
+  }
+  let mut out = obj([("call_id",str(u.call_id)),("at_ms",num(u.at_ms)),("model",str(u.model)),("purpose",str(purpose)),
+    ("input_tokens",num(u.input_tokens)),("cached_input_tokens",num(u.cached_input_tokens)),
+    ("cache_write_tokens",num(u.cache_write_tokens)),("cache_write_long_tokens",num(u.cache_write_long_tokens)),
+    ("output_tokens",num(u.output_tokens)),("reasoning_tokens",num(u.reasoning_tokens)),("gen_ms",num(u.gen_ms))])
+  if u.context_tokens is Some(tokens) { out = put(out,"context_tokens",num(tokens)) }
+  if u.context_window is Some(window) { out = put(out,"context_window",num(window)) }
+  out
+}
+
+pub fn content_hash(value : String) -> String { crypto::sha256_hex(value.to_bytes()) }
+
+pub fn background_tasks(s : SessionState) -> json::Json {
+  let tasks : Array[json::Json] = []
+  for item in outstanding(s) {
+    tasks.push(obj([("id",field(item,"invocation_id")),("kind",str("command")),("description",field(item,"action"))]))
+  }
+  arr(tasks)
+}

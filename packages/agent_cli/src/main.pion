@@ -1,0 +1,79 @@
+import "agent_runtime" as runtime
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+import "os"
+
+let VERSION : String = pkg_version()
+
+fn output(w : World,data : json::Json) -> Unit {
+  let _ = os::stdout_write_str(w,c::encode(data)+"\n")
+}
+
+fn read_host(w : World,mailbox : Channel[runtime::Mail]) -> Unit {
+  while true {
+    match io_read_line(w) {
+      Some(line) => {
+        if !mailbox.send(runtime::Mail::Host(line)) { return }
+        if c::parse_request(line) is Ok(req) && req.method=="shutdown" { return }
+      }
+      None => { let _ = mailbox.send(runtime::Mail::End); return }
+    }
+  }
+}
+
+fn rpc(w : World,once : Bool) -> Int {
+  let supervisor = runtime::supervisor(256)
+  let mailbox = match supervisor.reserve("stdio") { Ok(queue) => queue; Err(_) => return 1 }
+  let status = AtomicInt::new(0)
+  if once {
+    let config = c::decode(io_read_line(w).unwrap_or("")).unwrap_or(c::obj())
+    let value = c::text(config,"text")
+    if value=="" { return 2 }
+    let open = c::obj([("method",c::str("open")),("id",c::num(1L)),("params",c::remove_keys(config,["text","input_id","request_id"]))])
+    let input_id = c::count(config,"input_id",clock_now_ms(w))
+    let params = c::obj([("text",c::str(value)),("input_id",c::num(input_id)),("host_turn_id",c::str(input_id.to_string())),
+      ("request_id",c::str(c::text(config,"request_id",input_id.to_string()))),("content_hash",c::str(c::content_hash(value)))])
+    let prompt = c::obj([("method",c::str("prompt")),("id",c::num(2L)),("params",params)])
+    let _ = mailbox.send(runtime::Mail::Host(c::encode(open)))
+    let _ = mailbox.send(runtime::Mail::Host(c::encode(prompt)))
+  }
+  scope(w,fn(s : Scope) -> Unit {
+    if !once { spawn(s,fn() -> Unit { read_host(w,mailbox) }) }
+    let alarms = supervisor.start_clock(w,s)
+    runtime::run_slot(w,s,alarms,mailbox,fn(value : json::Json) -> Unit {
+      output(w,value)
+      if once && (value.get("error").is_some() || (c::text(value,"event")=="turn_ended" && c::text(value,"outcome")!="completed")) {
+        status.store(1)
+      }
+    },once)
+    alarms.close()
+  })
+  supervisor.release("stdio")
+  status.load()
+}
+
+fn inspect(w : World,argv : Array[String]) -> Result[Unit,String] {
+  if argv.length()<4 { return Err("inspect requires data_dir and session_id") }
+  let reader = store::query(store::disk(w),argv[2],argv[3])?
+  let cursor = if argv.length()>5 { argv[5] } else { "" }
+  let rows = if argv.length()>4 && argv[4]=="after" { reader.after(cursor,50)? } else { reader.before(cursor,50)? }
+  let state = reader.state()?
+  output(w,c::obj([("status",c::status(state,json::Json::Null)),("events",c::arr(rows))]))
+  Ok(())
+}
+
+pub fn main(w : World) -> Int {
+  let argv = world_args(w)
+  let cmd = if argv.length()>1 { argv[1] } else { "" }
+  match cmd {
+    "--version" => { io_println(w,"agent-runtime "+VERSION+" (protocol=monoid-rpc/1)"); 0 }
+    "monoid-rpc" => rpc(w,false)
+    "run" => rpc(w,true)
+    "inspect" => match inspect(w,argv) {
+      Ok(_) => 0
+      Err(e) => { let _ = os::stderr_write_str(w,e+"\n"); 1 }
+    }
+    _ => { let _ = os::stderr_write_str(w,"usage: agent-runtime --version | monoid-rpc | run | inspect DATA_DIR SESSION_ID [before|after [ID]]\n"); 2 }
+  }
+}

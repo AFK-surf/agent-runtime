@@ -1,0 +1,69 @@
+import "tls"
+import "url"
+import "fs"
+import "proc"
+
+fn silence(w : World,secure : Bool,cert : String,key : String) -> Unit {
+  let port : Channel[Int] = Channel::new(1)
+  let ready : Channel[Int] = Channel::new(1)
+  let done : Channel[Int64] = Channel::new(1)
+  let stop = cancellation()
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      if secure {
+        match tls::tls_listen(w,"127.0.0.1",0,cert,key) {
+          Err(e) => { port.send(0); debug_assert(false,e) }
+          Ok(l) => {
+            port.send(l.port)
+            if tls::tls_accept(w,l) is Ok(conn) {
+              let _ = tls::tls_read_result(w,conn,32,3000)
+              tls::tls_close(w,conn)
+            }
+            tls::tls_listener_close(w,l)
+          }
+        }
+      } else {
+        let listener = tcp_listen(w,"127.0.0.1",0)
+        port.send(tcp_local_port(w,listener))
+        let fd = tcp_accept(w,listener)
+        let _ = tcp_read(w,fd,16)
+        tcp_close(w,fd)
+        tcp_close(w,listener)
+      }
+    })
+    spawn(s,fn() -> Unit {
+      let scheme = if secure { "https://" } else { "http://" }
+      let address = scheme+"127.0.0.1:"+port.recv().unwrap_or(0).to_string()
+      if url::Url::parse(address) is Ok(u) {
+        match connect(w,u,"",stop,false) {
+          Ok(conn) => {
+            ready.send(1)
+            let result = receive(w,conn,stop)
+            release(w,conn,stop,false)
+            done.send(clock_monotonic_us())
+            debug_assert(result is Err("cancelled"),"silent read woken")
+          }
+          Err(e) => { ready.send(0); debug_assert(false,e) }
+        }
+      }
+    })
+    debug_assert(ready.recv().unwrap_or(0)==1,"connected")
+    sleep_ms(w,20)
+    let at = clock_monotonic_us()
+    stop.cancel(w)
+    let elapsed = done.recv().unwrap_or(0L)-at
+    io_println(w,"cancel secure="+secure.to_string()+" us="+elapsed.to_string())
+    debug_assert(elapsed>=0L && elapsed<50000L,"cancel within 50 ms")
+  })
+}
+
+test "transport_silent_tcp_tls_cancel" (w : World) {
+  silence(w,false,"","")
+  let tmp = fs::create_temp_dir(w,fs::temp_dir(w),"agent-cert-*").unwrap_or("")
+  debug_assert(tmp!="","temp dir")
+  let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:tmp,stderr:proc::Stdio::Null}
+  let generated = proc::exec_inherit(w,["openssl","req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-days","1","-keyout","key.pem","-out","cert.pem"],opts)
+  debug_assert(generated is Ok(status) && status.success(),"generate ephemeral test certificate")
+  silence(w,true,tmp+"/cert.pem",tmp+"/key.pem")
+  let _ = fs::remove_all(w,tmp)
+}

@@ -1,0 +1,150 @@
+import "agent_core" as c
+import "agent_tools" as tools
+import "json"
+
+fn interrupted(inv : json::Json,now : Int64) -> json::Json {
+  tools::terminal(inv,"Interrupted",c::obj([("error",c::str("Execution interrupted. Actual result unknown."))]),now)
+}
+
+fn find_pending(s : c::SessionState,id : String) -> json::Json {
+  for inv in s.pending_tools { if c::text(inv,"invocation_id")==id { return inv } }
+  json::Json::Null
+}
+
+fn request_stop(r : Runner,id : String) -> Result[Unit,String] {
+  let inv = find_pending(r.log.state,id)
+  if inv.is_null() || !c::field(inv,"result").is_null() || c::enabled(inv,"cancel_requested") { return Ok(()) }
+  let event = c::obj([("invocation_id",c::str(id)),("requested_at_ms",c::num(r.ports.clock.now()))])
+  r.log.commit([c::SessionEvent::ToolCancelRequested(event)])?
+  r.ports.executor.cancel(id)
+  Ok(())
+}
+
+fn dispatch(r : Runner,batch : Array[json::Json]) -> Result[Unit,String] {
+  let now = r.ports.clock.now()
+  phase(r,"working")
+  for inv in batch { r.live.push(c::text(inv,"invocation_id")) }
+  for inv in batch {
+    let id = c::text(inv,"invocation_id")
+    let name = c::text(inv,"tool")
+    let args = c::field(inv,"arguments")
+    r.live_event(c::obj([("kind",c::str("start")),("step",c::str("tool")),("id",c::str(id)),("tool",c::str(name)),("input",c::field(inv,"action"))]))
+    if c::text(inv,"error")!="" {
+      r.tool_done(tools::failed(inv,c::text(inv,"error"),now))?
+    } else if name=="wait" {
+      let seconds = c::count(args,"seconds",-1L)
+      if seconds<0L || seconds>(9223372036854775807L-now)/1000L {
+        r.tool_done(tools::failed(inv,"invalid seconds",now))?
+      } else { r.waiting=c::put(r.waiting,id,c::num(now+seconds*1000L)) }
+    } else if name=="tool.cancel" {
+      let target = c::text(args,"invocation_id")
+      let other = find_pending(r.log.state,target)
+      if other.is_null() || c::text(other,"tool")=="tool.cancel" {
+        r.tool_done(tools::failed(inv,"unknown or invalid target",now))?
+      } else {
+        request_stop(r,target)?
+        r.cancelling=c::put(r.cancelling,id,c::str(target))
+      }
+    } else if name=="tool.help" || name=="end" {
+      let result = tools::control(name,args,r.registry,r.log.reader)
+      match result {
+        Ok(v) => r.tool_done(tools::terminal(inv,"Succeeded",v,now))?
+        Err(e) => r.tool_done(tools::failed(inv,e,now))?
+      }
+    } else {
+      let job = c::obj([("inv",inv),("workspace",c::str(r.log.state.workspace)),("server",c::field(r.registry.servers,name)),
+        ("log",c::str(r.artifacts+"/live-"+id+".log")),("root",c::str(r.root)),("session_id",c::str(r.log.state.session_id))])
+      r.ports.executor.start(job)
+      tasks(r)
+    }
+  }
+  Ok(())
+}
+
+pub fn Runner::tool_done(self : Runner,result : json::Json) -> Result[Unit,String] {
+  let id = c::text(result,"invocation_id")
+  let inv = find_pending(self.log.state,id)
+  if inv.is_null() || !c::field(inv,"result").is_null() { return Ok(()) }
+  self.log.commit([c::SessionEvent::ToolResult(c::remove_keys(result,["tools_lost"]))])?
+  let remaining : Array[String] = []
+  for live in self.live { if live!=id { remaining.push(live) } }
+  self.live=remaining
+  self.waiting=c::remove_keys(self.waiting,[id])
+  self.cancelling=c::remove_keys(self.cancelling,[id])
+  if c::enabled(result,"tools_lost") { self.emit("tools_lost",c::obj([("why",c::str("MCP endpoint disconnected"))])) }
+  end_live(self,id)
+  tasks(self)
+  Ok(())
+}
+
+fn settle_controls(r : Runner,now : Int64) -> Result[Unit,String] {
+  let s = r.log.state
+  let mut wake = s.unconsumed_inputs.length()>0
+  for other in s.pending_tools {
+    if c::text(other,"tool")!="wait" && !c::field(other,"result").is_null() { wake=true }
+  }
+  for id in c::keys(r.waiting) {
+    let inv = find_pending(s,id)
+    let cancelled = c::enabled(inv,"cancel_requested") || c::enabled(s.active_turn,"cancel_requested")
+    let timed = c::count(r.waiting,id)<=now
+    if wake || timed || cancelled {
+      if timed {
+        r.log.commit([c::SessionEvent::DeadlineReached(c::obj([("kind",c::str("ExplicitWait")),("reached_at_ms",c::num(now))]))])?
+      }
+      r.tool_done(tools::terminal(inv,if cancelled { "Cancelled" } else { "Succeeded" },c::obj([("timed_out",c::flag(timed))]),now))?
+    }
+  }
+  for id in c::keys(r.cancelling) {
+    let inv = find_pending(r.log.state,id)
+    let target = c::text(r.cancelling,id)
+    let result = c::field(find_pending(r.log.state,target),"result")
+    if !result.is_null() {
+      let data = c::obj([("target",c::str(target)),("outcome",c::field(result,"outcome"))])
+      r.tool_done(tools::terminal(inv,"Succeeded",data,now))?
+    }
+  }
+  Ok(())
+}
+
+pub fn Runner::cancel(self : Runner,reason : String) -> Result[Unit,String] {
+  let s = self.log.state
+  if s.active_turn.is_null() || c::enabled(s.active_turn,"cancel_requested") { return Ok(()) }
+  let event = c::obj([("turn_id",c::field(s.active_turn,"turn_id")),("reason",c::str(reason)),("requested_at_ms",c::num(self.ports.clock.now()))])
+  self.log.commit([c::SessionEvent::TurnCancelRequested(event)])?
+  if !s.active_step.is_null() { self.ports.model.cancel(c::text(s.active_step,"step_id")) }
+  for id in self.live { request_stop(self,id)? }
+  Ok(())
+}
+
+fn stop_remaining(r : Runner) -> Result[Unit,String] {
+  r.shutdown_at=None
+  r.cancel("shutdown")?
+  for id in r.live { request_stop(r,id)? }
+  Ok(())
+}
+
+fn cold_recovery(r : Runner) -> Result[json::Json,String] {
+  let s = r.log.state
+  let now = r.ports.clock.now()
+  let events : Array[c::SessionEvent] = []
+  let tools : Array[json::Json] = []
+  if !s.active_step.is_null() {
+    events.push(c::SessionEvent::StepInterrupted(c::obj([("step_id",c::field(s.active_step,"step_id")),
+      ("reason",c::str("Recovery")),("interrupted_at_ms",c::num(now))])))
+  }
+  for inv in s.pending_tools {
+    if c::field(inv,"result").is_null() {
+      tools.push(c::field(inv,"invocation_id"))
+      events.push(c::SessionEvent::ToolResult(interrupted(inv,now)))
+    }
+  }
+  let mut summary = c::obj([("interrupted_tools",c::arr(tools))])
+  if !s.active_turn.is_null() {
+    let turn = s.active_turn
+    summary=c::put(summary,"interrupted_turn",c::field(turn,"host_turn_id"))
+    events.push(c::SessionEvent::TurnFinished(c::obj([("turn_id",c::field(turn,"turn_id")),("host_turn_id",c::field(turn,"host_turn_id")),
+      ("outcome",c::str("Interrupted")),("outstanding",c::arr([])),("finished_at_ms",c::num(now))])))
+  }
+  if events.length()>0 { r.log.commit(events)? }
+  Ok(summary)
+}

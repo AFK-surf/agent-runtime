@@ -1,0 +1,128 @@
+import "agent_core" as c
+import "json"
+import "fs"
+import "proc"
+
+fn invoke(tool : String,args : json::Json,wait : Int64) -> String {
+  let value = c::obj([("tool",c::str(tool)),("action",c::str("Run test")),("arguments",args),("wait",c::num(wait))])
+  let item = c::obj([("type",c::str("function_call")),("call_id",c::str("call_"+tool)),("name",c::str("call")),
+    ("arguments",c::str(c::encode(value)))])
+  let response = c::obj([("output",c::arr([item])),("usage",c::obj([("input_tokens",c::num(10L)),("output_tokens",c::num(3L))]))])
+  sse(c::obj([("type",c::str("response.completed")),("response",response)]))
+}
+
+fn mcp_reply(w : World,f : Fixture,method : String,result : json::Json,streamed : Bool) -> Result[json::Json,String] {
+  let (fd,head,body) = take_request(w,f)?
+  if !head.starts_with("POST /mcp ") || !head.contains("Authorization: Bearer loopback-fixture") ||
+  c::text(body,"method")!=method { tcp_close(w,fd); return Err("invalid MCP method or authentication") }
+  let value = c::obj([("id",c::field(body,"id")),("jsonrpc",c::str("2.0")),("result",result)])
+  if streamed { respond(w,fd,"text/event-stream",sse(value)) }
+  else { respond(w,fd,"application/json",c::encode(value)) }
+  Ok(c::field(body,"params"))
+}
+
+fn chain(w : World,f : Fixture) -> Result[Unit,String] {
+  let server = c::obj([("name",c::str("stillfail")),("url",c::str(f.origin+"/mcp")),("token",c::str("loopback-fixture"))])
+  let opts = c::put(config(f,"openai_responses"),"mcp_servers",c::arr([server]))
+  let auth = c::obj([("kind",c::str("bearer")),("value",c::str("provider-fixture"))])
+  let headers = c::obj([("X-Route",c::str("{literal}-route-fixture"))])
+  let execution = c::put(c::put(c::field(opts,"execution"),"auth",auth),"headers",headers)
+  let options = c::put(opts,"execution",execution)
+  rpc_send(w,f,1L,"open",options)?
+  let init = mcp_reply(w,f,"initialize",c::obj([("protocolVersion",c::str("2025-11-25"))]),false)?
+  if c::text(init,"protocolVersion")!="2025-11-25" { return Err("MCP version") }
+  let _ = mcp_reply(w,f,"notifications/initialized",c::obj(),false)?
+  let _ = mcp_reply(w,f,"tools/list",c::obj([("tools",c::arr([])),("nextCursor",c::str("second"))]),true)?
+  let echo = c::obj([("name",c::str("echo")),("description",c::str("Echo input")),("inputSchema",c::obj())])
+  let page = mcp_reply(w,f,"tools/list",c::obj([("tools",c::arr([echo]))]),false)?
+  if c::text(page,"cursor")!="second" { return Err("MCP pagination") }
+  let opened = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  if c::encode(opened).contains("-fixture") { return Err("open included credentials") }
+  let (write_fd,head,first) = take_request(w,f)?
+  if !head.contains("Authorization: Bearer provider-fixture") || !head.contains("X-Route: {literal}-route-fixture") {
+    return Err("missing credential or changed header")
+  }
+  if !c::encode(first).contains("stillfail.echo") { return Err("missing tool description") }
+  respond(w,write_fd,"text/event-stream",invoke("file.write",c::obj([("path",c::str("work")),("content",c::str("unique payload"))]),60L))
+  let (read_fd,_,second) = take_request(w,f)?
+  if !c::encode(second).contains("function_call_output") || !c::encode(second).contains("bytes") { return Err("missing write result") }
+  respond(w,read_fd,"text/event-stream",invoke("file.read",c::obj([("path",c::str("work"))]),60L))
+  let (mcp_fd,_,third) = take_request(w,f)?
+  let entries = c::items(third,"input")
+  if entries.length()==0 || !c::text(entries[entries.length()-1],"output").contains("unique payload") { return Err("missing file.read result") }
+  respond(w,mcp_fd,"text/event-stream",invoke("stillfail.echo",c::obj([("value",c::str("unique payload"))]),60L))
+  let content = c::obj([("type",c::str("text")),("text",c::str("echoed payload"))])
+  let call = mcp_reply(w,f,"tools/call",c::obj([("content",c::arr([content]))]),true)?
+  if c::text(call,"name")!="echo" || c::text(c::field(call,"arguments"),"value")!="unique payload" { return Err("wrong MCP arguments") }
+  let (final_fd,_,last) = take_request(w,f)?
+  if !c::encode(last).contains("echoed payload") { return Err("missing MCP output") }
+  respond(w,final_fd,"text/event-stream",transcript("openai_responses"))
+  let ended = until(w,f,0L,"turn_ended")?
+  if c::text(ended,"outcome")!="completed" || c::count(c::field(ended,"usage"),"input_tokens")!=43L { return Err(c::encode(ended)) }
+  let id = c::text(opened,"session_id")
+  rpc_send(w,f,3L,"shutdown",c::obj())?
+  let _ = until(w,f,3L,"")?
+  let exited = proc::child_wait(w,f.child)?
+  if !exited.success() { return Err("shutdown failed") }
+  proc::child_close(w,f.child)
+  f.child=start(w,f.bin,"monoid-rpc")?
+  f.pending=""
+  let resume = c::put(c::put(config(f,"openai_responses"),"session_id",c::str(id)),"recover_only",c::flag(true))
+  rpc_send(w,f,4L,"open",resume)?
+  let recovered = until(w,f,4L,"")?
+  if c::text(c::field(recovered,"last_turn_outcome"),"outcome")!="Finished" { return Err("missing terminal receipt") }
+  rpc_send(w,f,6L,"retune",c::put(config(f,"openai_responses"),"reason",c::str("credential_refresh")))?
+  let _ = until(w,f,6L,"")?
+  rpc_send(w,f,5L,"prompt",input(2L))?
+  let (continued,_,context) = take_request(w,f)?
+  if !c::encode(context).contains("echoed payload") { return Err("resumed model lost MCP history") }
+  respond(w,continued,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  let inspect = proc::output(w,[f.bin,"inspect",f.dir,id],proc::spawn_options(),proc::output_options())?
+  if !inspect.status.success() || inspect.stdout.to_string().contains("-fixture") { return Err("inspect failed or leaked credentials") }
+  let dir = f.dir+"/"+id+"/segments"
+  let files = fs::read_dir(w,dir)?
+  for file in files {
+    let raw = fs::read_to_string(w,dir+"/"+file.name)?
+    if raw.contains("-fixture") || raw.contains("TextDelta") || raw.contains("\"live\":") { return Err("sensitive or transient content persisted") }
+  }
+  Ok(())
+}
+
+test "mcp_http_sse_and_dependent_tools" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = chain(w,f)
+      cleanup(w,f)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(e) => debug_assert(false,e)
+  }
+}
+
+fn lost(w : World,f : Fixture) -> Result[Unit,String] {
+  let server = c::obj([("url",c::str(f.origin+"/mcp")),("token",c::str("mcp-fixture"))])
+  rpc_send(w,f,1L,"open",c::put(config(f,"openai_responses"),"mcp_servers",c::arr([server])))?
+  let (fd,_,_) = take_request(w,f)?
+  tcp_close(w,fd)
+  let opened = until(w,f,1L,"")?
+  let notification = until(w,f,0L,"tools_lost")?
+  if c::text(notification,"why")=="" || c::text(notification,"session_id")!=c::text(opened,"session_id") ||
+  c::encode(notification).contains("mcp-fixture") { return Err("incomplete loss notification") }
+  rpc_send(w,f,2L,"status",c::obj())?
+  let current = until(w,f,2L,"")?
+  if c::count(current,"last_event_seq")!=c::count(notification,"seq") { return Err("loss event watermark") }
+  Ok(())
+}
+
+test "mcp_disconnect_reports_tools_lost" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = lost(w,f)
+      cleanup(w,f)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(e) => debug_assert(false,e)
+  }
+}

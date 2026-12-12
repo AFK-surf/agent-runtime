@@ -1,0 +1,32 @@
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+
+pub fn history(reader : store::SessionQuery,args : json::Json) -> Result[json::Json,String] {
+  let limit = c::count(args,"limit",20L)
+  if limit<1L || limit>4096L || (args.get("after").is_some() && args.get("before").is_some()) {
+    return Err("invalid history window")
+  }
+  let events = if args.get("after").is_some() {
+    reader.after(c::text(args,"after"),limit.to_int())?
+  } else { reader.before(c::text(args,"before"),limit.to_int())? }
+  let rows : Array[json::Json] = []
+  for event in events {
+    let summary = c::text(event,"assistant_text",c::text(c::field(event,"input"),"content",c::text(event,"tool",c::text(event,"reason"))))
+    rows.push(c::obj([("event_id",c::field(event,"event_id")),("type",c::field(event,"type")),("summary",c::str(c::prefix(summary,320)))]))
+  }
+  Ok(c::obj([("events",c::arr(rows))]))
+}
+
+pub fn control(name : String,args : json::Json,registry : ToolRegistry,reader : store::SessionQuery) -> Result[json::Json,String] {
+  match name {
+    "history.list" => history(reader,args)
+    "tool.help" => {
+      let spec = c::field(registry.definitions,c::text(args,"tool"))
+      if spec.is_null() { return Err("unknown tool") }
+      Ok(spec)
+    }
+    "end" => Ok(c::obj([("acknowledge_outstanding",c::flag(c::enabled(args,"acknowledge_outstanding")))]))
+    _ => Err("unknown control")
+  }
+}

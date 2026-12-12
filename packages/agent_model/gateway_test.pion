@@ -1,0 +1,110 @@
+import "agent_core" as c
+import "json"
+import "websocket" as ws
+import "url"
+import "dial"
+
+fn execution(protocol : String) -> json::Json {
+  c::obj([("protocol",c::str(protocol)),("model",c::str("test")),("base_url",c::str("https://example.com")),
+    ("limits",c::obj([("context_window",c::num(8192L)),("max_output_tokens",c::num(1024L))]))])
+}
+
+test "provider_wire_and_replay" {
+  let a = stream("anthropic_messages",fn(_ : c::ModelEvent) -> Unit { () })
+  for delta in [c::obj([("type",c::str("thinking_delta")),("thinking",c::str("thought"))]),
+    c::obj([("type",c::str("signature_delta")),("signature",c::str("sig"))])] {
+    anth_event(a,c::obj([("type",c::str("content_block_delta")),("delta",delta)]))
+  }
+  anth_event(a,c::obj([("type",c::str("content_block_stop"))]))
+  let ant = execution("anthropic_messages")
+  let entry = c::put(completed(a),"role",c::str("assistant"))
+  let sys = c::obj([("role",c::str("system")),("content",c::str("stable"))])
+  let body = wire(ant,[sys,entry],"Conversation",false)
+  debug_assert(c::encode(body).contains("cache_control") && c::encode(body).contains("sig"),"thinking signature")
+  debug_assert(endpoint(c::put(ant,"base_url",c::str("https://example.com/v1/messages")))=="https://example.com/v1/messages","no duplication")
+  let response = execution("openai_responses")
+  let reason = c::obj([("type",c::str("reasoning")),("encrypted_content",c::str("ciphertext"))])
+  let output = wire(response,[c::put(entry,"provider_context",c::arr([reason]))],"Conversation",false)
+  debug_assert(c::items(output,"input")[0].eq(reason),"encrypted reasoning")
+  let chat_exec = execution("openai_chat_completions")
+  let caps = c::obj([("single_system_message",c::flag(true)),("supports_developer_role",c::flag(true)),("parallel_tool_calls",c::flag(false))])
+  let chat_body = wire(c::put(chat_exec,"capabilities",caps),[sys,sys],"Conversation",false)
+  debug_assert(c::items(chat_body,"messages").length()==1 && c::text(c::items(chat_body,"messages")[0],"role")=="developer","explicit switches")
+  debug_assert(!c::enabled(chat_body,"parallel_tool_calls"),"parallel")
+  let codex = wire(execution("openai_codex_responses"),[sys],"Compaction",false)
+  debug_assert(codex.get("tools").is_none() && codex.get("max_output_tokens").is_none(),"independent summary")
+  for code in [400,401,403,429,500,529] {
+    let err = failure(code,"","","",json::Json::Null)
+    debug_assert(c::enabled(err,"retryable")==(code>=429),"retry classification")
+  }
+}
+
+test "provider_usage_meter" {
+  let data = c::obj([("input_tokens",c::num(30L)),("cache_read_input_tokens",c::num(40L)),("cache_creation_input_tokens",c::num(60L)),
+    ("cache_creation",c::obj([("ephemeral_1h_input_tokens",c::num(22L))])),("output_tokens",c::num(10L))])
+  let step = c::obj([("step_id",c::str("attempt")),("purpose",c::str("Compaction")),("started_at_ms",c::num(12L))])
+  let u = meter(data,execution("anthropic_messages"),step,100L)
+  debug_assert(c::count(u,"input_tokens")==130L && c::count(u,"cache_write_long_tokens")==22L,"cache accounting")
+  debug_assert(c::count(u,"gen_ms")==88L && u.get("context_tokens").is_none(),"independent")
+}
+
+fn read_header(w : World,fd : Int) -> String {
+  let mut raw = ""
+  while !raw.contains("\r\n\r\n") && raw.length()<65536 {
+    let b = tcp_read(w,fd,4096)
+    if b=="" { break }
+    raw+=b
+  }
+  raw
+}
+
+test "provider_websocket_and_http_connect" (w : World) {
+  let listener = tcp_listen(w,"127.0.0.1",0)
+  let port = tcp_local_port(w,listener)
+  let root = "127.0.0.1:"+port.to_string()
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let fd = tcp_accept(w,listener)
+      let raw = read_header(w,fd)
+      if ws::parse_client_handshake(raw) is Ok(handshake) {
+        let _ = tcp_write(w,fd,ws::build_server_handshake(handshake.key,None))
+        let decoder = ws::Decoder::new(ws::Role::Server,65536)
+        decoder.feed(tcp_read(w,fd,65536).to_bytes())
+        debug_assert(decoder.next_message() is Ok(Some(ws::Message::Text("request"))),"client mask")
+        let _ = tcp_write(w,fd,ws::encode_message(ws::Message::Text("reply"),None).to_string())
+      }
+      tcp_close(w,fd)
+      let proxy = tcp_accept(w,listener)
+      let header = read_header(w,proxy)
+      debug_assert(header.starts_with("CONNECT example.com:443 HTTP/1.1"),"CONNECT")
+      let _ = tcp_write(w,proxy,"HTTP/1.1 200 Connection established\r\n\r\n")
+      tcp_close(w,proxy)
+    })
+    let seen = StringBuilder::new()
+    let reply = request(w,"ws://"+root+"/responses","",c::obj(),"request",cancellation(),fn(v : String) -> Bool { seen.write_string(v); true })
+    if reply is Err(e) { debug_assert(false,e) }
+    debug_assert(seen.to_string()=="reply","websocket reply")
+    if dial::tcp_connect_timeout(w,"127.0.0.1",port,1500) is Ok(fd) && url::Url::parse("http://"+root) is Ok(u) {
+      let result = tunnel(w,fd,"example.com:443",u,cancellation())
+      debug_assert(result.is_ok(),"tunnel")
+      tcp_close(w,fd)
+    }
+  })
+  tcp_close(w,listener)
+}
+
+test "provider_truncated_http_400" (w : World) {
+  let listener = tcp_listen(w,"127.0.0.1",0)
+  let address = "http://127.0.0.1:"+tcp_local_port(w,listener).to_string()+"/responses"
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let fd = tcp_accept(w,listener)
+      let _ = read_header(w,fd)
+      let _ = tcp_write(w,fd,"HTTP/1.1 400 Bad Request\r\nX-Request-Id: req\r\nContent-Length: 44\r\n\r\n{")
+      tcp_close(w,fd)
+    })
+    let result = request(w,address,"",c::obj(),"",cancellation(),fn(_ : String) -> Bool { false })
+    debug_assert(result is Ok(reply) && reply.status==400 && reply.request_id=="req","lost 400 on truncated response")
+  })
+  tcp_close(w,listener)
+}

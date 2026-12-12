@@ -1,0 +1,66 @@
+import "agent_core" as c
+import "json"
+
+fn block(kind : String,value : String) -> json::Json { c::obj([("type",c::str(kind)),("text",c::str(value))]) }
+
+fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
+  let messages : Array[json::Json] = []
+  let systems : Array[json::Json] = []
+  let cache = c::obj([("type",c::str("ephemeral"))])
+  for entry in entries {
+    let role = c::text(entry,"role")
+    if role=="system" { if content(entry).trim()!="" { systems.push(block("text",content(entry))) }; continue }
+    let blocks : Array[json::Json] = []
+    if role=="assistant" {
+      for context in c::items(entry,"provider_context") {
+        if c::includes(["thinking","redacted_thinking"],c::text(context,"type")) { blocks.push(context) }
+      }
+      if content(entry)!="" { blocks.push(block("text",content(entry))) }
+      for inv in c::items(entry,"invocations") {
+        blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str("call")),("input",arguments(inv))]))
+      }
+    } else if role=="tool" {
+      let parts = [block("text",c::encode(c::field(entry,"data")))]
+      for image in c::items(entry,"images") {
+        let source = c::obj([("type",c::str("base64")),("media_type",c::field(image,"mime")),("data",c::field(image,"base64"))])
+        parts.push(c::obj([("type",c::str("image")),("source",source)]))
+      }
+      blocks.push(c::obj([("type",c::str("tool_result")),("tool_use_id",c::str(call_id(entry))),("content",c::arr(parts))]))
+    } else { blocks.push(block("text",content(entry))) }
+    if blocks.length()>0 { messages.push(message(if role=="tool" { "user" } else { role },c::arr(blocks))) }
+  }
+  let last = systems.length()-1
+  if last>=0 { systems[last]=c::put(systems[last],"cache_control",cache) }
+  cache_conversation(messages,cache)
+  let mut out = c::put(c::put(base,"messages",c::arr(messages)),"system",c::arr(systems))
+  if tools {
+    let def = tool_definition()
+    let spec = c::put(c::remove_keys(def,["parameters"]),"input_schema",c::field(def,"parameters"))
+    out=c::put(out,"tools",c::arr([c::put(spec,"cache_control",cache)]))
+  }
+  let thinking = c::field(execution,"thinking")
+  if c::text(thinking,"mode")=="budget" {
+    out=c::put(out,"thinking",c::obj([("type",c::str("enabled")),("budget_tokens",c::field(thinking,"value"))]))
+  } else if c::text(thinking,"mode")=="effort" {
+    out=c::put(out,"thinking",c::obj([("type",c::str("adaptive"))]))
+    out=c::put(out,"output_config",c::obj([("effort",c::field(thinking,"value"))]))
+  }
+  out
+}
+
+fn cache_conversation(messages : Array[json::Json],cache : json::Json) -> Unit {
+  let mut i = messages.length()
+  while i>0 {
+    i-=1
+    let blocks = c::items(messages[i],"content").copy()
+    let mut j = blocks.length()
+    while j>0 {
+      j-=1
+      let kind = c::text(blocks[j],"type")
+      if kind=="thinking" || kind=="redacted_thinking" || (kind=="text" && c::text(blocks[j],"text").trim()=="") { continue }
+      blocks[j]=c::put(blocks[j],"cache_control",cache)
+      messages[i]=c::put(messages[i],"content",c::arr(blocks))
+      return
+    }
+  }
+}

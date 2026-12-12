@@ -1,0 +1,37 @@
+import "agent_core" as c
+import "json"
+
+fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
+  let input : Array[json::Json] = []
+  let mut instructions = ""
+  for entry in entries {
+    let role = c::text(entry,"role")
+    if role=="system" { instructions+=content(entry); continue }
+    if role=="assistant" {
+      for item in c::items(entry,"provider_context") {
+        if c::text(item,"type")=="reasoning" { input.push(item) }
+      }
+      if content(entry)!="" { input.push(message("assistant",c::str(content(entry)))) }
+      for inv in c::items(entry,"invocations") {
+        input.push(c::obj([("type",c::str("function_call")),("name",c::str("call")),("call_id",c::str(call_id(inv))),
+          ("arguments",c::str(c::encode(arguments(inv))))]))
+      }
+    } else if role=="tool" {
+      let result = c::encode(c::field(entry,"data"))
+      let parts = [block("input_text",result)]
+      for image in c::items(entry,"images") {
+        parts.push(c::obj([("type",c::str("input_image")),("image_url",c::str(data_uri(image)))]))
+      }
+      input.push(c::obj([("type",c::str("function_call_output")),("call_id",c::str(call_id(entry))),
+        ("output",if parts.length()>1 { c::arr(parts) } else { c::str(result) })]))
+    } else { input.push(message("user",c::str(content(entry)))) }
+  }
+  let mut out = c::put(c::put(c::put(base,"input",c::arr(input)),"instructions",c::str(instructions)),"store",c::flag(false))
+  if tools { out=c::put(out,"tools",c::arr([c::put(tool_definition(),"type",c::str("function"))])) }
+  let thinking = c::field(execution,"thinking")
+  if c::text(thinking,"mode")=="effort" {
+    out=c::put(out,"reasoning",c::obj([("effort",c::field(thinking,"value"))]))
+    out=c::put(out,"include",c::arr([c::str("reasoning.encrypted_content")]))
+  }
+  out
+}

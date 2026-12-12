@@ -1,0 +1,88 @@
+import "agent_core" as c
+
+pub struct SessionQuery {
+  pub io : StoreIo
+  pub directory : String
+  pub session : String
+}
+
+pub fn query(io : StoreIo,root : String,id : String) -> Result[SessionQuery,String] {
+  if !c::valid_session(id) { return Err("invalid session id") }
+  Ok(SessionQuery::{io:io,directory:root+"/"+id+"/segments",session:id})
+}
+
+pub struct Store {
+  pub reader : SessionQuery
+  pub mut state : c::SessionState
+  pub mut seq : Int64
+  pub mut path : String
+  pub mut bytes : Int64
+  pub mut sealed : Array[String]
+  pub mut threshold : Int64
+  mut poisoned : Bool
+}
+
+pub fn Store::close(self : Store) -> Unit {
+  self.poisoned = true
+  self.reader.io.release()
+}
+
+pub fn open_store(io : StoreIo,root : String,id : String) -> Result[Store,String] {
+  let q = query(io,root,id)?
+  match io.acquire(root+"/"+id) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  let result = recover(q)
+  if result.is_err() { io.release() }
+  result
+}
+
+fn write_batch(store : Store,batch : Array[c::SessionEvent],rotate : Bool) -> Result[Unit,String] {
+  let q = store.reader
+  let bytes = StringBuilder::new()
+  let mut next = store.state
+  for i,event in batch {
+    let seq = store.seq+i.to_int64()+1L
+    bytes.write_string(c::make_line(q.session,seq,i.to_int64(),batch.length().to_int64(),event)?)
+    next = c::fold(next,event)
+  }
+  let path = if rotate { q.directory+"/"+c::event_id(q.session,store.seq+1L)?+".jsonl" } else { store.path }
+  let data = bytes.take_bytes()
+  match q.io.append(path,data,true) {
+    Err(e) => {
+      // An ambiguous sync must be resolved by a fresh recovery under lock.
+      store.poisoned = true
+      return Err(e)
+    }
+    Ok(_) => ()
+  }
+  if rotate {
+    store.sealed.push(store.path)
+    store.bytes = 0L
+    store.path = path
+  }
+  store.bytes += data.length().to_int64()
+  store.state = next
+  store.seq += batch.length().to_int64()
+  Ok(())
+}
+
+pub fn Store::commit(self : Store,batch : Array[c::SessionEvent]) -> Result[Unit,String] {
+  if self.poisoned || batch.length()==0 { return Err("inactive or empty store batch") }
+  let mut rotate = false
+  if self.bytes>=self.threshold {
+    for e in batch { if e is c::SessionEvent::Snapshot(_) { rotate = true } }
+  }
+  if rotate && !(batch[0] is c::SessionEvent::Snapshot(_)) {
+    // Preserve a ContextApplied+Snapshot batch intact. The leading checkpoint
+    // describes the pre-batch state and is itself independently recoverable.
+    write_batch(self,[c::snapshot(self.state)],true)?
+    rotate = false
+  }
+  write_batch(self,batch,rotate)
+}
+
+pub fn Store::checkpoint(self : Store) -> Result[Unit,String] {
+  self.commit([c::snapshot(self.state)])
+}

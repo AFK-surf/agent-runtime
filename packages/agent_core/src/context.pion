@@ -1,0 +1,110 @@
+import "json"
+
+pub fn prefix(value : String,limit : Int) -> String {
+  if limit <= 0 { return "" }
+  if value.length()<=limit { return value }
+  let mut n = limit
+  while n>0 && (value.code_unit_at(n) & 192)==128 { n -= 1 }
+  value.slice(0,n)
+}
+
+pub fn entry_tokens(entry : json::Json) -> Int64 {
+  let bytes = encode(remove_keys(entry,["images","usage","completed_at_ms","step_id","provider_calls"])).length().to_int64()
+  (bytes+3L)/4L + 8192L * items(entry,"images").length().to_int64()
+}
+
+pub fn estimate(s : SessionState) -> Int64 {
+  if s.token_anchor.is_null() { return 0L }
+  let mut total = count(s.token_anchor,"tokens")
+  let start = count(s.token_anchor,"offset").to_int()
+  for i in start..s.entries.length() { total += entry_tokens(s.entries[i]) }
+  for input in s.unconsumed_inputs { total += entry_tokens(input) }
+  for inv in s.pending_tools {
+    if !enabled(inv,"delivered") || !field(inv,"result").is_null() { total += entry_tokens(result_entry(inv)) }
+  }
+  for n in s.pending_notices { total += entry_tokens(n) }
+  total
+}
+
+/// Closed boundaries are the only legal cut points. In particular the
+/// newest assistant entry may have no projected results yet.
+pub fn keep_range(s : SessionState,budget : Int64) -> (Int,Int) {
+  if s.entries.length()==0 { return (0,0) }
+  let open : Map[String,Bool] = Map::new()
+  let closed : Array[Int] = []
+  let mut end = 1
+  for i in 1..s.entries.length() {
+    let e = s.entries[i]
+    if text(e,"role")=="tool" {
+      let id = text(e,"invocation_id")
+      if open.get(id).is_none() { break }
+      let _ = open.remove(id)
+    } else {
+      if open.length()!=0 { break }
+      for inv in items(e,"invocations") { open.set(text(inv,"invocation_id"),true) }
+    }
+    if open.length()==0 { end=i+1; closed.push(end) }
+  }
+  let mut remaining = count(s.context_config,"keep_recent_tokens",20000L).min(budget/2L)
+  let mut target = end
+  while target>1 {
+    remaining-=entry_tokens(s.entries[target-1])
+    if remaining<0L { break }
+    target-=1
+  }
+  // The first boundary follows at least one group, so maintenance progresses.
+  for boundary in closed { if boundary>=target { return (boundary,end) } }
+  (end,end)
+}
+
+pub fn summary_material(s : SessionState,cut : Int,budget : Int64,end : Int = -1) -> String {
+  let limit = if budget>1048576L { 1048576 } else { budget.to_int() }
+  let out = StringBuilder::new()
+  let mut left = limit
+  let tail = if end<0 { s.entries.length() } else { end }
+  let reserve = if tail<s.entries.length() { (limit/2).min(16000) } else { 0 }
+  for i in 0..s.entries.length() {
+    if i>=cut && i<tail { continue }
+    let available = if i<cut { left-reserve } else { left }
+    if available<=0 { continue }
+    let e = s.entries[i]
+    let tool = text(e,"role")=="tool"
+    let max_bytes = if tool { 2000 } else { 16000 }
+    let data = field(e,"data")
+    let body = if tool {
+      text(e,"tool")+" exit="+encode(field(data,"exit_code"))+" "+encode(data)
+    } else {
+      encode(arr(items(e,"invocations")))+" "+text(e,"role")+" "+text(e,"assistant_text",text(e,"content"))
+    }
+    let part = prefix(body+"\n",if available<max_bytes {available} else {max_bytes})
+    out.write_string(part)
+    left -= part.length()
+  }
+  out.to_string()
+}
+
+fn apply_context(s : SessionState,e : json::Json) -> SessionState {
+  let current = e.get("initial_tools").unwrap_or(s.initial_tools)
+  let entries = initial_entries(s.system_prompt,current)
+  let doc = text(e,"document","No summary available. Use history.list and agent://history/<event-id> to inspect earlier work.")
+  entries.push(obj([("role",str("user")),("content",str(doc)),("runtime_generated",flag(true))]))
+  let range = field(e,"kept_range")
+  let start = count(range,"start",s.entries.length().to_int64())
+  let end = count(range,"end",s.entries.length().to_int64())
+  if start>=1L && start<end && end<=s.entries.length().to_int64() {
+    for i in start.to_int()..end.to_int() { entries.push(s.entries[i]) }
+  }
+  let pending : Array[json::Json] = []
+  let carried : Array[json::Json] = []
+  for inv in items(e,"carried_tools") {
+    pending.push(put(inv,"delivered",flag(true)))
+    carried.push(obj([("invocation_id",field(inv,"invocation_id")),("tool",field(inv,"tool")),("action",field(inv,"action"))]))
+  }
+  if carried.length()>0 {
+    entries.push(obj([("role",str("user")),("runtime_generated",flag(true)),("content",str("Carried tool calls: "+encode(arr(carried))))]))
+  }
+  SessionState::{..s,initial_tools:current,announced_tools:current.get("versions").unwrap_or(s.announced_tools),known_tools:current.get("versions").unwrap_or(s.known_tools),
+    generation:count(e,"new_generation"),entries:entries,pending_tools:pending,
+    auto_wait:json::Json::Null,context_attempts:0L,token_anchor:json::Json::Null,last_step_failure:json::Json::Null,
+    consecutive_provider_failures:0L,answered:false}
+}

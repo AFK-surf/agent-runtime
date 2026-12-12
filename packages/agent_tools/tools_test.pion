@@ -1,0 +1,89 @@
+import "agent_core" as c
+import "json"
+import "agent_model" as m
+import "fs"
+
+test "tools_permissions_versions" {
+  let isolated = c::obj([("host_isolated",c::flag(true))])
+  let sub = c::obj([("subtask",c::flag(true))])
+  for name in ["chat_state","chat_create","session_send"] { debug_assert(allowed(isolated,name),"host delegated tools") }
+  for name in ["chat_state","chat_post","chat_leave","session_send"] { debug_assert(!allowed(sub,"stillfail."+name),"subtask speaks") }
+  debug_assert(!allowed(c::put(isolated,"deny",c::arr([c::str("chat_post")])),"stillfail.chat_post"),"explicit deny")
+  let r = registry(sub)
+  let known = c::field(r.catalog(),"versions")
+  debug_assert(authorize(r,known,"file.edit").is_ok(),"initial version")
+  r.register("file.edit","changed",c::obj(),json::Json::Null)
+  debug_assert(authorize(r,known,"file.edit").is_err(),"version fence")
+  r.register("stillfail.slack_api","slack",c::obj(),c::obj())
+  debug_assert(authorize(r,c::field(r.catalog(),"versions"),"stillfail.slack_api",c::obj([("method",c::str("chat.postMessage"))])).is_err(),"writes")
+  debug_assert(!allowed(c::obj([("no_local_tools",c::flag(true))]),"shell.run"),"local tools")
+  debug_assert(c::keys(registry(c::obj([("text_only",c::flag(true))])).definitions).length()==0,"text only")
+}
+
+test "tools_real_files_and_process" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tools-*").unwrap_or("")
+  debug_assert(dir!="","temp directory")
+  let io = files(w)
+  let args = c::obj([("path",c::str("note.txt")),("content",c::str("abc abc"))])
+  debug_assert(file_tool(io,dir,"file.write",args).is_ok(),"write")
+  let edit = c::obj([("path",c::str("note.txt")),("old",c::str("abc")),("new",c::str("xyz"))])
+  debug_assert(file_tool(io,dir,"file.edit",edit).is_err(),"ambiguous")
+  debug_assert(file_tool(io,dir,"file.edit",c::put(edit,"all",c::flag(true))).is_ok(),"all")
+  let page = file_tool(io,dir,"file.read",c::put(args,"limit",c::num(3L))).unwrap_or(c::obj())
+  debug_assert(c::text(page,"content")=="xyz","byte range")
+  debug_assert(image_mime("RIFF0000WEBP".to_bytes())=="image/webp","webp")
+  debug_assert(image_mime("\xff\xd8\xff".to_bytes())=="image/jpeg","jpeg")
+  debug_assert(image_mime("GIF89a".to_bytes())=="image/gif","gif")
+  let _ = io.write(dir+"/img","\x89PNG\r\n\x1a\n".to_bytes(),true)
+  let image = file_tool(io,dir,"file.read",c::put(args,"path",c::str("img"))).unwrap_or(c::obj())
+  debug_assert(c::items(image,"images").length()==1,"png")
+  let grep = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("x.z"))])).unwrap_or(c::obj())
+  debug_assert(c::items(grep,"entries").length()==1,"grep")
+  debug_assert(io.write(dir+"/.gitignore","skip.txt\n".to_bytes(),true).is_ok(),"ignore")
+  debug_assert(io.write(dir+"/skip.txt","xyz".to_bytes(),true).is_ok(),"ignored file")
+  let matched = file_tool(io,dir,"file.glob",c::obj([("pattern",c::str("*.txt"))])).unwrap_or(c::obj())
+  debug_assert(c::field(matched,"entries").eq(c::arr([c::str("note.txt")])),"gitignore")
+  let result = processes(w).run("printf hello",dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  debug_assert(c::text(result,"tail")=="hello" && c::count(result,"exit_code")==0L,"shell")
+  let timeout = processes(w).run("exec sleep 5",dir,dir+"/timeout.log",25L,m::cancellation()).unwrap_or(c::obj())
+  debug_assert(c::text(timeout,"outcome")=="TimedOut" && c::count(timeout,"exit_code")!=0L,"timeout")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "tools_mcp_canonical_images" {
+  let png = c::obj([("type",c::str("image")),("mimeType",c::str("image/png")),("data",c::str("iVBORw0KGgo="))])
+  let text = c::obj([("type",c::str("text")),("text",c::str("caption"))])
+  let raw = c::obj([("content",c::arr([png,text]))])
+  let data = mcp_content(raw).unwrap_or(c::obj())
+  debug_assert(c::items(data,"images").length()==1 && c::field(data,"content").eq(c::arr([text])),"one canonical payload")
+  let fake = c::put(png,"mimeType",c::str("image/jpeg"))
+  debug_assert(mcp_content(c::put(raw,"content",c::arr([fake]))).is_err(),"reject mismatched media type")
+}
+
+test "review_indirect_speaks" {
+  for policy in [c::obj([("subtask",c::flag(true))]),c::obj([("deny_speaks",c::flag(true))])] {
+    let r = registry(policy)
+    let proxy = "stillfail.station_tool"
+    r.register(proxy,"station",c::obj(),c::obj())
+    let known = c::field(r.catalog(),"versions")
+    let slack = c::obj([("name",c::str("slack_api")),("arguments",c::obj([("method",c::str("chat.postMessage"))]))])
+    let nested = c::obj([("name",c::str("station_tool")),("arguments",slack)])
+    for args in [c::obj(),c::obj([("name",c::str("chat_post"))]),slack,nested] {
+      debug_assert(authorize(r,known,proxy,args).is_err(),"indirect SPEAKS")
+    }
+    let safe = c::put(slack,"arguments",c::obj([("method",c::str("users.info"))]))
+    debug_assert(authorize(r,known,proxy,safe).is_ok(),"read only")
+    let mut deep = safe
+    for i in 0..20 { deep=c::put(nested,"arguments",deep) }
+    debug_assert(authorize(r,known,proxy,deep).is_err(),"bounded recursion")
+  }
+}
+
+test "review_utf8_shell_tail" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tail-*").unwrap_or("")
+  debug_assert(dir!="","temp directory")
+  let result = processes(w).run("printf '中文%.0s' $(seq 1 1500)",dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  let _ = fs::remove_all(w,dir)
+  let tail = c::text(result,"tail")
+  debug_assert(tail.length()==8190 && tail.ends_with("中文"),"utf8 boundary")
+}

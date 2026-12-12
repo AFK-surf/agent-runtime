@@ -1,0 +1,52 @@
+import "agent_core" as c
+import "json"
+
+fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
+  let caps = c::field(execution,"capabilities")
+  let system = if c::enabled(caps,"supports_developer_role") { "developer" } else { "system" }
+  let messages : Array[json::Json] = []
+  let images : Array[json::Json] = []
+  let mut single = ""
+  for entry in entries {
+    let role = c::text(entry,"role")
+    if role!="tool" && images.length()>0 { messages.push(message("user",c::arr(images.copy()))); images.clear() }
+    if role=="system" {
+      if c::enabled(caps,"single_system_message") { single+=content(entry)+"\n" }
+      else { messages.push(message(system,c::str(content(entry)))) }
+    } else if role=="tool" {
+      messages.push(c::put(message("tool",c::str(c::encode(c::field(entry,"data")))),"tool_call_id",c::str(call_id(entry))))
+      for image in c::items(entry,"images") {
+        images.push(c::obj([("type",c::str("image_url")),("image_url",c::obj([("url",c::str(data_uri(image)))]))]))
+      }
+    } else if role=="assistant" {
+      let mut msg = message(role,c::str(content(entry)))
+      let calls : Array[json::Json] = []
+      for inv in c::items(entry,"invocations") {
+        let f = c::obj([("name",c::str("call")),("arguments",c::str(c::encode(arguments(inv))))])
+        calls.push(c::obj([("type",c::str("function")),("id",c::str(call_id(inv))),("function",f)]))
+      }
+      if calls.length()>0 { msg=c::put(msg,"tool_calls",c::arr(calls)) }
+      if c::enabled(entry,"runtime_generated") && c::text(c::field(execution,"thinking"),"mode","off")!="off" {
+        msg=c::put(msg,"reasoning_content",c::str("Receive the runtime update."))
+      }
+      for item in c::items(entry,"provider_context") {
+        if c::text(item,"type")=="reasoning_content" { msg=c::put(msg,"reasoning_content",c::field(item,"text")) }
+      }
+      messages.push(msg)
+    } else { messages.push(message("user",c::str(content(entry)))) }
+  }
+  if images.length()>0 { messages.push(message("user",c::arr(images))) }
+  let result : Array[json::Json] = []
+  if single!="" { result.push(message(system,c::str(single))) }
+  for m in messages { result.push(m) }
+  let key = if c::enabled(caps,"use_max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" }
+  let limited = c::put(base,key,c::field(c::field(execution,"limits"),"max_output_tokens"))
+  let mut out = c::put(c::put(limited,"messages",c::arr(result)),"stream_options",c::obj([("include_usage",c::flag(true))]))
+  let thinking = c::field(execution,"thinking")
+  if c::text(thinking,"mode")=="effort" { out=c::put(out,"reasoning_effort",c::field(thinking,"value")) }
+  if tools {
+    let def = c::obj([("type",c::str("function")),("function",tool_definition())])
+    out=c::put(c::put(out,"tools",c::arr([def])),"parallel_tool_calls",c::flag(c::enabled(caps,"parallel_tool_calls")))
+  }
+  out
+}

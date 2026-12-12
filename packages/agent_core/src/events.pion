@@ -1,0 +1,131 @@
+import "json"
+
+/// Each payload is an immutable JSON object. The tag belongs to the enum,
+/// including when preserving unknown optional fields from a newer writer.
+pub enum SessionEvent {
+  SessionCreated(json::Json)
+  ConfigUpdated(json::Json)
+  InputAppended(json::Json)
+  TurnStarted(json::Json)
+  TurnCancelRequested(json::Json)
+  TurnFinished(json::Json)
+  StepStarted(json::Json)
+  StepCompleted(json::Json)
+  StepFailed(json::Json)
+  StepInterrupted(json::Json)
+  AutoWaitEnded(json::Json)
+  ToolCancelRequested(json::Json)
+  ToolResult(json::Json)
+  ContextFailed(json::Json)
+  ContextApplied(json::Json)
+  DeadlineReached(json::Json)
+  RuntimeFault(json::Json)
+  Snapshot(json::Json)
+}
+
+pub fn event_json(e : SessionEvent) -> json::Json {
+  match e {
+    SessionEvent::SessionCreated(data) => put(data,"type",str("SessionCreated"))
+    SessionEvent::ConfigUpdated(data) => put(data,"type",str("ConfigUpdated"))
+    SessionEvent::InputAppended(data) => put(data,"type",str("InputAppended"))
+    SessionEvent::TurnStarted(data) => put(data,"type",str("TurnStarted"))
+    SessionEvent::TurnCancelRequested(data) => put(data,"type",str("TurnCancelRequested"))
+    SessionEvent::TurnFinished(data) => put(data,"type",str("TurnFinished"))
+    SessionEvent::StepStarted(data) => put(data,"type",str("StepStarted"))
+    SessionEvent::StepCompleted(data) => put(data,"type",str("StepCompleted"))
+    SessionEvent::StepFailed(data) => put(data,"type",str("StepFailed"))
+    SessionEvent::StepInterrupted(data) => put(data,"type",str("StepInterrupted"))
+    SessionEvent::AutoWaitEnded(data) => put(data,"type",str("AutoWaitEnded"))
+    SessionEvent::ToolCancelRequested(data) => put(data,"type",str("ToolCancelRequested"))
+    SessionEvent::ToolResult(data) => put(data,"type",str("ToolResult"))
+    SessionEvent::ContextFailed(data) => put(data,"type",str("ContextFailed"))
+    SessionEvent::ContextApplied(data) => put(data,"type",str("ContextApplied"))
+    SessionEvent::DeadlineReached(data) => put(data,"type",str("DeadlineReached"))
+    SessionEvent::RuntimeFault(data) => put(data,"type",str("RuntimeFault"))
+    SessionEvent::Snapshot(data) => put(data,"type",str("Snapshot"))
+  }
+}
+
+fn required(data : json::Json,keys : Array[String]) -> Result[json::Json,String] {
+  if data.as_obj().is_none() { return Err("invalid payload") }
+  for key in keys {
+    if field(data,key).is_null() { return Err("missing " + key) }
+  }
+  Ok(data)
+}
+
+pub fn migrate_event(version : Int64, value : json::Json) -> Result[SessionEvent,String] {
+  if version != 1L { return Err("unsupported event schema") }
+  let data = remove_keys(value,["type"])
+  match text(value,"type") {
+    "SessionCreated" => Ok(SessionEvent::SessionCreated(required(data,["session_id","created_at_ms","selection","system_prompt","workspace","context_config","initial_tools"])?))
+    "ConfigUpdated" => Ok(SessionEvent::ConfigUpdated(required(data,["updated_at_ms"])?))
+    "InputAppended" => Ok(SessionEvent::InputAppended(required(data,["input"])?))
+    "TurnStarted" => Ok(SessionEvent::TurnStarted(required(data,["turn_id","started_at_ms"])?))
+    "TurnCancelRequested" => Ok(SessionEvent::TurnCancelRequested(required(data,["turn_id","reason","requested_at_ms"])?))
+    "TurnFinished" => Ok(SessionEvent::TurnFinished(required(data,["turn_id","outcome","outstanding","finished_at_ms"])?))
+    "StepStarted" => Ok(SessionEvent::StepStarted(required(data,["step_id","purpose","input_ids","tool_changes","notices","outstanding","max_output_tokens","input_budget","started_at_ms"])?))
+    "StepCompleted" => Ok(SessionEvent::StepCompleted(required(data,["step_id","purpose","assistant_text","provider_calls","invocations","completed_at_ms"])?))
+    "StepFailed" => Ok(SessionEvent::StepFailed(required(data,["step_id","error","failed_at_ms"])?))
+    "StepInterrupted" => Ok(SessionEvent::StepInterrupted(required(data,["step_id","reason","interrupted_at_ms"])?))
+    "AutoWaitEnded" => Ok(SessionEvent::AutoWaitEnded(required(data,["step_id","reason","ended_at_ms"])?))
+    "ToolCancelRequested" => Ok(SessionEvent::ToolCancelRequested(required(data,["invocation_id","requested_at_ms"])?))
+    "ToolResult" => Ok(SessionEvent::ToolResult(required(data,["invocation_id","tool","outcome","data","completed_at_ms"])?))
+    "ContextFailed" => Ok(SessionEvent::ContextFailed(required(data,["generation","purpose","message","failed_at_ms"])?))
+    "ContextApplied" => Ok(SessionEvent::ContextApplied(required(data,["new_generation","purpose","carried_tools","applied_at_ms"])?))
+    "DeadlineReached" => Ok(SessionEvent::DeadlineReached(required(data,["kind","reached_at_ms"])?))
+    "RuntimeFault" => Ok(SessionEvent::RuntimeFault(required(data,["fingerprint","stage","message","occurred_at_ms"])?))
+    "Snapshot" => Ok(SessionEvent::Snapshot(required(data,["state_schema_version","state"])?))
+    _ => Err("unknown event type")
+  }
+}
+
+pub struct Envelope {
+  pub event_id : String
+  pub seq : Int64
+  pub batch_index : Int64
+  pub batch_count : Int64
+  pub event : SessionEvent
+}
+
+pub fn make_line(session : String,seq : Int64,index : Int64,size : Int64,e : SessionEvent) -> Result[String,String] {
+  let id = event_id(session,seq)?
+  let payload = event_json(e)
+  let _ = migrate_event(1L,payload)?
+  let line = json::stringify(obj([("event_id",str(id)),("schema_version",num(1L)),
+    ("batch_index",num(index)),("batch_count",num(size)),("event",payload)]))?
+  Ok(line+"\n")
+}
+
+pub fn parse_line(session : String,line : String) -> Result[Envelope,String] {
+  let value = decode(line)?
+  let id = text(value,"event_id")
+  let seq = sequence(session,id)?
+  let index = count(value,"batch_index",-1L)
+  let size = count(value,"batch_count")
+  if index < 0L || index >= size { return Err("invalid batch") }
+  let e = migrate_event(count(value,"schema_version"),field(value,"event"))?
+  Ok(Envelope::{event_id:id,seq:seq,batch_index:index,batch_count:size,event:e})
+}
+
+pub enum Purpose {
+  Conversation
+  Compaction
+  Handoff
+}
+
+pub struct Usage {
+  pub call_id : String
+  pub at_ms : Int64
+  pub model : String
+  pub purpose : Purpose
+  pub input_tokens : Int64
+  pub cached_input_tokens : Int64
+  pub cache_write_tokens : Int64
+  pub cache_write_long_tokens : Int64
+  pub output_tokens : Int64
+  pub reasoning_tokens : Int64
+  pub context_tokens : Option[Int64]
+  pub context_window : Option[Int64]
+  pub gen_ms : Int64
+}

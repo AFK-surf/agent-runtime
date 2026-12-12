@@ -1,0 +1,182 @@
+import "websocket"
+import "fs"
+import "agent_model" as m
+import "agent_core" as c
+import "json"
+import "base64"
+import "glob"
+import "regex"
+
+fn disk_read(w : World,path : String,pos : Int64,limit : Int) -> Result[Bytes,String] {
+  let meta = fs::stat(w,path)?
+  if !(meta.kind is fs::FileKind::File) { return Err("expected regular file") }
+  let f = fs::open_read(w,path)?
+  let result = read_range(w,f,pos,limit)
+  fs::close(w,f)?
+  result
+}
+
+fn read_range(w : World,f : fs::File,pos : Int64,limit : Int) -> Result[Bytes,String] {
+  let _ = fs::seek(w,f,pos,fs::Whence::Start)?
+  let out = StringBuilder::new()
+  while out.length()<limit {
+    match fs::read(w,f,limit-out.length())? {
+      Data(b) => out.write_bytes(b)
+      Eof => break
+    }
+  }
+  Ok(out.take_bytes())
+}
+
+pub fn files(w : World) -> m::FileSystem {
+  m::FileSystem::{
+    open_read_nofollow:fn(path : String) -> Result[String,String] {
+      let f = match fs::open_read_nofollow(w,path) {
+        Ok(file) => file
+        Err(_) => return Err("cannot open credential file")
+      }
+      let value = read_secret(w,f)
+      let closed = fs::close(w,f)
+      if closed.is_err() { return Err("cannot close credential file") }
+      value
+    },
+    size:fn(path : String) -> Result[Int64,String] { let meta = fs::stat(w,path)?; Ok(meta.size) },
+    read:fn(path : String,pos : Int64,n : Int) -> Result[Bytes,String] { disk_read(w,path,pos,n) },
+    write:fn(path : String,b : Bytes,exclusive : Bool) -> Result[Unit,String] {
+      if exclusive {
+        let f = fs::create_new(w,path)?
+        let result = fs::write_all(w,f,b)
+        fs::close(w,f)?
+        result?
+      } else { fs::write_atomic(w,path,b)? }
+      Ok(())
+    },
+    list:fn(path : String) -> Result[Array[json::Json],String] {
+      let out : Array[json::Json] = []
+      let entries = fs::read_dir(w,path)?
+      for e in entries {
+        let kind = match e.kind { File => "file"; Dir => "dir"; Symlink => "link"; Other => "other" }
+        out.push(c::obj([("name",c::str(e.name)),("kind",c::str(kind))]))
+      }
+      Ok(out)
+    }
+  }
+}
+
+pub fn resolve(root : String,path : String) -> String {
+  if path.starts_with("/") || (path.length()>2 && path.code_unit_at(1)==58) { path } else { root+"/"+path }
+}
+
+pub fn image_mime(bytes : Bytes) -> String {
+  let s = bytes.to_string()
+  if s.starts_with("\x89PNG\r\n\x1a\n") { return "image/png" }
+  if s.starts_with("\xff\xd8\xff") { return "image/jpeg" }
+  if s.starts_with("GIF89a") || s.starts_with("GIF87a") { return "image/gif" }
+  if s.length()>=12 && s.starts_with("RIFF") && s.slice(8,12)=="WEBP" { return "image/webp" }
+  ""
+}
+
+fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json::Json,String] {
+  let offset = c::count(args,"offset")
+  let limit = c::count(args,"limit",8192L)
+  if offset<0L || limit<=0L || limit>1048576L { return Err("invalid byte range") }
+  let size = io.size(path)?
+  let mime = image_mime(io.read(path,0L,12)?)
+  if mime!="" {
+    if offset!=0L || size>20971520L { return Err("images require offset 0 and at most 20 MiB") }
+    let bytes = io.read(path,0L,20971521)?
+    if bytes.length()>20971520 { return Err("image too large") }
+    let image = c::obj([("mime",c::str(mime)),("base64",c::str(base64::encode(bytes)))])
+    return Ok(c::obj([("images",c::arr([image])),("size",c::num(size))]))
+  }
+  let b = io.read(path,offset,limit.to_int())?
+  let next = offset+b.length().to_int64()
+  let data = c::obj([("size",c::num(size)),("next_offset",c::num(next)),("eof",c::flag(next>=size))])
+  if !websocket::validate_utf8(b) { return Ok(c::put(data,"base64",c::str(base64::encode(b)))) }
+  Ok(c::put(data,"content",c::str(b.to_string())))
+}
+
+fn enumerate(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {
+  let limit = c::count(args,"limit",100L).clamp(1L,1000L).to_int()
+  let pattern = c::text(args,"pattern")
+  let globber = match glob::compile(if name=="file.glob" { pattern } else { "**" }) {
+    Ok(v) => v
+    Err(_) => return Err("invalid glob pattern")
+  }
+  let re = match regex::compile(if name=="file.grep" { pattern } else { "." }) {
+    Ok(v) => v
+    Err(_) => return Err("invalid regular expression")
+  }
+  let stack = glob::GitignoreStack::new()
+  let dirs = [root]
+  let result : Array[json::Json] = []
+  let mut scanned = 0
+  while dirs.length()>0 && result.length()<limit && scanned<100000 {
+    let dir = dirs.pop().unwrap_or(root)
+    if name!="file.list" && io.read(dir+"/.gitignore",0L,1048576) is Ok(bytes) {
+      let builder = glob::GitignoreBuilder::new(dir)
+      let _ = builder.add_str(bytes.to_string())
+      if builder.build() is Ok(rules) { stack.push(rules) }
+    }
+    let entries = io.list(dir)?
+    for e in entries {
+      if result.length()>=limit || scanned>=100000 { break }
+      scanned+=1
+      if name=="file.list" { result.push(e); continue }
+      let path = dir+"/"+c::text(e,"name")
+      let is_dir = c::text(e,"kind")=="dir"
+      if c::text(e,"name")==".git" || stack.is_ignored(path,is_dir) { continue }
+      if is_dir { dirs.push(path); continue }
+      if c::text(e,"kind")!="file" { continue }
+      let rel = path.slice(root.length()+1,path.length())
+      if name=="file.glob" {
+        if globber.is_match(rel) { result.push(c::str(rel)) }
+      } else if io.read(path,0L,2097152) is Ok(b) && websocket::validate_utf8(b) {
+        for i,line in b.to_string().split("\n") {
+          if result.length()>=limit { break }
+          if re.is_match(line) { result.push(c::obj([("path",c::str(rel)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(line,512)))])) }
+        }
+      }
+    }
+  }
+  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(scanned>=100000 || result.length()>=limit))]))
+}
+
+pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {
+  let path = resolve(root,c::text(args,"path","."))
+  if name=="file.read" { return read_file(io,path,args) }
+  if name=="file.write" || name=="file.edit" {
+    let mut content = c::text(args,"content")
+    if name=="file.edit" {
+      let old = c::text(args,"old")
+      if old=="" || args.get_str("new").is_none() { return Err("old and new are required") }
+      let bytes = io.read(path,0L,16777217)?
+      if bytes.length()>16777216 || !websocket::validate_utf8(bytes) { return Err("edit requires UTF-8 up to 16 MiB") }
+      let src = bytes.to_string()
+      let n = src.split(old).length()-1
+      if n==0 || (n>1 && !c::enabled(args,"all")) { return Err("edit conflict") }
+      content=src.replace(old,c::text(args,"new"))
+    } else if args.get_str("content").is_none() { return Err("missing content") }
+    io.write(path,content.to_bytes(),c::enabled(args,"create_new"))?
+    return Ok(c::obj([("bytes",c::num(content.length().to_int64()))]))
+  }
+  enumerate(io,path,name,args)
+}
+
+/// Never inspect a path and then reopen it. Both checks and the bounded read
+/// refer to the handle returned by the no-follow open.
+fn read_secret(w : World,f : fs::File) -> Result[String,String] {
+  let meta = match fs::file_metadata(w,f) {
+    Ok(v) => v
+    Err(_) => return Err("cannot inspect credential file")
+  }
+  if !(meta.kind is fs::FileKind::File) || meta.mode!=384 || meta.size<=0L || meta.size>65536L {
+    return Err("credential requires a nonempty regular file with mode 0600")
+  }
+  let bytes = match read_range(w,f,0L,65537) {
+    Ok(b) => b
+    Err(_) => return Err("cannot read credential file")
+  }
+  if bytes.length()>65536 || !websocket::validate_utf8(bytes) { return Err("invalid credential encoding") }
+  Ok(bytes.to_string())
+}

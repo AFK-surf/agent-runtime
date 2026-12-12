@@ -1,0 +1,66 @@
+import "agent_core" as c
+import "fs"
+import "proc"
+
+fn storage_case(w : World,root : String) -> Result[Unit,String] {
+  let id = "00000000000000000000000000"
+  let store = open_store(disk(w),root,id)?
+  debug_assert(open_store(disk(w),root,id) is Err("SessionLocked"),"single writer")
+  let other = open_store(disk(w),root,"00000000000000000000000001")?
+  other.close()
+  let created = c::SessionEvent::SessionCreated(c::obj([("session_id",c::str(id)),("created_at_ms",c::num(1L)),
+    ("selection",c::obj()),("workspace",c::str(".")),("system_prompt",c::str("test")),
+    ("context_config",c::obj()),("initial_tools",c::obj())]))
+  store.commit([created])?
+  let text = StringBuilder::new()
+  for i in 0..65537 { text.write_string("0123456789abcdef") }
+  let result = c::SessionEvent::InputAppended(c::obj([("input",c::obj([("content",c::str(text.to_string())),
+    ("input_id",c::num(7L))]))]))
+  store.threshold = 1024L
+  let update = c::SessionEvent::ConfigUpdated(c::obj([("updated_at_ms",c::num(8L))]))
+  store.commit([result,update])?
+  let original = store.path
+  debug_assert(store.sealed.length()==0,"wait for snapshot")
+  store.checkpoint()?
+  debug_assert(store.path!=original && store.sealed.length()==1,"rotation")
+  store.commit([update])?
+  let reader = query(disk(w),root,id)?
+  debug_assert(reader.before("",2)?.length()==2,"read with live writer")
+  compress_segment(disk(w),original,id)?
+  let check = proc::exec_inherit(w,["zstd","-q","-t",original+".zst"],proc::spawn_options())?
+  debug_assert(check.success(),"zstd -t")
+  let first = c::event_id(id,1L)?
+  let last = c::event_id(id,5L)?
+  let rows = reader.after(first,3)?
+  debug_assert(rows.length()==3 && c::text(rows[2],"event_id")==last,"compressed→active")
+  debug_assert(c::text(reader.before(last,1)?[0],"type")=="ConfigUpdated","active→compressed")
+  debug_assert(c::text(reader.lookup(first)?,"type")=="SessionCreated","history lookup")
+  let path = store.path
+  let before = store.bytes
+  store.close()
+  let partial = c::make_line(id,6L,0L,2L,update)?
+  let io = disk(w)
+  io.append(path,(partial+"{torn").to_bytes(),true)?
+  let resumed = open_store(io,root,id)?
+  debug_assert(resumed.bytes==before && resumed.seq==5L && resumed.state.config_revision==3L,"reverse recovery")
+  resumed.close()
+  debug_assert(io.size(path)?==before,"discard torn batch")
+  let old = fs::read_to_string(w,path)?
+  let stale = old.replace("\"state_schema_version\":1","\"state_schema_version\":99")
+  debug_assert(stale!=old,"inject future snapshot schema")
+  fs::write_file(w,path,stale.to_bytes())?
+  let replay = reader.state()?
+  debug_assert(replay.config_revision==3L && c::count(replay.last_input_receipt,"input_id")==7L,"archive replay")
+  let back = open_store(disk(w),root,id)?
+  debug_assert(replay.config_revision==back.state.config_revision,"reader and writer agree")
+  back.close()
+  Ok(())
+}
+
+test "storage_disk_lock_multiframe_recovery" (w : World) {
+  let root = fs::create_temp_dir(w,fs::temp_dir(w),"agent-store-*").unwrap_or("")
+  debug_assert(root!="","tempdir")
+  let result = storage_case(w,root)
+  if root!="" { let _ = fs::remove_all(w,root) }
+  if result is Err(e) { debug_assert(false,e) }
+}

@@ -1,0 +1,119 @@
+import "agent_core" as c
+import "json"
+
+pub struct ToolRegistry {
+  pub policy : json::Json
+  pub mut definitions : json::Json
+  pub mut servers : json::Json
+}
+
+pub fn allowed(policy : json::Json,name : String) -> Bool {
+  if c::enabled(policy,"text_only") { return false }
+  if c::enabled(policy,"no_local_tools") && (name.starts_with("file.") || name=="shell.run") { return false }
+  if c::enabled(policy,"deny_speaks") || c::enabled(policy,"subtask") {
+    let parts = name.split(".")
+    let simple = parts[parts.length()-1]
+    if c::includes(["chat_post","chat_state","session_send","message","send_message","chat_leave",
+      "post_message","slack_post","feishu_post"],simple) { return false }
+  }
+  for deny in c::items(policy,"deny") {
+    let value = deny.as_str().unwrap_or("")
+    if value==name || (value!="" && name.ends_with("."+value)) { return false }
+  }
+  if policy.get_array("allow").is_some() {
+    for permit in c::items(policy,"allow") { if permit.as_str().unwrap_or("")==name { return true } }
+    return false
+  }
+  true
+}
+
+pub fn ToolRegistry::register(self : ToolRegistry,name : String,description : String,schema : json::Json,server : json::Json) -> Unit {
+  if !allowed(self.policy,name) { return }
+  let spec = c::obj([("tool",c::str(name)),("description",c::str(description)),("parameters",schema)])
+  self.definitions=c::put(self.definitions,name,c::put(spec,"version",c::str(c::hash(spec))))
+  if !server.is_null() { self.servers=c::put(self.servers,name,server) }
+}
+
+pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
+  let mut versions = c::obj()
+  let mut descriptions = c::obj()
+  for name in c::keys(self.definitions) {
+    let spec = c::field(self.definitions,name)
+    versions=c::put(versions,name,c::field(spec,"version"))
+    descriptions=c::put(descriptions,name,c::str(c::prefix(c::text(spec,"description"),180)))
+  }
+  c::obj([("versions",versions),("descriptions",descriptions),("stateful",c::obj())])
+}
+
+pub fn registry(policy : json::Json) -> ToolRegistry {
+  let r = ToolRegistry::{policy:policy,definitions:c::obj(),servers:c::obj()}
+  for row in [
+    ("file.read","Read bytes, an image or agent://history/<event-id>","{path:string,offset?:number,limit?:number}"),
+    ("file.write","Write a file atomically","{path:string,content:string,create_new?:boolean}"),
+    ("file.edit","Replace a unique literal or all occurrences","{path:string,old:string,new:string,all?:boolean}"),
+    ("file.list","List directory entries","{path?:string,limit?:number}"),
+    ("file.glob","Find files respecting gitignore","{pattern:string,path?:string,limit?:number}"),
+    ("file.grep","Search with a regular expression","{pattern:string,path?:string,limit?:number}"),
+    ("shell.run","Run a shell command in its own process group","{command:string,cwd?:string,timeout_ms?:number}"),
+    ("tool.help","Look up the current tool contract","{tool:string}"),
+    ("tool.cancel","Stop an invocation and wait for its terminal result","{invocation_id:string}"),
+    ("wait","Wait for input, another result or the deadline","{seconds:number}"),
+    ("history.list","Page through session events","{before?:string,after?:string,limit?:number}"),
+    ("end","Confirm completion of this turn","{acknowledge_outstanding?:boolean}")
+  ] {
+    let (name,desc,args) = row
+    r.register(name,desc,c::str(args),json::Json::Null)
+  }
+  r
+}
+
+fn check_policy(r : ToolRegistry,name : String,args : json::Json,depth : Int) -> Result[Unit,String] {
+  if !allowed(r.policy,name) { return Err("Tool forbidden by host policy") }
+  if c::enabled(r.policy,"deny_speaks") || c::enabled(r.policy,"subtask") {
+    if name.ends_with("slack_api") || name.ends_with("feishu_api") {
+      let action = c::text(args,"method")
+      let slack_read = c::includes(["conversations.history","conversations.replies","conversations.info","users.info","files.info","search.messages"],action)
+      if !(slack_read && name.ends_with("slack_api")) && !(action=="GET" && name.ends_with("feishu_api")) { return Err("Messaging write forbidden") }
+    }
+  }
+  if name=="station_tool" || name.ends_with(".station_tool") {
+    if depth>=8 { return Err("station_tool nesting limit") }
+    let target = c::text(args,"name").trim()
+    if target=="" { return Err("station_tool requires a tool name") }
+    let key = if target.contains(".") { target } else { "stillfail."+target }
+    return check_policy(r,key,c::field(args,"arguments"),depth+1)
+  }
+  Ok(())
+}
+
+pub fn authorize(r : ToolRegistry,known : json::Json,name : String,args : json::Json = json::Json::Null) -> Result[Unit,String] {
+  check_policy(r,name,args,0)?
+  let version = c::text(c::field(r.definitions,name),"version")
+  if version=="" { return Err("Unknown tool") }
+  if name!="tool.help" && !c::compatible(known,c::ToolVersion::{name:name,version:version}) {
+    return Err("Tool version changed. Call tool.help before retrying.")
+  }
+  Ok(())
+}
+
+/// Apply revocations synchronously. Keep contracts at unchanged endpoints
+/// available while discovery is outstanding, using the refreshed credentials.
+pub fn retained(old : ToolRegistry,policy : json::Json,servers : Array[json::Json]) -> ToolRegistry {
+  let next = registry(policy)
+  for key in c::keys(old.servers) {
+    if !allowed(policy,key) { continue }
+    let prior = c::field(old.servers,key)
+    let binding = c::remove_keys(prior,["token","session_id","remote_name"])
+    for server in servers {
+      if !binding.eq(c::remove_keys(server,["token"])) { continue }
+      let mut live = c::put(server,"remote_name",c::field(prior,"remote_name"))
+      if c::text(server,"token")==c::text(prior,"token") && prior.get("session_id").is_some() {
+        live=c::put(live,"session_id",c::field(prior,"session_id"))
+      }
+      next.definitions=c::put(next.definitions,key,c::field(old.definitions,key))
+      next.servers=c::put(next.servers,key,live)
+      break
+    }
+  }
+  next
+}

@@ -1,0 +1,60 @@
+import "crypto"
+import "uuid"
+
+/// The rightmost payload digit has permutation index 1. Multiplication in
+/// D5 uses rotation modulo 5 and a reflection bit.
+fn verhoeff(s : String) -> Int {
+  let p = ["0123456789", "1576283094", "5803796142", "8916043527",
+    "9453126870", "4286573901", "2793806415", "7046913258"]
+  let mut c = 0
+  for i in 1..=14 {
+    let a = p[i % 8].code_unit_at(s.code_unit_at(14-i)-48) - 48
+    let r = if c < 5 { a } else { 10-a }
+    c = (c + r) % 5 + 5 * ((c / 5) ^ (a / 5))
+  }
+  "0432156789".code_unit_at(c) - 48
+}
+
+pub fn valid_session(id : String) -> Bool {
+  match uuid::Ulid::parse_strict(id) {
+    Ok(u) => u.to_string() == id
+    Err(_) => false
+  }
+}
+
+pub fn event_id(session : String, seq : Int64) -> Result[String, String] {
+  if seq < 1L || seq > 99999999999999L { return Err("invalid sequence") }
+  let ulid = match uuid::Ulid::parse_strict(session) {
+    Ok(u) => u
+    Err(_) => return Err("invalid session")
+  }
+  if ulid.to_string() != session { return Err("noncanonical session") }
+  let domain = "monoid-agent:event-id:v1"
+  let n = domain.length()
+  let data = Bytes::new(n+25)
+  data.copy_from_string(0,domain,0,n)
+  data[n] = (0).to_byte()
+  ulid.to_bytes().blit_to(data,0,n+1,16)
+  for i in 0..8 {
+    data[n+24-i] = ((seq >> (8*i)) & 255L).to_int().to_byte()
+  }
+  let digest = crypto::sha256(data)
+  let mut digit = 0
+  for i in 0..32 { digit = (digit * 256 + digest[i].to_int()) % 10 }
+  let raw = seq.to_string()
+  let payload = "00000000000000".slice(0,14-raw.length()) + raw
+  Ok(payload + verhoeff(payload).to_string() + digit.to_string())
+}
+
+pub fn sequence(session : String, id : String) -> Result[Int64, String] {
+  if id.length() != 16 { return Err("invalid event id length") }
+  let mut seq = 0L
+  for i in 0..14 {
+    let digit = id.code_unit_at(i) - 48
+    if digit < 0 || digit > 9 { return Err("invalid event id") }
+    seq = seq * 10L + digit.to_int64()
+  }
+  let expected = event_id(session,seq)?
+  if id != expected { return Err("invalid event checksum") }
+  Ok(seq)
+}

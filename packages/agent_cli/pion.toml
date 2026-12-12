@@ -1,0 +1,20 @@
+[package]
+name = "agent_cli"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+agent_store = { path = "../agent_store" }
+agent_runtime = { path = "../agent_runtime" }
+json = { workspace = true }
+os = { std = true }
+
+[test]
+build_bin = true
+
+[dev-dependencies]
+proc = { std = true }
+fs = { std = true }
+net = { std = true }
+http1 = { workspace = true }

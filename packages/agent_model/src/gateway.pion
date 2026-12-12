@@ -1,0 +1,123 @@
+import "agent_core" as c
+import "json"
+import "http"
+
+/// Workers send value records through the host queue. A request never borrows
+/// mutable runner state and each network attempt gets its own call ID.
+pub struct ModelPort {
+  pub start : (json::Json) -> Unit
+  pub cancel : (String) -> Unit
+}
+
+pub struct FileSystem {
+  pub open_read_nofollow : (String) -> Result[String,String]
+  pub read : (String,Int64,Int) -> Result[Bytes,String]
+  pub size : (String) -> Result[Int64,String]
+  pub write : (String,Bytes,Bool) -> Result[Unit,String]
+  pub list : (String) -> Result[Array[json::Json],String]
+}
+
+pub fn endpoint(execution : json::Json) -> String {
+  let base = c::text(execution,"base_url").trim("/")
+  match c::text(execution,"protocol") {
+    "anthropic_messages" => if base.ends_with("/messages") { base } else { base+"/v1/messages" }
+    "openai_chat_completions" => if base.ends_with("/chat/completions") { base } else { base+"/chat/completions" }
+    _ => if base.ends_with("/responses") { base } else { base+"/responses" }
+  }
+}
+
+pub fn credentials(fs : FileSystem,execution : json::Json) -> Result[json::Json,String] {
+  let auth = c::field(execution,"auth")
+  let kind = c::text(auth,"kind")
+  let anthropic = c::text(execution,"protocol")=="anthropic_messages"
+  let mut headers = execution.get("headers").unwrap_or(c::obj())
+  if anthropic && headers.get("anthropic-version").is_none() {
+    headers = c::put(headers,"anthropic-version",c::str("2023-06-01"))
+  }
+  if kind=="none" { return Ok(headers) }
+  let value = match kind {
+    "api_key" => c::text(auth,"value")
+    "bearer" => c::text(auth,"value")
+    "key_file" => fs.open_read_nofollow(c::text(auth,"path"))?.trim()
+    _ => return Err("unsupported authentication kind")
+  }
+  if value=="" || value.contains("\r") || value.contains("\n") { return Err("invalid credential") }
+  let name = c::text(auth,"header",if anthropic && kind=="api_key" { "x-api-key" } else { "Authorization" })
+  let bearer = kind=="bearer" || http::ascii_lower(name)=="authorization"
+  let token = if bearer && !http::ascii_lower(value).starts_with("bearer ") { "Bearer "+value } else { value }
+  for key in c::keys(headers) {
+    if http::ascii_lower(key)==http::ascii_lower(name) { headers=c::remove_keys(headers,[key]) }
+  }
+  Ok(c::put(headers,name,c::str(token)))
+}
+
+fn overflow(code : String,message : String) -> Bool {
+  if c::includes(["context_length_exceeded","context_window_exceeded","string_above_max_length"],code) { return true }
+  let lower = http::ascii_lower(message)
+  for marker in ["prompt is too long","input is too long","context length","maximum context","too many tokens"] {
+    if lower.contains(marker) { return true }
+  }
+  false
+}
+
+fn matches(code : String,kind : String,options : Array[String]) -> Bool {
+  c::includes(options,code) || c::includes(options,kind)
+}
+
+pub fn failure(status : Int,code : String,request_id : String,message : String,usage : json::Json,kind : String = "") -> json::Json {
+  let quota = status==402 || matches(code,kind,["insufficient_quota","quota_exceeded"])
+  let detail = http::ascii_lower(message)
+  let reason = if overflow(code,message) || overflow(kind,"") { c::FailureReason::Context }
+  else if quota { c::FailureReason::RateLimit }
+  else if matches(code,kind,["content_filter","blocked"]) { c::FailureReason::Blocked }
+  else if matches(code,kind,["refused"]) { c::FailureReason::Refused }
+  else if matches(code,kind,["denied","permission_error"]) { c::FailureReason::Denied }
+  else if status==401 || status==403 || matches(code,kind,["authentication_error","invalid_api_key","credential_expired","invalid_auth"]) { c::FailureReason::Auth }
+  else if status==429 || matches(code,kind,["rate_limit_error","rate_limit_exceeded"]) || detail.contains("rate limit exceeded") { c::FailureReason::RateLimit }
+  else if (status>=500 && status<600) || matches(code,kind,["overloaded_error","overloaded","server_error","internal_error","api_error","service_unavailable"]) || detail.contains("overloaded") { c::FailureReason::Overloaded }
+  else if status==0 { c::FailureReason::Network }
+  else { c::FailureReason::Model }
+  let retry = status!=400 && !quota && (reason is c::FailureReason::RateLimit || reason is c::FailureReason::Overloaded ||
+    (reason is c::FailureReason::Network && code=="network"))
+  c::obj([("stage",c::str("provider")),("failure_reason",c::str(c::failure_name(reason))),("retryable",c::flag(retry)),
+    ("status_code",c::num(status.to_int64())),("provider_code",c::str(code)),("request_id",c::str(request_id)),
+    ("message",c::str(c::prefix(message,512))),("usage",usage)])
+}
+
+fn tool_definition() -> json::Json {
+  let schema =
+  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0}},"required":["tool","action","arguments"],"additionalProperties":false}
+  c::obj([("name",c::str("call")),("description",c::str("Run a tool. Use tool.help for its arguments.")),
+    ("parameters",c::decode(schema).unwrap_or(c::obj()))])
+}
+
+fn content(entry : json::Json) -> String {
+  if c::text(entry,"role")=="system" {
+    return c::text(entry,"content")+"\n"+c::encode(c::field(entry,"tools"))
+  }
+  c::text(entry,"content",c::text(entry,"assistant_text"))
+}
+
+fn call_id(inv : json::Json) -> String { c::text(inv,"provider_id",c::text(inv,"invocation_id")) }
+
+fn arguments(inv : json::Json) -> json::Json {
+  let mut value = c::obj([("tool",c::field(inv,"tool")),("action",c::field(inv,"action")),("arguments",c::field(inv,"arguments"))])
+  if inv.get_i64("wait").is_some() { value=c::put(value,"wait",c::field(inv,"wait")) }
+  value
+}
+
+fn data_uri(image : json::Json) -> String { "data:"+c::text(image,"mime")+";base64,"+c::text(image,"base64") }
+
+fn message(role : String,body : json::Json) -> json::Json { c::obj([("role",c::str(role)),("content",body)]) }
+
+pub fn wire(execution : json::Json,entries : Array[json::Json],purpose : String,disabled : Bool) -> json::Json {
+  let tools = !disabled && purpose!="Compaction"
+  let base = c::obj([("model",c::field(execution,"model")),("stream",c::flag(true))])
+  let max_out = c::field(c::field(execution,"limits"),"max_output_tokens")
+  match c::text(execution,"protocol") {
+    "anthropic_messages" => anthropic(c::put(base,"max_tokens",max_out),execution,entries,tools)
+    "openai_chat_completions" => chat(base,execution,entries,tools)
+    "openai_codex_responses" => codex(base,execution,entries,tools)
+    _ => responses(c::put(base,"max_output_tokens",max_out),execution,entries,tools)
+  }
+}

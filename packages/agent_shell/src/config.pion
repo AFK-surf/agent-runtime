@@ -11,6 +11,10 @@ pub let VERSION : String = pkg_version()
 
 pub fn home(w : World) -> Result[String,String] {
   let raw = match env_get(w,"MAR_HOME") { Some(v) => v; None => os::home_dir(w)?+"/.mar" }
+  open_home(w,raw)
+}
+
+pub fn open_home(w : World,raw : String) -> Result[String,String] {
   if raw=="" { return Err("empty MAR_HOME") }
   let present = fs::try_exists(w,raw)?
   fs::create_dir_all(w,raw)?
@@ -192,6 +196,18 @@ pub fn credentials(w : World,root : String) -> Result[json::Json,String] {
   }
   if c::decode(raw) is Ok(v) && v.as_obj().is_some() { return Ok(v) }
   Err("invalid credentials.json")
+}
+
+// Shared projection for auth list and settings. Never export key material
+// or the path of a key file to either presentation layer.
+pub fn auth_list(w : World,root : String) -> Result[Array[(String,String)],String] {
+  let values = credentials(w,root)?
+  let entries : Array[(String,String)] = []
+  for name in c::keys(values) {
+    if !valid_name(name) { return Err("invalid provider name") }
+    entries.push((name,if c::field(values,name).get("key_file").is_some() { "key_file" } else { "api_key" }))
+  }
+  Ok(entries)
 }
 
 pub fn store_auth(w : World,root : String,name : String,kind : String,value : String) -> Result[Unit,String] {

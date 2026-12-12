@@ -72,7 +72,7 @@ The CLI starts a daemon on demand. `mar resume ID` joins a running turn in
 the line interface. `--no-daemon` uses a private socket pair in this process.
 Private turns end with the process. An active writer holds its session
 lock, so a private instance cannot take over a live daemon session.
-The `gui` subcommand is reserved for a future client.
+Use `mar gui` for the optional desktop client.
 
 After an upgrade the CLI can replace an idle daemon automatically. If a
 turn, background task or attached client is still present, finish the work
@@ -95,6 +95,49 @@ Run `agent-runtime` without arguments to print usage and exit with code 2.
 Resuming a live session keeps its current settings unless you explicitly
 override them. Instruction files may link to regular files inside the
 repository. Each canonical file is included once.
+
+### Desktop client
+
+Build the GPU host separately. The CLI and the normal workspace tests do
+not link a window system. The Linux desktop build requires GTK4, EGL,
+GLES3 and Pango/Cairo development files. On macOS the host uses Metal.
+
+```sh
+pionc build --locked --release apps/mar_gui_app -o out/mar-gui
+out/mar gui --cwd . --theme dark --approval ask
+```
+
+`mar gui` looks for an executable at `MAR_GUI_BIN`, beside the running CLI,
+then on `PATH`. It forwards the private home and its own executable path.
+When starting `mar-gui` directly, use `--mar-home DIR` and `--mar-bin PATH`
+to override `MAR_HOME` and the default `mar` on `PATH`. Both forms accept
+`--session ID`, `--cwd DIR`, `--provider NAME`, `--model MODEL`,
+`--approval ask|auto|read_only`, `--no-agents-md` and `--theme light|dark`.
+
+Open a session in the sidebar or start a new one. Press Enter to submit
+or Shift+Enter for a new line. During a turn, use **Steer** for another
+instruction or **Stop** to cancel. Expand a tool to inspect its arguments
+and result. Successful edits preview the submitted replacement and writes
+show the submitted content as additions. Line numbers are relative to the
+preview because the tool reports only the byte count.
+
+Approval decisions from another attached client dismiss the same request
+here. Settings shows configured providers and MCP tool counts and lets you
+toggle repository instructions for the current session. Manage credentials
+and servers with `mar auth` and `mar mcp`.
+
+For deterministic 3x desktop previews, run the separate offscreen target.
+It renders the shared view with sample data and needs no running daemon.
+
+```sh
+mkdir -p out/shots
+pionc build --locked apps/mar_gui_shots -o out/mar-gui-shots
+MAR_SHOTS="$PWD/out/shots" out/mar-gui-shots
+```
+
+On headless Linux, set `EGL_PLATFORM=surfaceless` and
+`LIBGL_ALWAYS_SOFTWARE=1` for Mesa. The light, dark and settings pictures
+are 3600 × 2280 pixels. The narrow picture is 2460 × 2040 pixels.
 
 ### Providers and secrets
 
@@ -235,6 +278,7 @@ open or retune time.
 | `agent_runtime` | Session slots, timers, command dispatch and durable transitions |
 | `agent_testkit` | Virtual ports, deterministic replay and fault injection |
 | `mar_tui` | Interactive terminal client and transcript projection |
+| `mar_gui` | Desktop workspace, conversation view and daemon worker |
 | `agent_cli` | Command-line and stdio hosts |
 | `agent_bench` | Opt-in Release benchmarks for sessions, storage and history |
 

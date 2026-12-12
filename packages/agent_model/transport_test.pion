@@ -3,6 +3,10 @@ import "url"
 import "fs"
 import "proc"
 
+fn require(ok : Bool,msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
 fn silence(w : World,secure : Bool,cert : String,key : String) -> Unit {
   let port : Channel[Int] = Channel::new(1)
   let ready : Channel[Int] = Channel::new(1)
@@ -12,7 +16,7 @@ fn silence(w : World,secure : Bool,cert : String,key : String) -> Unit {
     spawn(s,fn() -> Unit {
       if secure {
         match tls::tls_listen(w,"127.0.0.1",0,cert,key) {
-          Err(e) => { port.send(0); debug_assert(false,e) }
+          Err(e) => { port.send(0); panic(e) }
           Ok(l) => {
             port.send(l.port)
             if tls::tls_accept(w,l) is Ok(conn) {
@@ -41,29 +45,32 @@ fn silence(w : World,secure : Bool,cert : String,key : String) -> Unit {
             let result = receive(w,conn,stop)
             release(w,conn,stop,false)
             done.send(clock_monotonic_us())
-            debug_assert(result is Err("cancelled"),"silent read woken")
+            require(result is Err("cancelled"),"silent read woken")
           }
-          Err(e) => { ready.send(0); debug_assert(false,e) }
+          Err(e) => { ready.send(0); panic(e) }
         }
       }
     })
-    debug_assert(ready.recv().unwrap_or(0)==1,"connected")
+    // Always wait for the connection, including in release builds,
+    // before cancelling, or the listener can be left blocked in accept.
+    let connected = ready.recv().unwrap_or(0)
+    require(connected==1,"connected")
     sleep_ms(w,20)
     let at = clock_monotonic_us()
     stop.cancel(w)
     let elapsed = done.recv().unwrap_or(0L)-at
     io_println(w,"cancel secure="+secure.to_string()+" us="+elapsed.to_string())
-    debug_assert(elapsed>=0L && elapsed<50000L,"cancel within 50 ms")
+    require(elapsed>=0L && elapsed<50000L,"cancel within 50 ms")
   })
 }
 
 test "transport_silent_tcp_tls_cancel" (w : World) {
   silence(w,false,"","")
   let tmp = fs::create_temp_dir(w,fs::temp_dir(w),"agent-cert-*").unwrap_or("")
-  debug_assert(tmp!="","temp dir")
+  require(tmp!="","temp dir")
   let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:tmp,stderr:proc::Stdio::Null}
   let generated = proc::exec_inherit(w,["openssl","req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-days","1","-keyout","key.pem","-out","cert.pem"],opts)
-  debug_assert(generated is Ok(status) && status.success(),"generate ephemeral test certificate")
+  require(generated is Ok(status) && status.success(),"generate ephemeral test certificate")
   silence(w,true,tmp+"/cert.pem",tmp+"/key.pem")
   let _ = fs::remove_all(w,tmp)
 }

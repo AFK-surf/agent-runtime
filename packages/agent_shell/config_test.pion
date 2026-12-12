@@ -2,6 +2,10 @@ import "agent_core" as c
 import "fs"
 import "agent_store" as store
 
+fn require(ok : Bool,msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
 fn config_case(w : World,dir : String) -> Result[Unit,String] {
   let raw = "default_provider='fixture'\napproval_policy='read_only'\ncontext_window=5000\nmax_output_tokens=500\n"+
   "[providers.fixture]\nprotocol='openai_chat'\nbase_url='http://127.0.0.1'\ndefault_model='local'\nheaders={X='test'}\n"+
@@ -15,6 +19,23 @@ fn config_case(w : World,dir : String) -> Result[Unit,String] {
   if c::text(env,"EDITOR_MODE")!="test" || c::text(env,"PATH")!=env_get(w,"PATH").unwrap_or("") ||
   c::count(servers[0],"timeout_ms")!=20000L { return Err("stdio env or timeout") }
   store_auth(w,dir,"fixture","api_key","fixture-value")?
+  store_auth(w,dir,"deepseek","api_key","test-only")?
+  let counts = c::obj([("editor",c::num(1L))])
+  let (models,services) = settings_summary(w,dir,c::obj([("mcp_tool_counts",counts)]))?
+  let visible : Map[String,String] = Map::new()
+  for row in models { visible.set(row.0,row.2) }
+  if visible.get("deepseek")!=Some("Configured") || visible.get("ollama")!=Some("Not required") { return Err("missing built-in provider") }
+  let configured = env_get(w,"GEMINI_API_KEY").unwrap_or("").trim()!=""
+  if configured!=visible.get("gemini").is_some() { return Err("environment provider") }
+  let binding = c::obj([("profile_id",c::str("gemini"))])
+  let (active,_) = settings_summary(w,dir,c::obj([("binding",binding)]))?
+  let expected = if configured { "Configured" } else { "Missing" }
+  let mut state = ""
+  for row in active { if row.0=="gemini" { state=row.2 } }
+  if state!=expected { return Err("empty environment credential") }
+  store_auth(w,dir,"deepseek","remove","")?
+  if models[0]!=("fixture","local","Configured") ||
+  services.length()!=1 || services[0]!=("editor","stdio","1 tool") { return Err("invalid settings summary") }
   let path = dir+"/credentials.json"
   if fs::stat(w,path)?.mode!=384 { return Err("expected mode 0600") }
   let exec = provider(w,again,"fixture","",credentials(w,dir)?)?
@@ -36,9 +57,9 @@ test "isolated_config_auth_round_trip" (w : World) {
     Ok(dir) => {
       let result = config_case(w,dir)
       let _ = fs::remove_all(w,dir)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(_) => debug_assert(false,"temp directory")
+    Err(_) => panic("temp directory")
   }
 }
 
@@ -72,9 +93,9 @@ test "instructions_stop_at_repository_and_reject_links" (w : World) {
     Ok(dir) => {
       let result = instruction_case(w,dir)
       let _ = fs::remove_all(w,dir)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(_) => debug_assert(false,"temp directory")
+    Err(_) => panic("temp directory")
   }
 }
 
@@ -110,9 +131,9 @@ test "instructions_outside_git_skip_invalid_sections_and_bound_links" (w : World
     Ok(dir) => {
       let result = loose_case(w,dir)
       let _ = fs::remove_all(w,dir)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(_) => debug_assert(false,"temp directory")
+    Err(_) => panic("temp directory")
   }
 }
 
@@ -145,16 +166,16 @@ test "list_sessions_sealed_only_and_empty_directory" (w : World) {
     Ok(dir) => {
       let result = archived_case(w,dir)
       let _ = fs::remove_all(w,dir)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(_) => debug_assert(false,"temp directory")
+    Err(_) => panic("temp directory")
   }
 }
 
 test "daemon_handshake_checks_protocol_and_release" {
   let info = c::obj([("version",c::str(VERSION)),("protocol",c::str(PROTOCOL))])
-  debug_assert(compatible(c::response(c::num(0L),Ok(info))),"matching daemon")
+  require(compatible(c::response(c::num(0L),Ok(info))),"matching daemon")
   for key in ["version","protocol"] {
-    debug_assert(!compatible(c::response(c::num(0L),Ok(c::put(info,key,c::str("incompatible"))))),"reject mismatched daemon")
+    require(!compatible(c::response(c::num(0L),Ok(c::put(info,key,c::str("incompatible"))))),"reject mismatched daemon")
   }
 }

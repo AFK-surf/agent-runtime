@@ -68,7 +68,17 @@ pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegi
 }
 
 pub fn Runner::status(self : Runner) -> json::Json {
-  let status = c::status(self.log.state,self.recovered,self.seq)
+  let mut status = c::status(self.log.state,self.recovered,self.seq)
+  if c::enabled(self.options,"standalone") {
+    status=c::put(status,"approval_policy",c::str(c::text(self.options,"approval_policy","ask")))
+    status=c::put(status,"no_agents_md",c::flag(c::enabled(self.options,"no_agents_md")))
+    let mut counts = c::obj()
+    for tool in c::keys(self.registry.servers) {
+      let name = c::text(c::field(self.registry.servers,tool),"name")
+      counts=c::put(counts,name,c::num(c::count(counts,name)+1L))
+    }
+    status=c::put(status,"mcp_tool_counts",counts)
+  }
   if c::keys(self.approvals).length()==0 { return status }
   let pending : Array[json::Json] = []
   for id in c::keys(self.approvals) { pending.push(approval_info(self,find_pending(self.log.state,id))) }

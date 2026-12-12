@@ -1,0 +1,19 @@
+import "agent_core" as c
+import "json"
+import "diff"
+
+pub fn preview(s : String) -> String {
+  if s.length()>16384 { c::prefix(s,16384)+"\n…" } else { s }
+}
+
+// Compare the submitted fragments only. A write has no recorded preimage.
+// Bound each side before diffing and never reopen the workspace file.
+pub fn file_diff(tool : String,args : json::Json) -> String {
+  let edit = tool=="file.edit"
+  if !edit && tool!="file.write" { return "" }
+  let after = if edit { "new" } else { "content" }
+  if args.get_str(after).is_none() || (edit && args.get_str("old").is_none()) { return "" }
+  let path = c::text(args,"path")
+  let old = if edit { c::text(args,"old") } else { "" }
+  diff::unified_diff(preview(old),preview(c::text(args,after)),if edit { path } else { "write" },path,3,diff::Algorithm::Histogram)
+}

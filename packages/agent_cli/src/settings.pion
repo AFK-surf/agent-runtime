@@ -11,11 +11,7 @@ fn auth(w : World,root : String,argv : Array[String]) -> Result[Unit,String] {
   let help = "usage: mar auth list | remove PROVIDER | set PROVIDER (--key-env NAME | --stdin | --key-file PATH)"
   let n = argv.length()
   if n==3 && argv[2]=="list" {
-    let values = shell::credentials(w,root)?
-    for name in c::keys(values) {
-      if !shell::valid_name(name) { return Err("invalid provider name") }
-      out(w,name+" "+if c::field(values,name).get("key_file").is_some() { "key_file" } else { "api_key" })
-    }
+    for entry in shell::auth_list(w,root)? { out(w,entry.0+" "+entry.1) }
     return Ok(())
   }
   if n==4 && argv[2]=="remove" { return shell::store_auth(w,root,argv[3],"remove","") }

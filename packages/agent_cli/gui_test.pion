@@ -1,0 +1,40 @@
+import "fs"
+import "proc"
+
+fn gui_probe(w : World,dir : String) -> Result[Unit,String] {
+  let exe = env_get(w,"PION_TEST_BIN").unwrap_or("")
+  let bin = dir+"/mar"
+  fs::write_file(w,bin,fs::read_file(w,exe)?)?
+  fs::set_permissions(w,bin,448)?
+  let opts = proc::spawn_options()
+  opts.env_set.set("PATH",dir+"/tools")
+  opts.env_set.set("MAR_HOME",dir)
+  opts.env_set.set("MAR_GUI_BIN","")
+  let missing = proc::output(w,[bin,"gui"],opts,proc::output_options())?
+  if missing.status.success() || !missing.stderr.to_string().contains("MAR_GUI_BIN") { return Err("missing installation hint") }
+  fs::create_dir_all(w,dir+"/tools")?
+  for rel in ["tools/mar-gui","mar-gui","chosen gui"] {
+    let path = dir+"/"+rel
+    fs::write_file(w,path,"#!/bin/sh\nprintf '%s\\n' \"$0\" \"$MAR_HOME\" \"$@\"\n".to_bytes())?
+    fs::set_permissions(w,path,448)?
+    if rel=="chosen gui" { opts.env_set.set("MAR_GUI_BIN",path) }
+    let args = ["--session","abc","--cwd","folder name","--provider","local","--model","model","--approval","ask","--theme","dark","--no-agents-md"]
+    let argv = [bin,"gui"]
+    for a in args { argv.push(a) }
+    let got = proc::output(w,argv,opts,proc::output_options())?
+    let expect = [path,dir,"--mar-bin",bin,"--mar-home",dir].join("\n")+"\n"+args.join("\n")+"\n"
+    if !got.status.success() || got.stdout.to_string()!=expect { return Err("wrong GUI launch for "+rel+": "+got.stderr.to_string()+got.stdout.to_string()) }
+  }
+  Ok(())
+}
+
+test "gui_launch_precedence_and_arguments" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"gui-launch-*") {
+    Ok(dir) => {
+      let result = gui_probe(w,dir)
+      let _ = fs::remove_all(w,dir)
+      require(result)
+    }
+    Err(_) => panic("cannot create temporary home")
+  }
+}

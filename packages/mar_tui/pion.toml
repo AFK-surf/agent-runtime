@@ -8,7 +8,6 @@ agent_core = { path = "../agent_core" }
 agent_shell = { path = "../agent_shell" }
 app = { workspace = true }
 cellbuf = { workspace = true }
-diff = { workspace = true }
 input = { workspace = true }
 json = { workspace = true }
 markdown = { workspace = true }

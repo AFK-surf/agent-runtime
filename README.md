@@ -21,6 +21,28 @@ pionc build --release packages/agent_cli -o out/agent-runtime
 out/agent-runtime --version
 ```
 
+## Release benchmarks
+
+Run the four scale checks separately from the fast test suite on Linux.
+Install GNU time, util-linux, coreutils, awk and zstd. The launcher requires
+a tmpfs at `/dev/shm`. Discovery needs 2 GiB and 600,000 free inodes.
+It creates a private temporary directory and checks its removal on exit.
+
+```sh
+eval "$(sh scripts/ensure-pionc.sh --env)"
+mkdir -p out
+pionc build --release packages/agent_bench -o out/agent-bench
+bash scripts/bench.sh out/agent-bench all
+```
+
+Choose `sessions`, `archive`, `discovery` or `pages` to run one check.
+Use `sample` for a 32-query smoke test without a throughput gate.
+The launcher reports GNU time wall time and peak RSS for each process.
+It times fixture preparation separately. The checks in §11.2 use monotonic
+microseconds for operations, including result validation. A positive
+margin shows how far a measurement falls below a cap or exceeds a minimum.
+A failed check exits nonzero.
+
 ## Run one turn
 
 Start a local Chat Completions server with streaming enabled. Set the model
@@ -79,6 +101,7 @@ open or retune time.
 | `agent_runtime` | Session slots, timers, command dispatch and durable transitions |
 | `agent_testkit` | Virtual ports, deterministic replay and fault injection |
 | `agent_cli` | Command-line and stdio hosts |
+| `agent_bench` | Opt-in Release benchmarks for sessions, storage and history |
 
 ## License
 

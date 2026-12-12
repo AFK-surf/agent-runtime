@@ -271,7 +271,7 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
       SessionState::{..s,consecutive_overflow_compactions:0L,overflow_pending:false,unconsumed_inputs:appended(s.unconsumed_inputs,input),last_input_receipt:receipt,
         answered:false,confirmed:false,acknowledged:false,confirmation_attempts:0L}
     }
-    SessionEvent::TurnStarted(e) => SessionState::{..s,active_turn:e,answered:false,confirmed:false,acknowledged:false,
+    SessionEvent::TurnStarted(e) => SessionState::{..s,active_turn:e,consecutive_overflow_compactions:0L,overflow_pending:false,answered:false,confirmed:false,acknowledged:false,
       confirmation_attempts:0L,last_step_failure:json::Json::Null,consecutive_provider_failures:0L}
     SessionEvent::TurnCancelRequested(_) => SessionState::{..s,active_turn:put(s.active_turn,"cancel_requested",flag(true))}
     SessionEvent::TurnFinished(e) => SessionState::{..s,active_turn:json::Json::Null,auto_wait:json::Json::Null,wait_deadline:json::Json::Null,

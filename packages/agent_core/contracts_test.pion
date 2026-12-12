@@ -111,3 +111,18 @@ test "overflow_counter_reset_and_migration" {
     debug_assert(fold(fold(applying,event),apply).consecutive_overflow_compactions==0L,"old summary cannot charge new work")
   }
 }
+
+test "m3_restarted_turn_has_new_overflow_budget" {
+  let input = obj([("input_id",num(3L)),("request_id",str("retry")),("content_hash",str(content_hash("go"))),("content",str("go"))])
+  let queued = fold(active(),SessionEvent::InputAppended(obj([("input",input)])))
+  let exhausted = SessionState::{..queued,consecutive_overflow_compactions:2L,overflow_pending:true}
+  let idle = fold(exhausted,SessionEvent::TurnFinished(obj([("outcome",str("Failed")),("detail",str("context_overflow_persisted"))])))
+  let req = put(put(input,"host_turn_id",str("next")),"text",str("go"))
+  debug_assert(admit(idle,req,false) is Ok(Admission::Duplicate),"same receipt")
+  let start = SessionEvent::TurnStarted(obj([("host_turn_id",str("next"))]))
+  let next = fold(idle,start)
+  debug_assert(next.consecutive_overflow_compactions==0L && !fold(exhausted,start).overflow_pending,"turn inherited overflow")
+  debug_assert(next.unconsumed_inputs.length()==1,"preserve queued input")
+  let failed = fold(next,SessionEvent::StepFailed(obj([("error",obj([("failure_reason",str("context"))]))])))
+  debug_assert(decide(failed,facts(failed,0L,[])) is Decision::StartStep("Compaction"),"new budget")
+}

@@ -1,0 +1,84 @@
+import "agent_core" as c
+import "agent_store" as store
+import "agent_runtime" as runtime
+import "agent_testkit" as kit
+import "agent_tools" as tools
+import "fs"
+import "proc"
+
+fn sid(n : Int64) -> String {
+  let digits = n.to_string()
+  "00000000000000000000000000".slice(0,26-digits.length())+digits
+}
+
+fn genesis(id : String,prompt : String = "test") -> c::SessionEvent {
+  c::SessionEvent::SessionCreated(c::obj([("session_id",c::str(id)),("created_at_ms",c::num(1L)),
+    ("selection",c::obj()),("workspace",c::str(".")),("system_prompt",c::str(prompt)),
+    ("context_config",c::obj()),("initial_tools",c::obj())]))
+}
+
+fn session(n : Int64) -> Result[Int64,String] {
+  let v = kit::virtual()
+  v.next_id=n*10L
+  let limits = c::obj([("context_window",c::num(64000L)),("max_output_tokens",c::num(1024L))])
+  let exec = c::obj([("model",c::str("virtual")),("protocol",c::str("openai_responses")),("execution_revision",c::str("1")),
+    ("base_url",c::str("http://127.0.0.1")),("auth",c::obj([("kind",c::str("none"))])),("limits",limits)])
+  let options = c::obj([("data_dir",c::str("virtual")),("execution",exec)])
+  let r = runtime::open_session(v.ports(),options,tools::registry(c::obj()))?
+  let params = c::obj([("input_id",c::num(1L)),("request_id",c::str("req")),("host_turn_id",c::str("turn")),
+    ("text",c::str("run")),("content_hash",c::str(c::content_hash("run")))])
+  r.handle(c::Request::{method:"prompt",params:params,id:c::num(1L)})?
+  let args =
+  #|{"tool":"shell.run","action":"check","arguments":{"command":"echo ok"},"wait":60}
+  let call = c::obj([("id",c::str("a")),("name",c::str("call")),("arguments",c::str(args))])
+  r.model_done(c::text(r.log.state.active_step,"step_id"),Ok(c::obj([("provider_calls",c::arr([call]))])))?
+  r.drive()?
+  if v.jobs.length()!=1 { return Err("expected a single tool") }
+  v.complete(r,0)?
+  r.model_done(c::text(r.log.state.active_step,"step_id"),Ok(c::obj([("assistant_text",c::str("done"))])))?
+  r.drive()?
+  let events = r.log.seq
+  r.log.close()
+  // Verify the persisted log through the production recovery path.
+  let replay = r.log.reader.state()?
+  if replay.session_id!=sid(n*10L) || c::text(replay.last_turn_outcome,"outcome")!="Finished" ||
+  v.models.length()!=2 || v.executions!=1L || events!=10L { return Err("invalid virtual lifecycle: "+events.to_string()) }
+  Ok(events)
+}
+
+fn sessions(w : World) -> Result[Unit,String] {
+  let start = clock_monotonic_us()
+  let mut total = 0L
+  for i in 1..=10000 { total+=session(i.to_int64())? }
+  if total!=100000L { return Err("event total mismatch") }
+  io_println(w,"sessions=10000 events="+total.to_string()+" elapsed_us="+(clock_monotonic_us()-start).to_string())
+  Ok(())
+}
+
+fn run(w : World,mode : String) -> Result[Unit,String] {
+  let root = env_get(w,"BENCH_DIR").unwrap_or("")
+  if root=="" || !root.starts_with("/dev/shm/agent-bench.") || fs::canonicalize(w,root)?!=root { return Err("use scripts/bench.sh") }
+  let mount = proc::output(w,["stat","-f","-c","%T",root],proc::spawn_options(),proc::output_options())?
+  if !mount.status.success() || mount.stdout.to_string().trim()!="tmpfs" { return Err("tmpfs required") }
+  match mode {
+    "sessions" => sessions(w)
+    "prepare-archive" => prepare_archive(w,root)
+    "archive" => archive(w,root)
+    "prepare-discovery" => prepare_discovery(w,root)
+    "recover" => recover_one(w,root)
+    "sweep" => sweep(w,root)
+    "prepare-pages" => prepare_pages(w,root)
+    "pages" => pages(w,root,1024)
+    "sample" => pages(w,root,32)
+    _ => Err("unknown benchmark")
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let args = world_args(w)
+  if args.length()!=2 { return 2 }
+  match run(w,args[1]) {
+    Ok(_) => 0
+    Err(e) => { io_println(w,e); 1 }
+  }
+}

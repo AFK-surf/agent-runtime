@@ -119,6 +119,17 @@ pub fn ShellClient::set_model(chat : ShellClient,w : World,model : String) -> Re
   Ok(())
 }
 
+pub fn ShellClient::set_approval(chat : ShellClient,w : World,policy : String) -> Result[Unit,String] {
+  check_policy(policy)?
+  // A peer may have changed the binding since this client was started.
+  let current = c::remove_keys(chat.args,["provider","model","cwd"])
+  let args = c::put(current,"approval",c::str(policy))
+  let opts = retune_options(w,chat,args)?
+  let _ = chat.request(w,"retune",c::put(opts,"reason",c::str("credential_refresh")))?
+  chat.args=args
+  Ok(())
+}
+
 pub fn ShellClient::prompt(chat : ShellClient,w : World,line : String) -> Result[Unit,String] {
   let state = chat.request(w,"status",c::obj())?
   let last = c::input_number(c::field(c::field(state,"last_input_receipt"),"input_id"))

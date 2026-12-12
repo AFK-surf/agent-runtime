@@ -1,0 +1,265 @@
+import "app"
+import "input"
+import "agent_core" as c
+import "json"
+import "cellbuf"
+
+// Keep these checks active under pionc test --release too.
+fn require(ok : Bool,message : String) -> Unit {
+  if !ok { panic(message) }
+}
+
+fn state() -> State {
+  let s = State::new(false)
+  s.receive(Notice::Opened("one","alpha",true),[])
+  s
+}
+
+fn key(s : State,k : Int,mods : Int = 0) -> Unit {
+  let _ = s.update(app::Event::Key(k,mods,input::KIND_PRESS))
+}
+
+fn paste(s : State,text : String) -> Unit {
+  let _ = s.update(app::Event::Paste(text.to_bytes()))
+}
+
+fn notify(s : State,value : json::Json) -> Unit {
+  let v = c::put(value,"session_id",c::str("one"))
+  let _ = s.inbox.send(Notice::Event(c::encode(v)))
+  let _ = s.update(app::Event::Wake)
+}
+
+test "live Markdown joins deltas and hands off to durable history once" {
+  let s = state()
+  for part in ["","**bo","ld**"] {
+    let live = c::obj([("kind",c::str(if part=="" { "start" } else { "delta" })),("id",c::str("step-7")),("step",c::str("text")),("text",c::str(part))])
+    notify(s,c::obj([("event",c::str("live")),("live",live)]))
+  }
+  require(s.log.stream.body=="**bold**","stream")
+  let screen = cellbuf::ScreenBuf::new(80,24)
+  s.draw(screen)
+  require(screen.cell(1,19).glyph=="b" && (screen.cell(1,19).style.attrs & 1)!=0,"styled live text")
+  let row = c::obj([("type",c::str("StepCompleted")),("step_id",c::str("step")),("purpose",c::str("Conversation")),("assistant_text",c::str("**bold**"))])
+  s.receive(Notice::History(c::encode(row)),[])
+  require(s.log.entries.length()==1 && s.log.stream_id=="","deduplicated")
+}
+
+test "fold and unfold edit diff, shell and read results" {
+  let s = state()
+  let args = c::obj([("path",c::str("a.txt")),("old",c::str("before\n")),("new",c::str("after\n"))])
+  let inv = c::obj([("tool",c::str("file.edit")),("arguments",args)])
+  let card = tool_entry(inv)
+  s.log.entries.push(card)
+  require(card.lines(60,s.expanded,s.theme).length()==1,"folded")
+  key(s,input::KEY_TAB)
+  require(card.lines(60,s.expanded,s.theme).length()>=4 && card.body.contains("+after"),"diff")
+  key(s,input::KEY_TAB)
+  require(!s.expanded,"fold again")
+  let shell = tool_entry(c::obj([("tool",c::str("shell.run")),("arguments",c::obj([("command",c::str("echo ok"))]))]))
+  shell.finish(c::obj([("data",c::obj([("exit_code",c::num(0L)),("tail",c::str("ok"))]))]))
+  require(shell.title.contains("echo ok") && shell.result=="exit 0\nok","shell summary")
+  let read = tool_entry(c::put(inv,"tool",c::str("file.read")))
+  read.finish(c::obj([("data",c::obj([("content",c::str("sample"))]))]))
+  require(read.result=="sample","read content")
+}
+
+test "slash and file completion consume escape before turn cancellation" {
+  let s = state()
+  paste(s,"/ses")
+  require(s.composer.matches().length()==1,"commands")
+  key(s,input::KEY_TAB)
+  require(s.composer.text()=="/sessions ","command completed")
+  s.composer.replace("")
+  paste(s,"look @src")
+  require(s.requests.try_recv() is Ok(Some(Request::Files)),"workspace lookup")
+  s.receive(Notice::Files("one",["src/main.pion","other.txt"].to_imm()),[])
+  key(s,input::KEY_TAB)
+  require(s.composer.text()=="look @src/main.pion ","file completed")
+  paste(s,"@m")
+  let _ = s.requests.try_recv()
+  key(s,input::KEY_ESC)
+  require(s.requests.try_recv().is_err() && s.composer.matches().length()==0,"escape closes menu")
+  key(s,input::KEY_ESC)
+  require(s.requests.try_recv() is Ok(Some(Request::Cancel)),"escape interrupts")
+}
+
+test "busy composer sends steer text including multiline and folded paste" {
+  let s = state()
+  paste(s,"first")
+  key(s,'j'.to_int(),input::MOD_CTRL)
+  paste(s,"1\n2\n3\n4\n5\n6")
+  require(s.composer.display().0.contains("Pasted"),"fold")
+  key(s,'z'.to_int(),input::MOD_CTRL)
+  require(s.composer.text()=="first\n","undo")
+  key(s,'y'.to_int(),input::MOD_CTRL)
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Submit("first\n1\n2\n3\n4\n5\n6"))),"busy submit")
+}
+
+test "approval decisions retain identity until the broadcast arrives" {
+  let s = state()
+  for id in ["a","b","a"] {
+    notify(s,c::obj([("event",c::str("approval_required")),("approval_id",c::str(id))]))
+  }
+  key(s,'s'.to_int())
+  require(s.requests.try_recv() is Ok(Some(Request::Answer("a","allow_session"))) && s.pending.length()==2,"answer")
+  notify(s,c::obj([("event",c::str("approval_resolved")),("approval_id",c::str("a"))]))
+  key(s,'n'.to_int())
+  require(s.requests.try_recv() is Ok(Some(Request::Answer("b","deny"))),"next")
+  key(s,input::KEY_ESC)
+  require(s.requests.try_recv() is Ok(Some(Request::Cancel)),"abort")
+  notify(s,c::obj([("event",c::str("approval_resolved")),("approval_id",c::str("b"))]))
+  require(s.pending.length()==0,"external resolution")
+}
+
+test "session picker and model panel route commands without losing a draft" {
+  let s = state()
+  paste(s,"draft")
+  key(s,'p'.to_int(),input::MOD_CTRL)
+  require(s.requests.try_recv() is Ok(Some(Request::Sessions)),"list")
+  key(s,input::KEY_ESC)
+  require(s.requests.try_recv().is_err() && s.composer.text()=="draft","overlay first")
+  key(s,'p'.to_int(),input::MOD_CTRL)
+  let _ = s.requests.try_recv()
+  s.receive(Notice::Listed("[{\"id\":\"one\"},{\"id\":\"two\"}]"),[])
+  key(s,input::KEY_DOWN)
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Open("two"))),"attach")
+  s.receive(Notice::Opened("two","beta",false),[])
+  paste(s,"/model")
+  key(s,input::KEY_ENTER)
+  paste(s,"next")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Model("next"))),"retune")
+  s.receive(Notice::Model("next"),[])
+  require(s.model=="next" && s.session=="two","switched")
+}
+
+test "terminal commands retain the IME cursor and disconnect without cancel" {
+  let s = state()
+  paste(s,"界")
+  let resize = s.update(app::Event::Resize(40,12))
+  require(resize[0] is app::Cmd::SetCursor(Some((3,8))),"wide glyph cursor")
+  let mouse = s.update(app::Event::Key('m'.to_int(),input::MOD_ALT,input::KIND_PRESS))
+  require(mouse[0] is app::Cmd::SetMouse(false),"toggle mouse")
+  let pause = s.update(app::Event::Key('z'.to_int(),input::MOD_ALT,input::KIND_PRESS))
+  require(pause[0] is app::Cmd::Suspend,"suspend")
+  let quit = s.update(app::Event::Key('c'.to_int(),input::MOD_CTRL,input::KIND_PRESS))
+  require(quit[0] is app::Cmd::Quit && s.requests.try_recv().is_err(),"disconnect")
+}
+
+test "late completions and old-session approvals cannot cross an attach" {
+  let s = state()
+  s.receive(Notice::Opened("two","model",false),[])
+  s.receive(Notice::Files("one",["hidden"].to_imm()),[])
+  notify(s,c::obj([("event",c::str("approval_required")),("approval_id",c::str("old"))]))
+  require(s.files.length()==0 && s.pending.length()==0,"stale events")
+  paste(s,"/compact")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Compact)),"compact")
+  paste(s,"/new")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Open(""))),"new session")
+}
+
+test "one wake drains the entire editor backlog in order" {
+  let s = state()
+  s.panel="Editor"
+  for i in 0..600 {
+    require(s.inbox.send(Notice::Info(i.to_string())),"enqueue")
+  }
+  let _ = s.update(app::Event::Wake)
+  require(s.notice=="599" && s.inbox.try_recv().is_err(),"drain all batches")
+}
+
+test "editor settings prefer nonblank VISUAL and pass the path as data" {
+  require(editor_program("","")=="vi" && editor_program(" \t","  ")=="vi","blank fallback")
+  require(editor_program(" "," vim -u NONE ")=="vim -u NONE","editor fallback")
+  require(editor_program(" code --wait ","vi")=="code --wait","visual priority")
+  let path = "a draft '$HOME'.md"
+  let direct = editor_argv("vi",path)
+  require(direct.length()==2 && direct[0]=="vi" && direct[1]==path,"direct editor")
+  let args = editor_argv("code --wait",path)
+  require(args.length()==5 && args[0]=="/bin/sh" && args[1]=="-c" &&
+    args[2]=="exec code --wait \"$1\"" && args[3]=="sh" && args[4]==path,"editor argv")
+}
+
+test "file completion skips empty workspaces and stops on disconnect" (w : World) {
+  let s = state()
+  require(files(w,"",s.stopped).length()==0,"empty workspace")
+  key(s,'c'.to_int(),input::MOD_CTRL)
+  require(s.stopped.load()==1 && files(w,".",s.stopped).length()==0,"scan cancelled")
+}
+
+test "only a matching error releases a pending panel" {
+  let s = state()
+  for panel in ["Editor","Opening"] {
+    s.panel=panel
+    s.receive(Notice::Error("","unrelated failure"),[])
+    paste(s,"ignored")
+    require(s.panel==panel && s.composer.text()=="","still locked")
+    s.receive(Notice::Error(panel,"operation failed"),[])
+    require(s.panel=="" && s.notice=="operation failed","unlock")
+  }
+}
+
+test "empty session list replaces loading text" {
+  let s = state()
+  s.sessions_panel()
+  for label in ["Loading sessions…","No sessions yet"] {
+    let screen = cellbuf::ScreenBuf::new(80,24)
+    s.draw(screen)
+    let mut text = ""
+    for y in 0..24 {
+      for x in 0..80 { text+=screen.cell(x,y).glyph }
+    }
+    require(text.contains(label),label)
+    s.receive(Notice::Listed("[]"),[])
+  }
+}
+
+test "absolute paths and escaped commands submit literally, commands split on whitespace" {
+  let s = state()
+  paste(s,"/etc/hosts")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Submit("/etc/hosts"))),"absolute path")
+  paste(s,"//help")
+  require(s.composer.matches().length()==0,"escaped command has no menu")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Submit("/help"))),"escape")
+  paste(s,"/model\nnext")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Model("next"))),"newline")
+  paste(s,"/resume\tother")
+  key(s,input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Open("other"))),"tab")
+}
+
+fn block(log : Transcript,id : String,kind : String,text : String) -> Unit {
+  log.live(c::obj([("kind",c::str("start")),("id",c::str(id)),("step",c::str(kind))]))
+  log.live(c::obj([("kind",c::str("delta")),("id",c::str(id)),("text",c::str(text))]))
+  log.live(c::obj([("kind",c::str("end")),("id",c::str(id))]))
+}
+
+test "stream spans text blocks in one step and clears on terminal events" {
+  for event in ["turn_ended","fault"] {
+    let s = state()
+    block(s.log,"step-one-1","text","alpha")
+    block(s.log,"step-one-2","thinking","hidden")
+    block(s.log,"step-one-3","text"," beta")
+    require(s.log.stream.body=="alpha beta","same step")
+    block(s.log,"step-two-4","text","new")
+    require(s.log.stream.body=="new" && s.log.stream_id=="step-two-4","different step")
+    notify(s,c::obj([("event",c::str(event)),("fatal",c::flag(true))]))
+    require(!s.busy && s.log.stream_id=="","terminal event")
+  }
+}
+
+test "failed shell commands retain exit code and final output" {
+  for reason in ["TimedOut","Cancelled"] {
+    let shell = tool_entry(c::obj([("tool",c::str("shell.run"))]))
+    let data = c::obj([("error",c::str(reason)),("exit_code",c::num(143L)),("tail",c::str("partial"))])
+    shell.finish(c::obj([("data",data)]))
+    require(shell.result==reason+"\nexit 143\npartial","failed shell summary")
+  }
+}

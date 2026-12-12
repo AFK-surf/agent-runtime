@@ -41,13 +41,38 @@ out/mar daemon status
 out/mar daemon stop
 ```
 
-`mar` and `mar chat` start a line-oriented chat. Use `/sessions`,
-`/resume ID`, `/model [NAME]`, `/compact`, `/cancel` or `/quit`. On a terminal
-you can steer or cancel while a response streams. Use `mar resume ID` to
-join a running turn. The CLI starts a daemon on demand. `--no-daemon` uses
-a private socket pair in this process. An active writer holds its session
-lock, so a private instance cannot take over a live daemon session. The
-`tui` and `gui` subcommands are reserved for future clients.
+When stdin and stdout are terminals, `mar` opens a full-screen chat.
+Use `mar tui --inline` to keep terminal scrollback, or `mar tui --continue`
+to resume the latest session. Explicit `tui` requires both terminals.
+`mar chat`, redirected input or output, `-p` and `--json` keep the line
+interface. Bare `agent-runtime` prints usage and exits with status 2.
+
+| In the terminal | Action |
+| --- | --- |
+| Enter, Ctrl+J | Send or steer a running turn, insert a newline |
+| Ctrl+Z, Ctrl+Y, Ctrl+E | Undo, redo, edit the draft using the first nonblank setting in `$VISUAL`, `$EDITOR`, then `vi` |
+| Alt+Enter | Fold or unfold a large bracketed paste |
+| `@`, `/` | Complete a workspace file or command with arrows and Tab |
+| Tab, PgUp/PgDn | Toggle tool details and diff previews, scroll history |
+| Ctrl+P, `/sessions`, `/resume ID`, `/new` | Pick, resume or create a session |
+| `/model [NAME]`, `/approval ask\|auto\|read_only` | Switch model or tool policy |
+| Esc | Close the top menu, otherwise interrupt a running turn |
+| Alt+M, Alt+Z | Toggle mouse support, suspend the terminal |
+| Ctrl+C, `/quit` | Disconnect and leave the daemon turn running |
+
+Use `/help` for shortcuts, `/compact` to compact context and `/cancel` to
+interrupt a turn. Approval prompts accept `y`, `s`, `n` or Esc to cancel the
+turn. A decision on another attached client dismisses the same request.
+Send a path such as `/etc/hosts` as ordinary text. Start with `//` to escape a
+command. For example, `//help` sends `/help`.
+File edit previews compare the requested fragments. Write previews show
+submitted content as additions because the log has no previous file body.
+
+The CLI starts a daemon on demand. `mar resume ID` joins a running turn in
+the line interface. `--no-daemon` uses a private socket pair in this process.
+Private turns end with the process. An active writer holds its session
+lock, so a private instance cannot take over a live daemon session.
+The `gui` subcommand is reserved for a future client.
 
 After an upgrade the CLI can replace an idle daemon automatically. If a
 turn, background task or attached client is still present, finish the work
@@ -209,6 +234,7 @@ open or retune time.
 | `agent_tools` | Tool policy, local tools, process supervision and MCP client |
 | `agent_runtime` | Session slots, timers, command dispatch and durable transitions |
 | `agent_testkit` | Virtual ports, deterministic replay and fault injection |
+| `mar_tui` | Interactive terminal client and transcript projection |
 | `agent_cli` | Command-line and stdio hosts |
 | `agent_bench` | Opt-in Release benchmarks for sessions, storage and history |
 

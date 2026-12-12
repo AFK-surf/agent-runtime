@@ -1,0 +1,95 @@
+import "agent_core" as c
+import "widgets"
+import "cellbuf"
+
+fn State::overlay(self : State,screen : cellbuf::ScreenBuf) -> Unit {
+  let theme = self.theme
+  let area = cellbuf::Rect::new(0,0,self.width,self.height)
+  let normal = widgets::style(theme.text,theme.panel,0)
+  let accent = widgets::style(theme.accent,theme.panel,1)
+  if self.pending.length()>0 {
+    let request = self.pending[0]
+    let box = widgets::modal(screen,area,theme,"Approval required",76,10)
+    if box.empty() { return }
+    widgets::label(screen,box,0,c::text(request,"tool")+"  ·  "+self.pending.length().to_string()+" pending",accent)
+    let summary = c::text(request,"arguments_summary")
+    let lines = widgets::wrap(summary,box.w)
+    let room = (box.h-2).max(0)
+    self.approval_offset=self.approval_offset.min((lines.length()-room).max(0))
+    for i in 0..lines.length().min(room) {
+      let (a,b) = lines[i+self.approval_offset]
+      widgets::label(screen,box,i+1,widgets::slice(summary,a,b),normal)
+    }
+    let more = if lines.length()>room { "   PgUp/Dn scroll" } else { "" }
+    widgets::label(screen,box,box.h-1,"y once   s session   n deny   Esc cancel turn"+more,widgets::style(theme.warning_amber,theme.panel,1))
+    return
+  }
+  match self.panel {
+    "Sessions" => {
+      let box = widgets::modal(screen,area,theme,"Sessions · Enter resume · Esc close",88,16)
+      if box.empty() { return }
+      let total = self.sessions.length()
+      if total==0 {
+        widgets::label(screen,box,0,if self.sessions_loaded { "No sessions yet" } else { "Loading sessions…" },normal)
+        return
+      }
+      self.list.offset=widgets::clamp(self.list.offset,(self.selected-box.h+1).max(0),self.selected)
+      let (start,end) = self.list.visible(total,box.h)
+      let options = []
+      for i in start..end {
+        let row = self.sessions[i]
+        let title = c::text(row,"title").replace("\n"," ")
+        options.push((if c::enabled(row,"running") { "* " } else { "  " })+c::text(row,"model")+"  "+
+          (if title=="" { c::text(row,"id") } else { title }))
+      }
+      widgets::picker(screen,box,theme,options,self.selected-start)
+    }
+    "Model" => {
+      let box = widgets::modal(screen,area,theme,"Model",56,6)
+      if box.empty() { return }
+      widgets::label(screen,box,0,"Current · "+self.model,normal)
+      self.model_input.draw(screen,cellbuf::Rect::new(box.x,box.y+1,box.w,1),theme)
+      widgets::label(screen,box,box.h-1,"Enter switch   Esc close",accent)
+    }
+    "Help" => {
+      let box = widgets::modal(screen,area,theme,"mar · Esc close",72,12)
+      let help = ["/new   /sessions   /resume <id>   /model [name]","/approval ask|auto|read_only   /compact   /cancel   /quit","",
+        "Enter send or steer   Ctrl+J newline   Alt+Enter toggle paste","Ctrl+Z undo   Ctrl+Y redo   Ctrl+E external editor",
+        "@ file   / command   Ctrl+P sessions   Tab details","PgUp/PgDn scroll   Esc close or cancel turn",
+        "Alt+M mouse   Alt+Z suspend   Ctrl+C disconnect"]
+      for i in 0..help.length() { widgets::label(screen,box,i,help[i],normal) }
+    }
+    "Opening" => widgets::toast(screen,area,theme,"Opening session…",false)
+    "Editor" => widgets::toast(screen,area,theme,"Editing draft…",false)
+    _ => {
+      let choices = self.composer.matches()
+      let h = choices.length().min(self.height-5)
+      if h<=0 { return }
+      let options = []
+      for option in choices { options.push(option.label) }
+      let box = cellbuf::Rect::new(0,self.height-4-h,self.width,h)
+      screen.fill(box,normal)
+      widgets::picker(screen,box,theme,options,self.composer.selected)
+    }
+  }
+}
+
+fn State::draw(self : State,screen : cellbuf::ScreenBuf) -> Unit {
+  let width = screen.cols
+  let height = screen.rows
+  let theme = self.theme
+  let muted = widgets::style(theme.muted,-1,0)
+  if width<4 || height<6 { let _ = screen.draw(0,0,width,"Resize terminal",muted); return }
+  let status = if self.busy { "running" } else if self.session!="" { "ready" } else { "connecting" }
+  widgets::status_bar(screen,cellbuf::Rect::new(0,0,width,1),theme,"mar  ·  "+status+"  ·  "+self.model,self.session)
+  let history = cellbuf::Rect::new(1,1,width-2,height-5)
+  if self.log.entries.length()==0 && self.log.stream_id=="" {
+    widgets::label(screen,history,history.h-1,"Type a message, @ for files or / for commands",muted)
+  }
+  self.log.draw(screen,history,self.expanded,theme)
+  self.composer.draw(screen,self.area(),theme,false)
+  let hint = if self.busy { "Enter steer   Esc cancel" } else { "Enter send   Ctrl+J newline" }
+  let footer = (if self.notice!="" { self.notice+"   ·   " } else { "" })+hint+"   Tab details   /help   Ctrl+C quit"
+  if self.panel!="Opening" && self.panel!="Editor" { let _ = screen.draw(1,height-1,width,footer,muted) }
+  self.overlay(screen)
+}

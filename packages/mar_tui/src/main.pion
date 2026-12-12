@@ -1,0 +1,282 @@
+import "agent_core" as c
+import "agent_shell" as shell
+import "json"
+import "app"
+import "cellbuf"
+import "widgets"
+import "fs"
+
+enum Request {
+  Open(String)
+  Sessions
+  Submit(String)
+  Cancel
+  Compact
+  Model(String)
+  Policy(String)
+  Answer(String,String)
+  Files
+  Edit(String)
+  ReadDraft(Bool)
+}
+
+enum Notice {
+  Opened(String,String,Bool)
+  History(String)
+  Event(String)
+  Listed(String)
+  Files(String,ImmArray[String])
+  Model(String)
+  Info(String)
+  Error(String,String)
+  Editor(String,String)
+  Draft(String)
+  Disconnected(String)
+}
+
+struct Bridge {
+  handle : app::WakeHandle
+  stopped : AtomicInt
+  inbox : Channel[Notice]
+  requests : Channel[Request]
+}
+
+fn Bridge::post(self : Bridge,value : Notice) -> Unit {
+  if self.inbox.send(value) { let _ = self.handle.wake() }
+}
+
+struct Worker {
+  bridge : Bridge
+  args : json::Json
+  scans : Channel[(String,String)]
+  mut cwd : String
+  mut cursor : String
+  mut dirty : Bool
+  mut draft : String
+}
+
+// Live tool notifications carry an id, not the arguments or the result.
+// Mark the log dirty and query it only after the outer RPC returns.
+fn Worker::notify(self : Worker,v : json::Json) -> Unit {
+  let kind = c::text(v,"event")
+  let live = c::field(v,"live")
+  if kind=="turn_started" || kind=="turn_ended" || c::text(live,"step")=="tool" ||
+  c::text(live,"kind")=="end" { self.dirty=true }
+  self.bridge.post(Notice::Event(c::encode(v)))
+}
+
+fn Worker::history(self : Worker,w : World,chat : shell::ShellClient) -> Result[Unit,String] {
+  self.dirty=false
+  let params = c::obj([("after",c::str(self.cursor)),("limit",c::num(64L))])
+  let page = chat.request(w,"query_history",params)?
+  let rows = c::items(page,"events")
+  for row in rows {
+    self.cursor=c::text(row,"event_id")
+    match c::text(row,"type") {
+      "InputAppended" | "StepCompleted" | "StepInterrupted" | "StepFailed" | "ToolResult" => {
+        let item = c::remove_keys(row,["images","provider_context","provider_calls","usage"])
+        self.bridge.post(Notice::History(c::encode(item)))
+      }
+      _ => ()
+    }
+  }
+  if rows.length()==64 { self.dirty=true }
+  Ok(())
+}
+
+fn Worker::open(self : Worker,w : World,chat : shell::ShellClient,id : String,initial : Bool) -> Result[Unit,String] {
+  // Do not silently apply a model or policy selected for a different session.
+  let previous = chat.args
+  if !initial {
+    chat.args=if id=="" { self.args } else { c::remove_keys(self.args,["provider","model","cwd","approval","session_id","continue"]) }
+  }
+  if chat.open_or_attach(w,id) is Err(e) {
+    chat.args=previous
+    return Err(e)
+  }
+  self.cursor=""
+  self.dirty=true
+  self.bridge.post(Notice::Opened(chat.session,"",chat.busy))
+  for approval in chat.approvals { self.bridge.post(Notice::Event(c::encode(approval))) }
+  let status = chat.request(w,"status",c::obj())?
+  let binding = c::field(status,"binding")
+  self.cwd=c::text(binding,"workspace")
+  self.bridge.post(Notice::Model(c::text(binding,"model")))
+  Ok(())
+}
+
+fn editor_program(visual : String,editor : String) -> String {
+  for candidate in [visual,editor] {
+    if candidate.trim()!="" { return candidate.trim() }
+  }
+  "vi"
+}
+
+fn editor_argv(program : String,path : String) -> Array[String] {
+  for i in 0..program.length() {
+    let ch = program.code_unit_at(i)
+    if ch==32 || (ch>=9 && ch<=13) {
+      // Only the user's editor setting is shell syntax. The draft is data.
+      return ["/bin/sh","-c","exec "+program+" \"$1\"","sh",path]
+    }
+  }
+  [program,path]
+}
+
+fn files(w : World,root : String,stopped : AtomicInt) -> ImmArray[String] {
+  let paths : Array[String] = []
+  if root=="" { return paths.to_imm() }
+  let dirs = [""]
+  let mut i = 0
+  while i<dirs.length() && i<2048 && paths.length()<10000 {
+    if stopped.load()!=0 { return paths.to_imm() }
+    let prefix = dirs[i]
+    i+=1
+    if fs::read_dir(w,root+"/"+prefix) is Ok(rows) {
+      for entry in rows {
+        if stopped.load()!=0 { return paths.to_imm() }
+        if paths.length()>=10000 { break }
+        let name = entry.name
+        if name.contains("\n") || name.contains("\r") { continue }
+        if entry.kind is fs::FileKind::File { paths.push(prefix+name) }
+        if entry.kind is fs::FileKind::Dir && dirs.length()<2048 &&
+        !c::includes([".git","target","out","build","dist","node_modules","_build",".cache",".venv","__pycache__"],name) {
+          dirs.push(prefix+name+"/")
+        }
+      }
+    }
+  }
+  paths.sort()
+  paths.to_imm()
+}
+
+fn Worker::cleanup(self : Worker,w : World) -> Unit {
+  if self.draft!="" { let _ = fs::remove_all(w,self.draft); self.draft="" }
+}
+
+fn Worker::execute(self : Worker,w : World,chat : shell::ShellClient,req : Request) -> Result[Unit,String] {
+  let ui = self.bridge
+  match req {
+    Open(id) => {
+      if id!="" && !c::valid_session(id) { ui.post(Notice::Error("Opening","Invalid session ID")); return Ok(()) }
+      let current = chat.session
+      if self.open(w,chat,id,false) is Err(e) {
+        // A local options failure leaves the old slot intact. An open RPC
+        // can change it even if it fails before chat.session is updated.
+        let status = chat.request(w,"status",c::obj())
+        if !(status is Ok(v) && c::text(v,"session_id")==current) {
+          self.open(w,chat,current,false)?
+        }
+        ui.post(Notice::Error("Opening",e))
+      }
+    }
+    Sessions => ui.post(Notice::Listed(c::encode(c::arr(chat.list(w,200L)?))))
+    Submit(line) => { chat.prompt(w,line)?; self.dirty=true }
+    Cancel => chat.cancel(w)?
+    Compact => chat.compact(w)?
+    Model(name) => { chat.set_model(w,name)?; ui.post(Notice::Model(name)) }
+    Policy(policy) => { chat.set_approval(w,policy)?; ui.post(Notice::Info("Approval · "+policy)) }
+    Answer(id,decision) => chat.approve_tool(w,id,decision)?
+    Files => {
+      if self.cwd=="" {
+        let empty : Array[String] = []
+        ui.post(Notice::Files(chat.session,empty.to_imm()))
+      } else { let _ = self.scans.send((chat.session,self.cwd)) }
+    }
+    Edit(text) => {
+      self.cleanup(w)
+      self.draft=fs::create_temp_dir(w,"","mar-draft-*")?
+      let path = self.draft+"/draft.md"
+      fs_write(w,path,text)?
+      let program = editor_program(env_get(w,"VISUAL").unwrap_or(""),env_get(w,"EDITOR").unwrap_or(""))
+      ui.post(Notice::Editor(program,path))
+    }
+    ReadDraft(ok) => {
+      let text = if ok { fs_read(w,self.draft+"/draft.md") } else { Err("Editor closed without saving") }
+      self.cleanup(w)
+      ui.post(Notice::Draft(text?))
+    }
+  }
+  Ok(())
+}
+
+fn Worker::serve(self : Worker,w : World,chat : shell::ShellClient) -> Result[Unit,String] {
+  let mut id = c::text(self.args,"session_id")
+  if c::enabled(self.args,"continue") {
+    let rows = chat.list(w,1L)?
+    if rows.length()==0 { return Err("no previous sessions") }
+    id=c::text(rows[0],"id")
+  }
+  self.open(w,chat,id,true)?
+  while true {
+    match self.bridge.requests.try_recv() {
+      Ok(None) => break
+      Ok(Some(req)) => {
+        if self.execute(w,chat,req) is Err(e) {
+          // A failed attach may already have changed the daemon subscription.
+          if req is Open(_) { return Err(e) }
+          let panel = match req {
+            Edit(_) | ReadDraft(_) => "Editor"
+            Sessions => "Sessions"
+            _ => ""
+          }
+          self.bridge.post(Notice::Error(panel,e))
+        }
+      }
+      Err(_) => { let _ = chat.pump(w,if self.dirty { 0 } else { 24 })? }
+    }
+    if self.dirty { self.history(w,chat)? }
+  }
+  Ok(())
+}
+
+fn connect(w : World,s : Scope,root : String,args : json::Json,ui : Bridge) -> Result[Unit,String] {
+  let client = if c::enabled(args,"no_daemon") { shell::DaemonClient::local(w,root,s)? }
+  else { shell::DaemonClient::connect(w,root,true)? }
+  // Walking a large workspace must not starve cancellation or socket reads.
+  let scans : Channel[(String,String)] = Channel::new(0)
+  spawn(s,fn() -> Unit {
+    while scans.recv() is Some((session,cwd)) {
+      if ui.stopped.load()!=0 { break }
+      ui.post(Notice::Files(session,files(w,cwd,ui.stopped)))
+    }
+  })
+  let worker = Worker::{bridge:ui,args,scans,cwd:"",cursor:"",dirty:false,draft:""}
+  let chat = shell::ShellClient::new(client,root,args,fn(v : json::Json) -> Unit { worker.notify(v) })
+  let result = worker.serve(w,chat)
+  client.close(w)
+  scans.close()
+  worker.cleanup(w)
+  result
+}
+
+pub fn run(w : World,root : String,args : json::Json) -> Result[Unit,String] {
+  let inline = c::enabled(args,"inline")
+  let mode = if inline { app::ScreenMode::Inline(16) } else { app::ScreenMode::AltScreen }
+  let opts = app::Options::{..app::Options::default(),mode,mouse:!inline}
+  let state = State::new(inline)
+  let encoded = c::encode(args)
+  scope(w,fn(s : Scope) -> Unit {
+    let start : Channel[Bridge] = Channel::new(1)
+    spawn(s,fn() -> Unit {
+      if start.recv() is Some(ui) {
+        scope(w,fn(local : Scope) -> Unit {
+          if connect(w,local,root,c::decode(encoded).unwrap_or(c::obj()),ui) is Err(e) { ui.post(Notice::Disconnected(e)) }
+        })
+      }
+    })
+    let ok = app::run(w,opts,fn(handle : app::WakeHandle,caps : app::Capabilities) -> Array[app::Cmd] {
+      let bg = match caps.bg_rgb { Some((r,g,b)) => (r<<16) | (g<<8) | b; None => -1 }
+      state.theme=widgets::theme_for("auto",bg)
+      let _ = start.send(Bridge::{handle,stopped:state.stopped,inbox:state.inbox,requests:state.requests})
+      []
+    },fn(event : app::Event) -> Array[app::Cmd] { state.update(event) },
+    fn(screen : cellbuf::ScreenBuf) -> Unit { state.draw(screen) })
+    state.stopped.store(1)
+    start.close()
+    state.inbox.close()
+    state.requests.close()
+    if !ok { state.failure="mar tui requires a foreground terminal" }
+  })
+  if state.failure!="" { Err(state.failure) } else { Ok(()) }
+}

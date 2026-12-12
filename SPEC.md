@@ -1,0 +1,457 @@
+# Monoid 自研 Agent Runtime 架构与行为规范（SPEC v1）
+
+> 本文是自研 Agent Runtime（暂代号 `agent-runtime`，独立纯 Pion 仓 `AFK-surf/agent-runtime`，作为 Monoid 一等原生运行时接入）的现行架构契约。设计吸收 `HOOLC/zork` (`docs/design/agent-runtime.md`) 的事件溯源纯核与 `AFK-surf/harness3` (`SPEC.md`) 的崩溃安全原则，并针对 `AFK-surf/monoid` 的热交接、多账号池/借号、`pion/sched` 与本地 MCP 体系做了原生边界重构。
+>
+> 本文中的契约编号（如 `[PERSIST-01]`、`[HOST-01]`）同时作为实现、测试与独立审查的唯一语义入口。
+
+---
+
+## 1. 目标、定位与架构红线
+
+### 1.1 第一性原理目标
+自研 Runtime 的目标不是再包一层第三方 CLI，而是夺回 Coding Agent 执行层里第三方黑盒（Claude Code / Codex / Antigravity CLI / fx 等）无法保证的四项核心控制权：
+1. **持久事实与崩溃不重放**：进程被杀、机器断电、Station 升级重启后，状态精确可还原，绝不静默重复执行有副作用的工具；
+2. **Prompt Cache 稳定与可控上下文交接**：已发送的 generation 前缀只追加不改写；基于真实 API Token Anchor 做独立摘要/交接与无文档安全降级；
+3. **非阻塞工具并发与实时插话/取消**：统一 `auto-wait` 语义让长耗时命令后台运行不阻塞决策；运行中插话即时唤醒、取消秒级中断上游流并回收进程组；
+4. **与 Monoid 零摩擦的一等宿主集成**：直接复用 Monoid 的账号/OAuth/借号/额度/`pion/sched`/本地 MCP 与 `stillfail-runner` 双向热交接，消除 `agy-upstream-proxy`、13 套 stdout 解析器、正则猜错误和脆弱的 subagent hook 绕过。
+
+### 1.2 七条不可违背的架构红线
+- `[CORE-01]` **Event 是会话持久事实的唯一来源（SSOT）**：`SessionState`、执行概览、Provider transcript 均为纯派生投影，不引入第二事实源。
+- `[CORE-02]` **单会话单写者**：任意时刻每个 session 最多存在一个 event 写者（per-session 排他锁）；不同 session 彼此完全并发隔离。
+- `[CORE-03]` **四段纯计算与副作用严格分离**：`fold`、`decide`、`project`、`tool_fold` 全部为确定性纯函数，不读系统时钟、环境变量、网络或文件系统。
+- `[CORE-04]` **已发 Generation 前缀不可改写**：同一 generation 内已提交给模型的消息序列只能追加，不得删除、重排或事后回填，确保 Prompt Cache 稳定。
+- `[CORE-05]` **不重放未知副作用**：已落盘但未落盘结果的外部调用，崩溃恢复时一律记为「执行中断，结果未知」，绝不自动重跑；HTTP 400 永不盲重试。
+- `[CORE-06]` **可恢复即继续**：只要还能构造合法模型请求，格式/顺序/工具/摘要异常都以持久事件告知模型继续执行，不无故锁死会话。
+- `[CORE-07]` **不重复造 Monoid 已有基础设施**：账号存储、OAuth 刷新、跨站借号、额度采样、`pion/sched` 调度、Chat 投递、Vault 与第三方托管 MCP 全部归 Monoid Station 独占；Runtime 只做执行内核、协议网关、本地工具与 MCP 客户端。
+
+---
+
+## 2. 技术栈、代码归属与包边界
+
+### 2.1 技术栈与已核实的 Pion 底座
+采用 **100% 纯 Pion** 实现（与 `pion/station-host`、`pion/app` 同栈，零 LLVM、2–5s 增量编译、原生跨 macOS/Linux/Windows 5 端单二进制，纯核兼容 `#verify` + `pionc extract-lean`）。
+
+基于 `AFK-surf/pion` 与 `AFK-surf/pion-packages` 现行源码核实，底座复用清单如下：
+
+| 能力需求 | 核实可用的现成底座 | 备注与薄封装 |
+|---|---|---|
+| 原子落盘与文件锁 | `std/fs` (`fs::sync`, `fs::try_lock`, `fs::open_append`, `fs::seek`, `fs::rename`, `fs::create_new`) | POSIX `flock` + Windows `LockFileEx` 已内置 |
+| 子进程与进程组回收 | `std/proc` (`SpawnOptions { new_process_group, kill_group_on_reap, clear_env, env_set }`, `pid_signal`, `pid_terminate`, `pid_wait_exit`) | 天然支持 `shell.run` 独立进程组与取消杀整组 |
+| 可中断 HTTPS/SSE/WS 与 Unix Socket | `std/dial` + `std/tls` (`TlsWaker` + `tls_waker_wake`) + `std/net` + `pion-packages/{http1,sse,websocket,url}` | `std/fetch::send_stream` 尚无跨线程 cancel waker 且不支持 `unix://`；因此在 `agent_net` 中用约 300 行代码直接基于 `std/tls` (`TlsWaker`) + `http1` + `sse` + `websocket` + `std/fetch/proxy` 逻辑实现**毫秒级可取消流式客户端 + Unix Socket MCP 传输** |
+| 段压缩 | `pion-packages/zstd` (`compress_with_level`, `compress_with_checksum`, `decompress`, level `0..=9`) | 采用 **RFC 8878 多独立帧 `.jsonl.zst`**（每帧 1 MiB 未压缩数据，level 9 + xxHash64 校验），标准 `zstd -d` 100% 兼容，同时将压缩/解压峰值内存压在 `< 16 MiB` 内 |
+| 编解码与检索 | `pion-packages/{json,uuid,crypto,base64,glob,regex}` | 含 ULID（`uuid`）、SHA-256（`crypto`）、`.gitignore` 语义（`glob`） |
+
+### 2.2 仓库与包分层（`[EMBED-01]`）
+建议新建独立仓库 `AFK-surf/agent-runtime`（与 `AFK-surf/monoid` 解耦，保持 3 分钟内独立极速 CI，且核心库可复用到 Open Loop 等其他项目），内部严格分为 5 个包：
+
+```text
+AFK-surf/agent-runtime/
+├── packages/
+│   ├── agent_core/        # 零 IO、零 World 纯计算核（满足 #verify 约束）
+│   │   ├── event_id.pion      # 16 位 event_id（Verhoeff + session-bound SHA-256）
+│   │   ├── events.pion        # SessionEvent schema 与纯内存逐级 migration
+│   │   ├── state.pion         # SessionState、纯 fold 与 snapshot migration
+│   │   ├── decision.pion      # Decision 枚举、纯 decide() 与 outstanding 聚合
+│   │   ├── projection.pion    # generation → provider transcript 纯投影
+│   │   ├── context.pion       # token 增量估算、安全原文切分与摘要材料构建
+│   │   ├── tool_contract.pion # 固定 call 解析、ToolVersion 变更检测、纯工具兼容
+│   │   └── protocol.pion      # 中性模型词汇、宿主 NDJSON 协议编解码
+│   ├── agent_store/       # 单写 Store + 只读 SessionQuery（依赖 StoreIo 端口）
+│   │   ├── store.pion         # per-session 锁、原子批次 append+fsync、切段、多帧 zstd
+│   │   ├── query.pion         # 反向 tail 恢复、snapshot 定位、环形 buffer O(limit) 分页
+│   │   └── recovery.pion      # snapshot migration + 增量 fold + 恢复诊断
+│   ├── agent_model/       # ModelGateway + 4 协议适配器 + 可取消流式传输
+│   │   ├── http_stream.pion   # 基于 std/tls(TlsWaker)+http1+sse+websocket 的流式客户端
+│   │   ├── gateway.pion       # 唯一 ModelGateway 端口与重试/错误分类
+│   │   ├── anthropic.pion     # Anthropic Messages API 适配器
+│   │   ├── responses.pion     # OpenAI Responses API 适配器
+│   │   ├── codex.pion         # ChatGPT Codex Responses (SSE/WS) 适配器
+│   │   └── chat_comp.pion     # OpenAI Chat Completions (+兼容开关) 适配器
+│   ├── agent_tools/       # ToolRegistry + 受监督 ToolExecutor + 内置工具 + MCP 客户端
+│   │   ├── registry.pion      # 进程级版本化目录 + SPEAKS/策略权限门禁
+│   │   ├── executor.pion      # 异步并发调度、异常捕获、tool.cancel 等待真实终态
+│   │   ├── builtin_fs.pion    # file.read(分页/多模态图片/历史URI)/write/edit/list/glob/grep
+│   │   ├── builtin_shell.pion # shell.run（独立进程组 + 实时 live log 文件）
+│   │   ├── builtin_ctrl.pion  # tool.help / tool.cancel / wait / history.list / end
+│   │   └── mcp_client.pion    # Streamable HTTP / Unix Socket MCP 客户端
+│   ├── agent_runtime/     # Runner、Supervisor、全局 Deadline 调度、嵌入门面
+│   │   ├── runner.pion        # 单写者驱动循环（消费 Decision → 执行副作用 → 落盘 → fold）
+│   │   ├── supervisor.pion    # 会话槽位、有界队列、连续故障指纹熔断、清理
+│   │   ├── deadline.pion      # 全局时间堆调度器（仅唤醒 runner 复核 state）
+│   │   └── host_rpc.pion      # Monoid 宿主 NDJSON JSON-RPC 协议驱动
+│   ├── agent_testkit/     # 6 个可替换副作用端口的虚拟实现 + 确定性故障注入框架
+│   └── agent_cli/         # 独立二进制入口：`agent-runtime monoid-rpc | run | acp | inspect`
+```
+
+- **嵌入无关保证**：`agent_core`、`agent_store`、`agent_model`、`agent_tools`、`agent_runtime` 不绑定端口、不注册进程信号、不改全局环境。当前通过 `agent_cli monoid-rpc` 跑在 Monoid 的 `stillfail-runner` 下；未来若 Monoid 需要进程内嵌入，可直接作为 Pion 包链接进 `pion/station-host`。
+
+---
+
+## 3. 所有权、锁粒度与 Monoid 双状态机边界
+
+### 3.1 持久目录与锁粒度（`[PERSIST-01]`、`[PERSIST-02]`）
+为兼容 Monoid 的**每会话独立 runner 进程**及共享 `<data>/transcripts/<runtime>` 归档布局，放弃 Zork 的全局 `data-root` 排他锁，将锁粒度下沉到 **per-session**：
+
+```text
+<sessions-root>/<session-id>/
+├── .session.lock                    # per-session 排他锁（fs::try_lock）
+├── segments/
+│   ├── 00000000000001<vc><sc>.jsonl.zst   # 封存的旧段（多帧 RFC 8878 zstd）
+│   └── 00000000004821<vc><sc>.jsonl       # 当前活动未压缩 JSONL 段
+└── artifacts/                       # 或外部注入的 tmpDir（如 Monoid session tmp/）
+    └── live-<invocation-id>.log     # shell.run 等大结果实时日志
+```
+
+- `session-id` 为 26 字符 ULID，仅作不透明身份；
+- 打开会话写权限前必须 `fs::try_lock(.session.lock)`；获取失败立即返回明确错误 `SessionLocked`，绝不破坏性覆写；
+- **Workspace 不是安全边界**（对齐 Zork `[ENV-01]` 与 Monoid 原则）：`workspace` 仅作为相对路径基准与 `shell.run` 默认 `cwd`，不设伪路径沙箱。
+
+### 3.2 Monoid Station 与 Runtime 的权威分工（`[HOST-01]`）
+
+| 职责 | 唯一权威（SSOT） | 说明 |
+|---|---|---|
+| Chat/Thread/Slack/Feishu/Comma 消息收发与展示 | **Monoid Station** | 普通 assistant 文本只进执行历史，只有 `chat_post` 发给用户 |
+| 账号、OAuth 刷新、跨站借号、额度、`pion/sched` 路由 | **Monoid Station** | 启动与回合间通过 `ProviderExecution` / `retune` 下发给 Runtime |
+| 会话级准入（何时开 turn、stop、switch、clear） | **Monoid Station** | 决定谁有权开始/停止，通过单调 `input_id` 水位投递输入 |
+| 进程托管与站升级热交接 | **Monoid `stillfail-runner`** | 站升级/Node↔Pion 切换时 runner 保活子进程与 stdout 缓冲，新站 `adopt` 续读 |
+| 回合内执行事实（step/tool/compaction/usage/故障） | **Agent Runtime** | 原子批次落盘到 `segments/*.jsonl`，崩溃恢复唯一真相 |
+| 工具并发、`auto-wait`、运行中插话消费、上下文交接 | **Agent Runtime** | 按纯 `decide()` 驱动，向 Station 推送实时 `live` 与状态事件 |
+
+### 3.3 崩溃重启防双跑契约（`[HOST-02]`、`[PERSIST-03]`）
+Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜绝「两边各自续跑导致同一指令执行两次」：
+1. **带水位的幂等投递**：Station 每次 `prompt` 或 `steer` 必带 `(input_id, request_id, content_hash)`；Runtime 在 `SessionState` 中仅保留**最近一条** `last_input_receipt { request_id, content_hash, input_id }`（对齐 Zork `PERSIST-03`）。同 ID 同内容的紧邻重试直接 ACK，同 ID 异内容拒绝，新输入覆盖旧回执。
+2. **热交接（仅 Station 重启，runner 存活）**：`stillfail-runner` 持续保活 `agent-runtime` 进程并缓存未确认行；新 Station 接管后从上次确认字节偏移续读 stdout，无需重发 `prompt`，正在跑的模型流和长 `shell.run` 零中断。
+3. **冷恢复（Runtime 自身崩溃或整机重启）**：新 Station 以原 `session_id` 拉起新 `agent-runtime` 进程并发送 `open { resume: session_id, recover_only: true }`：
+   - Runtime 执行恢复折叠：把未完成的 `active_step` 结算为 `StepInterrupted(Recovery)`，把所有无结果的 `pending_tools` 结算为 `ToolResult(Interrupted, "执行被中断，实际结果未知")` 并落盘；若当时有 `active_turn`，将 turn 结为 `Cancelled/Interrupted` 并向 Station 返回结构化恢复摘要；
+   - **硬规则**：冷恢复阶段 Runtime **绝不自主发起新模型请求或重跑任何工具**。由 Monoid Station 按既有 `adopt_turn.pion` 策略标记为中断待人确认，或在新用户输入到来时显式发下一次 `prompt`。
+
+---
+
+## 4. 持久事件模型、Segment、Snapshot 与大结果
+
+### 4.1 Event Envelope 与 Event ID（`[EVENT-01]`..`[EVENT-04]`）
+每行 JSONL 为一个完整 envelope：
+```json
+{
+  "event_id": "0000000000000174",
+  "schema_version": 1,
+  "batch_index": 0,
+  "batch_count": 2,
+  "event": { "type": "...", ... }
+}
+```
+- `event_id` 固定 16 位十进制 ASCII：前 14 位零填充递增序号（`00000000000001`..`99999999999999`）+ 第 15 位 Verhoeff 校验位 + 第 16 位 `SHA-256("monoid-agent:event-id:v1\0" || ulid_16B_be || seq_u64_be) mod 10`。不接受短写或隐式补零。
+- **原子批次**：同批事件连续写入，`batch_index` 依次覆盖 `0..batch_count-1`，整批写入并完成 `fs::sync` 后才算持久化确认；`write` 本身不构成确认。恢复时任何尾行截断（torn tail）或末尾不完整批次整体丢弃。
+- **Schema 演进**：读取时在内存中逐级纯函数迁移到最新 `schema_version`，绝不回写旧历史文件。
+
+### 4.2 领域事件全集（`[EVENT-05]`、`[EVENT-06]`）
+`SessionEvent` 覆盖全部持久事实（共 18 个核心变体，一语义一事件）：
+
+| 分组 | 事件变体 | 关键持久字段 |
+|---|---|---|
+| 会话与配置 | `SessionCreated` | `session_id`, `created_at_ms`, `selection`, `system_prompt`, `workspace`, `context_config`, `initial_tools` |
+| | `ConfigUpdated` | `selection?`, `system_prompt?`, `context_config?`, `end_confirmation?`, `updated_at_ms` |
+| | `InputAppended` | `input { input_id, request_id?, content_hash?, wake, content, received_at_ms }` |
+| 回合控制 | `TurnStarted` | `turn_id`, `host_turn_id?`, `started_at_ms` |
+| | `TurnCancelRequested` | `turn_id`, `reason`, `requested_at_ms` |
+| | `TurnFinished` | `turn_id`, `outcome (Finished\|Failed\|Cancelled\|Interrupted)`, `failure_reason?`, `detail?`, `outstanding`, `finished_at_ms` |
+| 模型步骤 | `StepStarted` | `step_id`, `purpose (Conversation\|Compaction\|Handoff)`, `input_ids`, `tool_changes`, `notices`, `outstanding`, `max_output_tokens`, `input_budget`, `started_at_ms` |
+| | `StepCompleted` | `step_id`, `purpose`, `assistant_text`, `provider_calls`, `invocations`, `auto_wait_deadline_ms?`, `usage?`, `provider_context?`, `provider_input?`, `completed_at_ms` |
+| | `StepFailed` | `step_id`, `error { stage, failure_reason, retryable, status_code?, provider_code?, request_id?, message, usage? }`, `failed_at_ms` |
+| | `StepInterrupted` | `step_id`, `reason (Recovery\|TurnCancelled)`, `interrupted_at_ms` |
+| 工具与等待 | `AutoWaitEnded` | `step_id`, `reason (BatchCompleted\|NewInput\|TimedOut)`, `ended_at_ms` |
+| | `ToolCancelRequested` | `invocation_id`, `requested_at_ms` |
+| | `ToolResult` | `invocation_id`, `tool`, `outcome (Succeeded\|Failed\|TimedOut\|Cancelled\|Interrupted)`, `data (canonical JSON)`, `images?`, `completed_at_ms` |
+| 上下文交接 | `ContextFailed` | `generation`, `purpose`, `message`, `failed_at_ms` |
+| | `ContextApplied` | `new_generation`, `purpose`, `document?`, `kept_range?`, `carried_tools`, `applied_at_ms` |
+| 定时/故障/快照 | `DeadlineReached` | `kind (AutoWait\|ExplicitWait)`, `reached_at_ms` |
+| | `RuntimeFault` | `fingerprint`, `stage`, `message`, `occurred_at_ms` |
+| | `Snapshot` | `state_schema_version`, `state`（派生加速快照，不进入 history/SSE） |
+
+### 4.3 单一规范载荷与多模态图片（`[TOOL-13]`）
+- `ToolResult.data` 是工具文本与结构化数据的**唯一规范 JSON 载荷**（失败原因在 `data.error`），不得另存平行展示文本；Provider 与 UI 文案均由投影层从 `data` 派生。
+- 大输出（超过阈值如 32 KiB，或 `shell.run` 持续输出）直写会话 `artifacts/live-<invocation-id>.log` 并先 flush 再落盘 `ToolResult`，Event 仅存有界头尾预览 + 文件路径；`fold` 绝不读外部文件，文件事后被删不影响重放。
+- 图片以独立字段 `images: Array[{ mime, base64 }]` 随 `ToolResult` 落盘（单图上限 20 MiB，单工具结果图片总上限 20 MiB）；模型不支持 `image` 输入时投影层跳过图片并在文本中明确说明。
+
+### 4.4 Segment 切分、多帧 Zstd 压缩与 `SessionQuery`（`[SEGMENT-01]`..`[QUERY-02]`）
+- 活动段始终为未压缩 `<first-event-id>.jsonl`；超过阈值（默认 **32 MiB**）仅标记「允许切段」，等到下一个 `Snapshot` 事件边界时才封存旧段并以该 `Snapshot` 作为新段首条事件。
+- 后台压缩封存段前，先从尾部反向扫描定位并剔除不完整尾行/半截批次，再把确定保留的原始字节前缀以 **1 MiB 独立帧**流式编码为标准 RFC 8878 `.jsonl.zst`（level 9 + checksum），写入临时文件 `fs::sync` 后原子 `rename`，最后删除旧 `.jsonl`。不阻塞新写入，峰值内存 `< 16 MiB`。
+- **`SessionQuery` 统一只读模块**：
+  - 正常恢复：从最新 `.jsonl` 尾部反向流式读取 commit，遇到首个可用 `Snapshot` 即停止并正向 fold 暂存后缀（无需读旧 `.zst` 段）；
+  - `before(cursor, limit)` / `after(cursor, limit)`：按文件名首 `event_id` 二分定位 segment，在段内正向扫描配合 `O(limit)` 环形 buffer，跨段向前凑满即停；仅对进入最终窗口的行做完整反序列化。
+
+---
+
+## 5. 纯计算内核（`agent_core`）
+
+### 5.1 `SessionState` 与禁止项（`[STATE-01]`、`[STATE-02]`）
+`SessionState` 只保存当前执行与恢复所需状态：
+- 身份与配置：`session_id`, `selection`, `system_prompt`, `workspace`, `context_config`, `end_confirmation`
+- 当前代次：`generation`（仅当前 generation 的已发送/待发送条目与 carried tools，**不存历史 generation**）
+- 收件与去重：`unconsumed_inputs`, `last_input_receipt`（仅最后 1 条）
+- 执行态：`active_turn`, `active_step`, `auto_wait`, `wait_deadline`, `last_turn_outcome`, `last_step_failure`, `consecutive_faults`
+- 工具态：`pending_tools`（当前未完成或未投递结果的调用）, `known_tools: Map[String, ToolVersion]`, `tool_states: Map[String, Json]`（仅定义了 fold 的有状态工具）, `pending_notices`
+- 预算与统计：`token_anchor`, `cumulative_usage`, `overview`
+
+**严格禁止写入 `SessionState` 或 `Snapshot`**：`seen_events` 历史去重集合、无限增长的已结算工具表、全历史 generation。
+
+### 5.2 纯 `decide(state, world) -> Decision`（`[DECISION-01]`）
+`DecisionWorld` 显式传入全部外部事实：`now_ms`、`live_tools`、`tool_changes`、`outstanding`、`estimated_input_tokens`、`input_budget`、`provider_retry_limit`、`context_attempt_limit`。按严格优先级返回唯一决策：
+
+1. `active_step != None` → `InterruptStep(Recovery)`（崩溃清理）
+2. 存在 `pending_tools` 无结果且不在 `world.live_tools` → `InterruptTools(ids)`（永不重放）
+3. `active_turn.cancel_requested` → `FinishTurn(Cancelled)`
+4. `auto_wait != None` → 若整批完成 / 有新唤醒输入 / `now_ms >= deadline_ms` 则 `EndAutoWait(reason)`，否则 `Park(until=deadline_ms)`
+5. `active_turn != None` 且存在 `consecutive_provider_failures > 0`：
+   - 若 `status_code == 400` → `FinishTurn(Failed)`（`[RETRY-02]` 永不盲重试）
+   - 若 `failure_reason == Context` → compaction 先尝试独立摘要 `StartStep(Compaction)`，若摘要本身超限或为 handoff 则无文档降级 `ApplyContext(doc=None)`
+   - 若不可重试或达重试上限（默认 10 次）→ `FinishTurn(Failed)`
+   - 否则按退避计划 `Park` 后 `StartStep`
+6. 存在待消费输入或待交付工具结果或显式 `compact` 请求：
+   - 估算输入触及上下文维护阈值（默认 `input_budget * 0.85`）→ `StartStep(Compaction | Handoff)`；文档尝试耗尽（默认 3 次）→ 无文档降级 `ApplyContext(doc=None)`
+   - 否则 `StartStep(Conversation)`
+7. 模型返回无工具调用的纯文本响应：
+   - 若开启 Monoid 显式结束确认（`end_confirmation`）且未声明结束状态，或 `world.outstanding` 非空且未确认 → 追加确认提醒并继续（提醒次数有界，默认上限 3 次，超限 `FinishTurn(Failed, "end_confirmation_exhausted")`）
+   - 否则 `FinishTurn(Finished)`
+8. 空闲无事 → `Park(until=None)`
+
+### 5.3 `#verify` 纯核编码约定
+`agent_core` 遵守 Pion `#verify` 规则：无闭包参数、无 `World`、无 `Float`/`Double` 逻辑判断（全用 `Int64` 毫秒与 token 计数）、无 `physical_equal`。未来可直接通过 `pionc extract-lean` 对核心不变量（前缀单调性、工具不重放、call/result 1:1 配对、turn 终态收敛）提取 Lean 4 证明。
+
+---
+
+## 6. 模型网关（`ModelGateway`）与 Monoid 凭据对接
+
+### 6.1 凭据注入与热更新（`[PROVIDER-01]`）
+Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和 `retune` 中下发不可变 `ProviderExecution`：
+```json
+{
+  "profile_id": "p_anthropic_1",
+  "protocol": "anthropic_messages | openai_responses | openai_codex_responses | openai_chat_completions",
+  "base_url": "https://api.anthropic.com",
+  "model": "claude-opus-5-5",
+  "thinking": { "mode": "effort | budget | fixed | off", "value": "high" },
+  "auth": { "kind": "api_key | bearer | key_file", "header": "x-api-key", "value": "...", "path": "..." },
+  "headers": { "x-opencode-session": "{route}" },
+  "limits": { "context_window": 200000, "max_output_tokens": 16384 },
+  "capabilities": {
+    "image": true,
+    "parallel_tool_calls": true,
+    "single_system_message": false,
+    "supports_developer_role": true,
+    "streaming": true
+  }
+}
+```
+- `auth.kind == "key_file"`：每次发请求前从 `path` 重读最新令牌（0600 文件，`O_NOFOLLOW`），天然支持 Monoid 的 Kimi 登录续期与跨站借号 `hot_reloadable` 令牌刷新，无需重启进程。
+- `context_window` 与 `max_output_tokens` 必须由 Station 或目录显式确定；缺失则拒绝 selection，不做猜测性全局兜底（对齐 Zork `[PROVIDER-02]`）。
+
+### 6.2 四条首期协议适配器（`[PROVIDER-03]`、`[PROVIDER-04]`）
+所有适配器归一化为统一中性流式事件：`MessageStart` / `TextDelta` / `ReasoningDelta` / `ReasoningEncrypted` / `ToolCallStart` / `ToolCallArgsDelta` / `UsageSnapshot` / `Finished(reason)` / `MessageStop`：
+
+1. **`anthropic_messages`**（`POST /v1/messages` + SSE）：
+   - 原样保留 `thinking` block 及其 `signature` 至 `provider_context`；
+   - 自动在稳定前缀边界设置 `cache_control: {"type": "ephemeral"}`；
+   - 图片直接走 `tool_result` 内的 `image` base64 块。
+2. **`openai_responses`**（`POST /responses` + SSE）：
+   - 原样保留 `reasoning` item（含 `encrypted_content`）至 `provider_context`；
+   - 图片走 `function_call_output` 的 `input_image`。
+3. **`openai_codex_responses`**（ChatGPT Codex 订阅协议，支持 SSE 及 WebSocket beta）：
+   - 遵循协议限制：不发送协议不支持的 `max_output_tokens` 字段（仅用于本地输入预算）；
+   - 取消时立即关闭并丢弃未完成 response 所在连接，防止串读旧帧（对齐 Zork 生命周期规则）。
+4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama·Portato·Splash）：
+   - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，不按供应商名硬编码猜测；
+   - 图片通过紧随完整 tool-result 块的 user 消息传递（传输层适配，领域事件仍为 `ToolResult`）；
+   - 带 `runtime_generated = true` 的合成调用在思考模式下按模型显式配置补兼容 reasoning 说明（只存在于 wire 请求，不写入持久记录）。
+
+### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
+- 传输层基于 `std/tls` `TlsWaker` 实现：收到 `cancel` 时立刻调用 `tls_waker_wake` 中断阻塞中的读操作，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
+- 错误直接输出结构化 `FailureReason`（与 Monoid `station/src/agents/runtime.ts` `FailureReason` 1:1 对齐：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
+- **重试规则**：400 一律不自动重试；401/403 立即交由 Station 处理鉴权/冷却换号；429/529/5xx/网络中断按退避重试（可配置上限，若 Station 接管多号池可设小步重试后快速回报 `rate_limit` 让 Station 换号）。
+
+---
+
+## 7. 上下文管理（Token Anchor、Compaction、Handoff 与安全降级）
+
+完全对齐 Zork `[CONTEXT-01]`、`[CONTEXT-02]`、`[COMPACTION-01]`、`[HANDOFF-01..03]`：
+1. **Token Anchor**：每个 generation 首轮直发不估算；用首轮真实响应的 `input_tokens` 落盘为 `token_anchor`，此后仅估算锚点后的新增消息（文本按字节启发式估算，图片固定按 **8,192 token/图**估算，绝不把 base64 字符串当文本）。换模型或切换 generation 使旧锚点失效。
+2. **Compaction（默认策略）**：
+   - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不外发流式 delta、usage 单独记账但不更新主锚点）；
+   - 保留最近 `keep_recent_tokens`（默认 `20,000`，上限为当前输入预算一半）原文，严格在完整 call/result 组之间切分，支持超长单个 turn；
+   - 移出旧前缀按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。
+3. **Handoff（可选策略）**：
+   - 在当前 generation 尾部追加合成运行时通知，临时启用 `handoff` 工具收集交接文档（继承 Prompt Cache）；拒绝该 step 内其他一切工具调用。
+4. **统一 `ContextApplied` 与无文档降级**：
+   - 原子写入 `ContextApplied` + `Snapshot`（此时若段超 32 MiB 触发切段），开启新 generation 并冻结当时未完成工具为 `carried_tools`（新 generation 不伪造旧 call/result 对，后到结果仅追加通知）；
+   - 摘要/交接连续失败耗尽（默认 3 次）时，原子写 `ContextFailed` + `ContextApplied(document=None)`，**保留未消费输入、carried tools、tool_states 与 `history.list` 查阅指引**，保证会话永不死锁；
+   - 支持 Monoid 的 `OpenOptions.context` 上限覆盖与手动 `compact()` 请求，完成后向宿主上报 `compacted` 事件。
+
+---
+
+## 8. 动态工具系统与 Monoid MCP 集成
+
+### 8.1 固定单 `call` 协议与版本化 `ToolRegistry`（`[TOOL-01]`..`[TOOL-09]`）
+Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列表增删改对 Prompt Cache 的破坏，并彻底绕开 Codex 5KB 单工具与 Monoid 67KB 总 schema 字节上限：
+```json
+{
+  "tool": "file.read",
+  "action": "读取 host_sessions 的交接逻辑",
+  "arguments": { "path": "pion/station-host/host_sessions/src/adopt_turn.pion", "offset": 0, "limit": 8192 },
+  "wait": 10
+}
+```
+- `action`（1–80 字，用户语言简短动词短语）直接驱动 Monoid 实时活动胶囊显示，不传给具体工具；
+- `wait`（可选，非负秒数，允许 `0`）控制本批 `auto-wait` 提前唤醒时间，不取消也不限制工具本身运行时长；
+- 每个工具独立持有 opaque `ToolVersion`：初始 generation 与交接时下发全部工具的简短初始说明并记入 `known_tools`；模型按需调 `tool.help` 获取完整说明与 TypeScript 风格参数定义（结果投递到模型请求后才更新 `known_tools`）；工具增删改时通过 `runtime.notice` 合成调用通知模型；执行前版本不匹配则拒执行并返回版本更新提示，绝不产生脏副作用。
+- *(演进预留)*：因 `projection` 是纯函数，后续如基准测试发现某些前沿模型对高频核心工具原生 schema 显著提效，可在 `projection` 层低成本做 A/B 对照实测，不改动内核与事件格式。
+
+### 8.2 内置本地工具全清单
+| 工具名 | 职责与核心约束 |
+|---|---|
+| `file.read` | 按字节 `offset`/`limit` 分页读文本；按文件头魔数自动识别 PNG/JPEG/GIF/WebP（`<= 20 MiB`，要求 `offset=0`）走多模态 `images` 通道；支持 `agent://history/<event-id>` 委托 `SessionQuery` 读旧历史 |
+| `file.write` | 原子/创建写文件，返回写入字节数 |
+| `file.edit` | 唯一匹配或显式多处替换，冲突报错不盲改 |
+| `file.list` / `file.glob` / `file.grep` | 目录列举、`.gitignore` 感知路径匹配（复用 `pion-packages/glob`）、正则检索（复用 `pion-packages/regex`），结果有界截断 |
+| `shell.run` | 在独立进程组（`new_process_group: true`）执行命令，实时写入 `artifacts/live-<invocation-id>.log`，`ToolResult` 返回退出码、路径与有界 tail；配合 `wait` 天然支持后台长跑与 `tool.cancel` 杀整组 |
+| `tool.help` | 查询指定工具当前版本的详细说明与参数类型定义 |
+| `tool.cancel` | 先持久化 `ToolCancelRequested`，再通知 `ToolExecutor` 发取消信号，**等到目标真实 `ToolResult` 落盘后才返回**（明确区分已取消/提前完成/失败/未知） |
+| `wait` | 显式等待指定秒数或直到后台工具/新输入到达 |
+| `history.list` | 基于 `SessionQuery` 分页检索历史事件摘要与 `event_id` |
+| `end` | 独立 CLI 模式或需显式确认结束时，确认（含 `acknowledge_outstanding`）本轮结束 |
+
+### 8.3 Monoid Station MCP 客户端与权限硬门禁（`[MCP-01]`、`[MCP-02]`）
+- **双传输优先级**：
+  1. 首选 POSIX Unix Domain Socket `unix://<data>/run/mcp.sock`（复用 Monoid 现行 0600 仅 `/mcp` 端点，凭据不经 TCP 与任何代理）；
+  2. 回退 `http://127.0.0.1:<port>/mcp` + `Authorization: Bearer <mcpToken>`（Windows 或未提供 sock 时）。
+- 协议实现 MCP `2025-11-25` Streamable HTTP（含 SSE 响应与 `tools/list` 分页），把 `stillfail` 全部工具（`chat_post`、`chat_state`、`chat_create`、`session_send`、`station_task`、`vault_*`、`job_*` 等）及 Station 挂载的全部第三方托管 MCP 动态投影进 `ToolRegistry`（命名空间如 `stillfail.<tool>` 与 `mcp.<server>.<tool>`）。
+- **不可达上报**：MCP 端点连接拒绝/断开时，向 Station 上报 `tools_lost` 事件（对齐 Monoid `RuntimeEvent::toolsLost`）。
+- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或 `hostIsolated` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，100% 消除外置 hook 绕过。
+
+### 8.4 受监督 `ToolExecutor`（`[TOOL-10]`..`[TOOL-12]`）
+- 一批 `ToolInvocation` 落盘后并发派发到独立受监督工作线程，不设全局工具并发名额；
+- 所有参数错误、I/O 错误、超时、取消与异常全部收敛为规范 `ToolResult`，绝不打崩 runner；
+- 执行表保留在途调用直到真实结果进入 runner 队列，runner 先取执行表快照再消费队列，避免把「刚完成尚未消费」误判为崩溃中断。
+
+---
+
+## 9. Turn、Steer、Auto-Wait、Cancel 与典型故障时序
+
+### 9.1 `auto-wait` 唤醒规则（`[WAIT-01]`、`[WAIT-02]`）
+同批工具调用取所有显式 `call.wait` 与 `wait` 工具的最小值；全批未提供时回退默认 **60 秒**。批次等待信息落盘，崩溃/恢复不重置倒计时。以下任一条件满足即提前结束 `auto-wait` 并进入下一步决策：
+1. 本批工具全部完成；
+2. 达到最短 `wait` 期限（未完成工具继续后台运行，以「仍未完成」合法占位交付本轮，后续完成时追加运行时通知）；
+3. 收到新的唤醒 mailbox 输入（用户 `steer` 插话）。
+
+### 9.2 核心验收故障场景时序（「执行中叫停 + Station 重启 + 迟到结果」）
+```mermaid
+sequenceDiagram
+    participant User as 用户
+    participant St1 as Monoid Station (旧)
+    participant Run as stillfail-runner
+    participant Ag as agent-runtime
+    participant Tool as shell.run 进程组
+    participant St2 as Monoid Station (新)
+
+    St1->>Run: prompt(input_id=101)
+    Run->>Ag: prompt(input_id=101)
+    Ag->>Ag: fsync(InputAppended, TurnStarted, StepStarted, StepCompleted, ToolInvocation#T1)
+    Ag->>Tool: spawn(new_process_group, live-T1.log)
+    Ag-->>Run: live(tool start T1)
+    Run-->>St1: live(tool start T1)
+
+    User->>St1: 叫停 (Stop)
+    St1->>Run: cancel(turn_id)
+    Run->>Ag: cancel(turn_id)
+    Ag->>Ag: fsync(TurnCancelRequested)
+    Ag->>Tool: SIGTERM(-pgid) -> grace -> SIGKILL(-pgid)
+
+    Note over St1,St2: Station 此时升级/重启 (Handover)
+    St1--xRun: 断开连接 (detach, 不杀 runner)
+    Tool-->>Ag: 进程退出 / 迟到结果到达
+    Ag->>Ag: fsync(ToolResult#T1[Cancelled], TurnFinished[Cancelled])
+    Ag-->>Run: turn_ended(aborted) [缓存在 runner]
+
+    St2->>Run: adopt(from acked offset)
+    Run-->>St2: 重放未确认行 turn_ended(aborted)
+    St2->>St2: 更新 turns.outcome='aborted'，保持停工不重跑
+```
+*(若在 `Tool` 运行期间是 `agent-runtime` 自身被 `SIGKILL` 杀掉，则新拉起的 `agent-runtime` 以 `open(resume, recover_only=true)` 启动：反向扫描段尾发现 `#T1` 无 `ToolResult` → 落盘 `ToolResult#T1[Interrupted, "结果未知"]` + `TurnFinished[Interrupted]` → 回报 Station，绝不重跑 `#T1`。)*
+
+---
+
+## 10. Monoid 宿主协议与双引擎接入契约
+
+### 10.1 宿主通信协议（NDJSON JSON-RPC over stdio，参考 `pi --mode rpc` + Codex）
+所有消息为单行 UTF-8 JSON，经 `stillfail-runner` 托管 stdin/stdout，行级确认偏移以支持无损热交接：
+
+**Station → Runtime 请求**：
+- `open`: `{ id, method: "open", params: { session_id?, data_dir, workspace, tmp_dir, recover_only?, execution: ProviderExecution, system_prompt, mcp: { unix_sock?, url?, token }, context_cap?, end_confirmation?, host_isolated? } }`
+- `prompt`: `{ id, method: "prompt", params: { host_turn_id, input_id, request_id, text } }`
+- `steer`: `{ id, method: "steer", params: { input_id, request_id, text } }`
+- `cancel`: `{ id, method: "cancel", params: { host_turn_id? } }`
+- `compact`: `{ id, method: "compact", params: { strategy?: "compaction" | "handoff" } }`
+- `retune`: `{ id, method: "retune", params: { execution: ProviderExecution, system_prompt?, context_cap? } }`（回合间换模型/换号/续期不重启进程）
+- `background_tools`: `{ id, method: "background_tools", params: {} }`（立即提前结束当前 `auto-wait`，工具保持后台运行）
+- `query_history`: `{ id, method: "query_history", params: { before?, after?, limit } }`
+- `shutdown`: `{ id, method: "shutdown", params: { grace_ms } }`
+
+**Runtime → Station 通知与应答**：
+- `response`: `{ id, result | error }`（其中 `open` 返回 `{ session_id, recovered?: { interrupted_turn, interrupted_tools[] }, runtime_version }`）
+- `event`: `{ event: "turn_started" | "live" | "usage" | "compacted" | "turn_ended" | "tools_lost" | "fault", ... }`
+  - `live` 字段直接对齐 Monoid `station/src/agents/runtime.ts` 的 `LiveEvent`（`start`/`delta`/`end`/`phase`/`tasks`/`plan`），零二次翻译；
+  - `turn_ended` 直接携带结构化 `{ outcome: "completed" | "aborted" | "failed", failure_reason?, status_code?, message?, usage }`；
+  - `usage` 直接携带 `{ input_tokens, output_tokens, cached_input_tokens, reasoning_tokens, context_tokens }`。
+
+### 10.2 Monoid 仓库集成触点清单（遵守 Node ↔ Pion 双端同步红线）
+后续 Milestone 2 接入 `AFK-surf/monoid` 时，严格按现有驱动边界一并更新（先核对 `stillfail` skill 的全量 runtime 清单规则）：
+1. **Runtime 枚举与路由**：`station/src/agents/runtime.ts`、`profiles.ts`（`profileRuntimes` / `piRoute` 复用全部 API Provider + 本地模型服务 + OAuth 透传）、`pion/station/packages/station_drivers/`、`client/core-ts/` 与 `pion/client-core/`（`PP_RUNTIMES` 对齐）。
+2. **双引擎驱动与热交接**：
+   - Node 端：`station/src/agents/<name>.ts`（复用 `OwnProcessDriver` + `stillfail-runner`）
+   - Pion 端：`pion/station-host/host_sessions/src/`（`warm_agents.pion`、`launch.pion`、`runner_identity.pion`、`adopt_turn.pion`）+ `pion/station/packages/sessions_agents/` 独立解析包
+3. **Transcript 与冷归档复用**：在 `agent_transcripts.pion` 登记 `<data>/transcripts/<runtime>` 共享目录映射，直接把 `<session-id>/segments/*.jsonl(.zst)` 作为权威执行历史，不再维护冗余的第二份 `KeptTranscript`。
+4. **独立 CLI 与可选薄 ACP 入口**：`agent-runtime run` 支持脱离 Monoid 独立运行；`agent-runtime acp` 可选作为薄适配层供外部 ACP 宿主使用，不反向污染核心协议。
+
+---
+
+## 11. 确定性双层测试框架与验收门禁
+
+### 11.1 六个独立副作用端口（`[TESTKIT-01]`）
+绝不写按工具名绕过 runner 的测试分支，仅在 6 个明确端口处替换真实/虚拟实现：
+1. `ModelPort`（假确定性流式 provider vs 真实 HTTP/TLS/SSE 对端）
+2. `Clock`（虚拟单调/墙钟 vs 真实系统时钟）
+3. `IdGen`（确定性序列 ULID vs 真实随机 ULID）
+4. `FileSystem`（内存 VFS vs 真实工作区磁盘）
+5. `StoreIo`（内存可控故障注入块存储——支持精确在 `write` 后 `fsync` 前/半截 batch 处注入崩溃 vs 真实 `std/fs`）
+6. `ProcessSpawner`（受控虚拟进程句柄 vs 真实 `std/proc` 进程组）
+
+### 11.2 自动化验收门禁
+- **虚拟确定性套件（毫秒级，零真实 IO/sleep/进程）**：
+  - 同一份事件日志重放两次，state 与 provider projection 逐字节一致；
+  - 精确崩溃窗口：`StepStarted` 后崩溃、`ToolInvocation` 落盘后崩溃、尾行写坏、半截 batch 整体丢弃；
+  - 运行中插话唤醒 `auto-wait`、流式输出中插话不中断流、`cancel` 取消在途流并落盘所有工具终态、迟到结果不改写前缀且不重开 turn；
+  - Token Anchor 校准、Compaction 超长单 turn 切分、摘要连续失败无文档降级、HTTP 400 不重试；
+  - `SPEAKS` 工具硬门禁拦截。
+- **真实组件综合套件（一次性隔离沙箱）**：
+  - 真实 `fs::sync` + `fs::try_lock` 跨进程双会话并发不冲突、同会话双写者被拒；
+  - 真实进程组 `SIGKILL` 4 个崩溃窗口验证（附外部副作用计数器严格等于 1）；
+  - 真实 `TlsWaker` 静音挂起流毫秒级取消测试（`< 200 ms` 返回）；
+  - 真实模型端到端（至少 2 次相互依赖工具调用 + 真实 MCP 调用 + 重启后接着做）；
+  - Monoid 双引擎（Node ↔ Pion）进行中 turn 热交接黑盒验收。
+- **性能门槛（Release 独立按需验收，对标 Zork `[PERF-03]`、`[PERF-04]`）**：
+  - 10,000 个完整虚拟 session 压测（验证吞吐与精确 event 总数）；
+  - 32 MiB 高熵 segment 多帧 zstd 压缩与流式解压，峰值 RSS `<= 128 MiB`；
+  - 100,000 session 目录启动发现：精准单 session 恢复 `<= 0.1 s`，后台全量扫尾 `<= 10 s`，峰值 RSS `<= 512 MiB`；
+  - 131,072-event 单 session 1,024 次随机 `before`/`after` 分页查询（每次 1,024 条）：吞吐 `>= 20 queries/s`，峰值 RSS `<= 256 MiB`。
+
+---
+
+## 12. 分期交付路线（按完整产品功能切片）
+
+1. **Milestone 1：独立完整可用的 `AFK-surf/agent-runtime`**
+   - 交付 `agent_core` + `agent_store` + `agent_model`（4 协议适配器 + `TlsWaker` 流式客户端）+ `agent_tools`（全部内置工具 + Unix/HTTP MCP 客户端）+ `agent_runtime` + `agent_cli`（`monoid-rpc` 与 `run`）+ `agent_testkit` 虚拟/真实全套验收。
+   - **完成定义（DoD）**：独立 CLI 跑通真实模型多步工具任务 + 真实 Monoid MCP 调用 + `SIGKILL` 4 窗口不重放验收 + 异构评审（Opus ↔ Astra）零 P0/P1。
+2. **Milestone 2：Monoid 一等原生运行时接入**
+   - 在 `AFK-surf/monoid` 按单个完整功能 PR 接入 Node + Pion `station-host` 双引擎驱动、`stillfail-runner` 双向热交接、`profiles.ts` 全供应商/OAuth/本地模型复用与 `client-core` 枚举对齐。
+   - **完成定义（DoD）**：Monoid 真实聊天选该运行时完成端到端任务 + 进行中 turn 执行 Node↔Pion 双向热交接不断流 + 全量双端 parity/CI 绿 + 异构评审通过。
+3. **Milestone 3：规模性能达标与扩展能力**
+   - 跑满 Section 11.2 的 4 项规模性能门槛（10k 虚拟、32 MiB zstd、100k 启动、131k 随机查询）；按需补齐薄 ACP 适配与 `agent_core` `#verify` Lean 4 关键不变量提取证明。

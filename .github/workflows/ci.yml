@@ -1,0 +1,93 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Cache pinned Pion toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}
+
+      - name: Restore Pion git checkouts
+        id: git-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-v1-${{ hashFiles('TOOLCHAIN', 'pion.lock', 'pion.toml') }}
+          restore-keys: |
+            pion-git-v1-${{ hashFiles('TOOLCHAIN') }}-
+            pion-git-v1-
+
+      - name: Restore Pion CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN', 'pion.lock', 'pion.toml', 'packages/**/*.pion') }}
+          restore-keys: |
+            pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN', 'pion.lock') }}-
+            pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
+
+      - name: Ensure toolchain, format, check, test, build
+        run: |
+          set -euo pipefail
+          eval "$(sh scripts/ensure-pionc.sh --env)"
+          pionc --version
+          if [ ! -f pion.toml ]; then
+            echo "No pion.toml yet; toolchain bootstrap verified."
+            exit 0
+          fi
+          pionc fmt --check --json .
+          pionc check --json .
+          pionc test --json .
+          if [ -d packages/agent_cli ]; then
+            pionc build --release packages/agent_cli -o "$RUNNER_TEMP/agent-runtime"
+            ls -lh "$RUNNER_TEMP/agent-runtime"
+          fi
+
+      - name: Save Pion git checkouts
+        if: github.ref == 'refs/heads/main' && steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-v1-${{ hashFiles('TOOLCHAIN', 'pion.lock', 'pion.toml') }}
+
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && steps.cas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN', 'pion.lock', 'pion.toml', 'packages/**/*.pion') }}
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::check-linux took ${elapsed}s (budget 60s)"
+          fi

@@ -210,7 +210,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 3. `active_turn.cancel_requested` → `FinishTurn(Cancelled)`
 4. `auto_wait != None` → 若整批完成 / 有新唤醒输入 / `now_ms >= deadline_ms` 则 `EndAutoWait(reason)`，否则 `Park(until=deadline_ms)`
 5. `active_turn != None` 且存在 `consecutive_provider_failures > 0`：
-   - 主对话连续溢出已触发的压缩次数达到 `context_config.overflow_compaction_limit`（默认 2，0 表示禁用溢出压缩）时，再次溢出直接 `FinishTurn("Failed", "context_overflow_persisted")`。仅溢出引发的 `ContextApplied` 递增 `consecutive_overflow_compactions`，含无文档降级。摘要重试不重复计数。主对话 `StepCompleted`、新输入或模型变更清零，凭据刷新不清零。快照保存计数和待处理溢出标记 `overflow_pending`，旧快照分别默认为 0 和 false。
+   - 主对话连续溢出已触发的压缩次数达到 `context_config.overflow_compaction_limit`（默认 2，0 表示禁用溢出压缩）时，再次溢出直接 `FinishTurn("Failed", "context_overflow_persisted")`。仅溢出引发的 `ContextApplied` 递增 `consecutive_overflow_compactions`，含无文档降级。摘要重试不重复计数。每次 `TurnStarted`（包括以同三元组恢复未消费输入）、主对话 `StepCompleted`、新输入或模型变更均将计数和待处理标记清零，凭据刷新不清零。快照保存计数和待处理溢出标记 `overflow_pending`，旧快照分别默认为 0 和 false。
    - 若 `failure_reason == Context` → compaction 先尝试独立摘要 `StartStep(Compaction)`，若摘要本身超限或为 handoff 则无文档降级 `ApplyContext(doc=None)`
    - 其余 `status_code == 400` → `FinishTurn(Failed)`。上下文溢出优先匹配，压缩后必须改变请求内容，禁止原样重发（`[RETRY-02]`）。
    - 若不可重试或达重试上限（默认 10 次）→ `FinishTurn(Failed)`
@@ -285,7 +285,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 ### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
 - 传输层基于 `std/tls` `TlsWaker` 实现：收到 `cancel` 时立刻调用 `tls_waker_wake` 中断阻塞中的读操作，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
 - 错误直接输出结构化 `FailureReason`（与 Monoid `station/src/agents/runtime.ts` `FailureReason` 1:1 对齐：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
-- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 429 总是可重试的 `rate_limit`，优先于文案及供应商错误码。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。402 或配额耗尽上报不可重试的 `rate_limit`。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由 Station 处理。限流、过载、429、529、5xx 和网络中断按上限退避重试。
+- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 402 或供应商 code/type 为 `insufficient_quota`、`quota_exceeded` 时优先上报不可重试的 `rate_limit`，包括 HTTP 429，由宿主换号。其余 429 均为可重试的 `rate_limit`，即使文案包含 too many tokens 也不触发压缩。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由 Station 处理。临时限流、过载、普通 429、529、5xx 和网络中断按上限退避重试。
 
 ---
 
@@ -471,6 +471,13 @@ sequenceDiagram
   - 32 MiB 高熵 segment 多帧 zstd 压缩与流式解压，峰值 RSS `<= 128 MiB`；
   - 100,000 session 目录启动发现：精准单 session 恢复 `<= 0.1 s`，后台全量扫尾 `<= 10 s`，峰值 RSS `<= 512 MiB`；
   - 131,072-event 单 session 1,024 次随机 `before`/`after` 分页查询（每次 1,024 条）：吞吐 `>= 20 queries/s`，峰值 RSS `<= 256 MiB`。
+
+用 `pionc build --release packages/agent_bench -o out/agent-bench` 构建后执行 `bash scripts/bench.sh out/agent-bench all`。压测独立于 `pionc test`。脚本和程序均要求数据目录在 `/dev/shm` 的 tmpfs 上。各阶段单独启动进程并记录 `/usr/bin/time -v`，准备数据单独计时。时间与吞吐门槛采用操作内单调时钟的微秒值，RSS 采用进程峰值。
+
+- `sessions` 每个会话跑两步模型、一次虚拟工具调用并重放日志，逐个核验终态与 10 条事件，共 100,000 条。
+- `archive` 生成 512 条各 64 KiB 的随机 Base64 负载 JSONL 记录，压缩后流式解码 32 帧，逐帧核对大小，核对整段 SHA-256 并运行 `zstd -t`。
+- `discovery` 每个目录含已同步的 `SessionCreated` 日志。按 ID 加写锁恢复一个会话并关闭，全量扫尾另用 `visit_sessions` 逐一只读恢复并核验状态。
+- `pages` 使用单个活动 JSONL 段，随机种子为 87371，两个方向交替各 512 次，核对全部 1,048,576 个返回事件 ID 和顺序。
 
 ---
 

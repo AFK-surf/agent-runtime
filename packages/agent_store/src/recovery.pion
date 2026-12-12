@@ -195,3 +195,13 @@ pub fn SessionQuery::state(self : SessionQuery) -> Result[c::SessionState,String
   }
   Err("missing active session")
 }
+
+/// A background sweep can report individual recovery errors without blocking
+/// the direct query(root,id).state() path or retaining every recovered state.
+pub fn visit_sessions(io : StoreIo,root : String,visit : (String,Result[c::SessionState,String]) -> Result[Unit,String]) -> Result[Unit,String] {
+  for id in io.list(root)? {
+    if !c::valid_session(id) { continue }
+    visit(id,query(io,root,id)?.state())?
+  }
+  Ok(())
+}

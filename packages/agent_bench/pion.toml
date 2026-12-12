@@ -1,0 +1,16 @@
+[package]
+name = "agent_bench"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+agent_store = { path = "../agent_store" }
+agent_runtime = { path = "../agent_runtime" }
+agent_tools = { path = "../agent_tools" }
+agent_testkit = { path = "../agent_testkit" }
+base64 = { workspace = true }
+crypto = { workspace = true }
+rand = { std = true }
+fs = { std = true }
+proc = { std = true }

@@ -64,9 +64,15 @@ test "boundary_error_redaction" {
 
 test "hardening_rate_limit_not_overflow" {
   let msg = "Rate limit reached: too many tokens per minute"
-  for code in ["rate_limit_error","context_length_exceeded","insufficient_quota"] {
+  for code in ["rate_limit_error","context_length_exceeded",""] {
     let err = failure(429,code,"",msg,json::Json::Null)
     debug_assert(c::text(err,"failure_reason")=="rate_limit" && c::enabled(err,"retryable"),"429 must back off")
+  }
+  for code in ["insufficient_quota","quota_exceeded"] {
+    for err in [failure(429,code,"",msg,json::Json::Null),failure(429,"","","",json::Json::Null,code),
+      failure(402,code,"",msg,json::Json::Null)] {
+      debug_assert(c::text(err,"failure_reason")=="rate_limit" && !c::enabled(err,"retryable"),"quota exhaustion requires switching account")
+    }
   }
   for status in [200,400,413] {
     debug_assert(c::text(failure(status,"invalid_request_error","",msg,json::Json::Null),"failure_reason")=="context","prompt overflow")

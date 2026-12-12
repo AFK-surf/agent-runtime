@@ -12,6 +12,18 @@ fn storage_case(w : World,root : String) -> Result[Unit,String] {
     ("selection",c::obj()),("workspace",c::str(".")),("system_prompt",c::str("test")),
     ("context_config",c::obj()),("initial_tools",c::obj())]))
   store.commit([created])?
+  let seen : Array[String] = []
+  fs::create_dir_all(w,root+"/unrelated")?
+  visit_sessions(disk(w),root,fn(key : String,state : Result[c::SessionState,String]) -> Result[Unit,String] {
+    if key==id {
+      debug_assert(state?.session_id==id,"recover live session")
+    } else {
+      debug_assert(key=="00000000000000000000000001" && state is Err("missing active session"),"report empty session")
+    }
+    seen.push(key)
+    Ok(())
+  })?
+  debug_assert(seen.length()==2 && seen[0]!=seen[1],"visit each session once")
   let text = StringBuilder::new()
   for i in 0..65537 { text.write_string("0123456789abcdef") }
   let result = c::SessionEvent::InputAppended(c::obj([("input",c::obj([("content",c::str(text.to_string())),
@@ -26,7 +38,18 @@ fn storage_case(w : World,root : String) -> Result[Unit,String] {
   store.commit([update])?
   let reader = query(disk(w),root,id)?
   debug_assert(reader.before("",2)?.length()==2,"read with live writer")
+  let expected = fs::read_to_string(w,original)?
   compress_segment(disk(w),original,id)?
+  let output = StringBuilder::new()
+  let frames = stream_archive(disk(w),original+".zst",fn(data : Bytes) -> Result[Unit,String] {
+    output.write_string(data.to_string())
+    Ok(())
+  })?
+  debug_assert(frames==2 && output.to_string()==expected,"frame ordering and partial last frame")
+  let stopped = stream_archive(disk(w),original+".zst",fn(data : Bytes) -> Result[Unit,String] {
+    Err("stop")
+  })
+  debug_assert(stopped is Err("stop"),"propagate consumer error")
   let check = proc::exec_inherit(w,["zstd","-q","-t",original+".zst"],proc::spawn_options())?
   debug_assert(check.success(),"zstd -t")
   let first = c::event_id(id,1L)?

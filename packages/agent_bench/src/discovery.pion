@@ -1,0 +1,42 @@
+import "agent_core" as c
+import "agent_store" as store
+import "fs"
+
+fn prepare_discovery(w : World,root : String) -> Result[Unit,String] {
+  let sessions = root+"/sessions"
+  if !fs::create_dir(w,sessions)? { return Err("fresh directory required") }
+  let io = store::disk(w)
+  for i in 1..=100000 {
+    let id = sid(i.to_int64())
+    let log = store::open_store(io,sessions,id)?
+    log.commit([genesis(id)])?
+    log.close()
+  }
+  Ok(())
+}
+
+fn recover_one(w : World,root : String) -> Result[Unit,String] {
+  let start = clock_monotonic_us()
+  let id = sid(73517L)
+  let log = store::open_store(store::disk(w),root+"/sessions",id)?
+  if log.state.session_id!=id || log.seq!=1L { return Err("wrong session") }
+  log.close()
+  io_println(w,"recovered=1 elapsed_us="+(clock_monotonic_us()-start).to_string())
+  Ok(())
+}
+
+struct Count { mut n : Int }
+
+fn sweep(w : World,root : String) -> Result[Unit,String] {
+  let start = clock_monotonic_us()
+  let count = Count::{n:0}
+  store::visit_sessions(store::disk(w),root+"/sessions",fn(id : String,result : Result[c::SessionState,String]) -> Result[Unit,String] {
+    let s = result?
+    if s.session_id!=id || s.config_revision!=1L || s.system_prompt!="test" { return Err("bad tail") }
+    count.n+=1
+    Ok(())
+  })?
+  if count.n!=100000 { return Err("missing sessions") }
+  io_println(w,"restored="+count.n.to_string()+" elapsed_us="+(clock_monotonic_us()-start).to_string())
+  Ok(())
+}

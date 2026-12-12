@@ -1,0 +1,59 @@
+import "agent_core" as c
+import "agent_store" as store
+import "fs"
+
+/// A single active segment with 26,214 five-event turns, plus genesis and
+/// one final configuration update. Every cursor is exclusive and in range.
+fn history_event(seq : Int64) -> c::SessionEvent {
+  if seq==1L { return genesis(sid(1L)) }
+  if seq==131072L { return c::SessionEvent::ConfigUpdated(c::obj([("updated_at_ms",c::num(seq))])) }
+  let n = (seq-2L)/5L+1L
+  let id = c::str(n.to_string())
+  let empty = c::arr([])
+  match ((seq-2L)%5L).to_int() {
+    0 => c::SessionEvent::InputAppended(c::obj([("input",c::obj([("content",id),("input_id",id),("received_at_ms",c::num(seq))]))]))
+    1 => c::SessionEvent::TurnStarted(c::obj([("turn_id",id),("started_at_ms",c::num(seq))]))
+    2 => c::SessionEvent::StepStarted(c::obj([("step_id",id),("purpose",c::str("Conversation")),("input_ids",c::arr([id])),
+      ("tool_changes",empty),("notices",empty),("outstanding",empty),("max_output_tokens",c::num(1024L)),("input_budget",c::num(64000L)),("started_at_ms",c::num(seq))]))
+    3 => c::SessionEvent::StepCompleted(c::obj([("step_id",id),("purpose",c::str("Conversation")),("assistant_text",id),
+      ("provider_calls",empty),("invocations",empty),("completed_at_ms",c::num(seq))]))
+    _ => c::SessionEvent::TurnFinished(c::obj([("turn_id",id),("outcome",c::str("Finished")),("outstanding",empty),("finished_at_ms",c::num(seq))]))
+  }
+}
+
+fn prepare_pages(w : World,root : String) -> Result[Unit,String] {
+  let io = store::disk(w)
+  let id = sid(1L)
+  let dir = root+"/"+id+"/segments"
+  fs::create_dir_all(w,dir)?
+  let path = dir+"/"+c::event_id(id,1L)?+".jsonl"
+  if fs::try_exists(w,path)? { return Err("fresh history required") }
+  let buffer = StringBuilder::new()
+  for i in 1..=131072 {
+    let seq = i.to_int64()
+    buffer.write_string(c::make_line(id,seq,0L,1L,history_event(seq))?)
+    if i%1024==0 { io.append(path,buffer.take_bytes(),i==131072)? }
+  }
+  io_println(w,"events=131072 segment_bytes="+io.size(path)?.to_string())
+  Ok(())
+}
+
+fn pages(w : World,root : String,queries : Int) -> Result[Unit,String] {
+  let start = clock_monotonic_us()
+  let id = sid(1L)
+  let reader = store::query(store::disk(w),root,id)?
+  let mut seed = 87371L
+  for i in 0..queries {
+    seed=(seed*48271L)%2147483647L
+    let before = i%2==0
+    let first = 1L+seed%(131072L-1024L)+if before { 0L } else { 1L }
+    let cursor = c::event_id(id,if before { first+1024L } else { first-1L })?
+    let rows = if before { reader.before(cursor,1024)? } else { reader.after(cursor,1024)? }
+    if rows.length()!=1024 { return Err("short page") }
+    for j,row in rows {
+      if c::text(row,"event_id")!=c::event_id(id,first+j.to_int64())? { return Err("incorrect cursor order") }
+    }
+  }
+  io_println(w,"queries="+queries.to_string()+" rows="+(queries*1024).to_string()+" elapsed_us="+(clock_monotonic_us()-start).to_string())
+  Ok(())
+}

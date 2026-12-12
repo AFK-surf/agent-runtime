@@ -1,5 +1,5 @@
 [workspace]
-members = ["packages/agent_core", "packages/agent_store", "packages/agent_model", "packages/agent_tools", "packages/agent_runtime", "packages/agent_testkit", "packages/agent_cli"]
+members = ["packages/agent_core", "packages/agent_store", "packages/agent_model", "packages/agent_tools", "packages/agent_runtime", "packages/agent_testkit", "packages/agent_cli", "packages/agent_bench"]
 
 [workspace.dependencies]
 # Standard library dependencies use { std = true } and follow TOOLCHAIN.

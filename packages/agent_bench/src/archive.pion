@@ -1,0 +1,52 @@
+import "agent_store" as store
+import "agent_core" as c
+import "crypto"
+import "rand"
+import "base64"
+import "fs"
+
+/// Fill each record to 64 KiB with independent random printable payload.
+fn prepare_archive(w : World,root : String) -> Result[Unit,String] {
+  let io = store::disk(w)
+  let hash = crypto::Sha256::new()
+  let id = sid(1L)
+  for i in 1..=512 {
+    let seq = i.to_int64()
+    let empty = if i==1 { genesis(id,"") } else {
+      c::SessionEvent::ConfigUpdated(c::obj([("updated_at_ms",c::num(seq)),("system_prompt",c::str(""))]))
+    }
+    let len = 65536-c::make_line(id,seq,0L,1L,empty)?.length()
+    let prompt = base64::encode(rand::random_bytes(w,49152)?).slice(0,len)
+    let event = if i==1 { genesis(id,prompt) } else {
+      c::SessionEvent::ConfigUpdated(c::obj([("updated_at_ms",c::num(seq)),("system_prompt",c::str(prompt))]))
+    }
+    let bytes = c::make_line(id,seq,0L,1L,event)?.to_bytes()
+    if bytes.length()!=65536 { return Err("fixture size") }
+    hash.update(bytes)
+    io.append(root+"/sealed.jsonl",bytes,i==512)?
+  }
+  fs::write_file(w,root+"/expected",hash.finalize_hex().to_bytes())?
+  Ok(())
+}
+
+fn archive(w : World,root : String) -> Result[Unit,String] {
+  let io = store::disk(w)
+  let source = root+"/sealed.jsonl"
+  let path = source+".zst"
+  let expected = fs::read_to_string(w,root+"/expected")?
+  let hash = crypto::Sha256::new()
+  let start = clock_monotonic_us()
+  store::compress_segment(io,source,sid(1L))?
+  let middle = clock_monotonic_us()
+  let frames = store::stream_archive(io,path,fn(data : Bytes) -> Result[Unit,String] {
+    if data.length()!=1048576 { return Err("wrong frame size") }
+    hash.update(data)
+    Ok(())
+  })?
+  let digest = hash.finalize_hex()
+  let finish = clock_monotonic_us()
+  if frames!=32 || digest!=expected { return Err("archive round-trip mismatch") }
+  io_println(w,"bytes=33554432 compressed="+io.size(path)?.to_string()+" frames="+frames.to_string()+
+    " compress_us="+(middle-start).to_string()+" decompress_hash_us="+(finish-middle).to_string()+" sha256="+digest)
+  Ok(())
+}

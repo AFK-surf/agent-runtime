@@ -57,3 +57,18 @@ fn next_block(io : StoreIo,path : String,pos : Int64,end : Int64,compressed : Bo
   let block = zstd::decompress_with_limits(raw.slice(0,size),limits)?
   Ok((block,pos+size.to_int64()))
 }
+
+/// Stream a sealed archive without assembling its frames in memory.
+pub fn stream_archive(io : StoreIo,path : String,consume : (Bytes) -> Result[Unit,String]) -> Result[Int,String] {
+  let end = io.size(path)?
+  if end==0L { return Err("empty archive") }
+  let mut pos = 0L
+  let mut frames = 0
+  while pos<end {
+    let (block,next) = next_block(io,path,pos,end,true)?
+    consume(block)?
+    pos=next
+    frames+=1
+  }
+  Ok(frames)
+}

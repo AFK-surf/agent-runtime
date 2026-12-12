@@ -81,6 +81,6 @@ subdir = "packages/websocket"
 [[package]]
 name = "zstd"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
-rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
+rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
 subdir = "packages/zstd"

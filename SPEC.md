@@ -38,7 +38,7 @@
 | 原子落盘与文件锁 | `std/fs` (`fs::sync`, `fs::try_lock`, `fs::open_append`, `fs::seek`, `fs::rename`, `fs::create_new`) | POSIX `flock` + Windows `LockFileEx` 已内置 |
 | 子进程与进程组回收 | `std/proc` (`SpawnOptions { new_process_group, kill_group_on_reap, clear_env, env_set }`, `pid_signal`, `pid_terminate`, `pid_wait_exit`) | 天然支持 `shell.run` 独立进程组与取消杀整组 |
 | 可中断 HTTPS/SSE/WS 与 Unix Socket | `std/dial` + `std/tls` (`TlsWaker` + `tls_waker_wake`) + `std/net` + `pion-packages/{http1,sse,websocket,url}` | `std/fetch::send_stream` 尚无跨线程 cancel waker 且不支持 `unix://`；因此在 `agent_model` 中直接基于 `std/tls` (`TlsWaker`) + `http1` + `sse` + `websocket` + `std/fetch/proxy` 逻辑实现**毫秒级可取消流式客户端 + Unix Socket MCP 传输** |
-| 段压缩 | `pion-packages/zstd` (`compress_with_level`, `compress_with_checksum`, `decompress`, level `0..=9`) | 采用 **RFC 8878 多独立帧 `.jsonl.zst`**（每帧 1 MiB 未压缩数据，level 9 + xxHash64 校验），标准 `zstd -d` 100% 兼容，同时将压缩/解压峰值内存压在 `< 16 MiB` 内 |
+| 段压缩 | `pion-packages/zstd`（`ZstdCompressor`、`decompress_with_limits`） | 采用 **RFC 8878 多独立帧 `.jsonl.zst`**（每帧最多 1 MiB 未压缩数据，level 3 + xxHash64 校验），标准 `zstd -d` 100% 兼容，同时将压缩/解压峰值内存压在 `< 16 MiB` 内 |
 | 编解码与检索 | `pion-packages/{json,uuid,crypto,base64,glob,regex}` | 含 ULID（`uuid`）、SHA-256（`crypto`）、`.gitignore` 语义（`glob`） |
 
 ### 2.2 仓库与包分层（`[EMBED-01]`）
@@ -182,7 +182,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 ### 4.4 Segment 切分、多帧 Zstd 压缩与 `SessionQuery`（`[SEGMENT-01]`..`[QUERY-02]`）
 - 活动段始终为未压缩 `<first-event-id>.jsonl`；超过阈值（默认 **32 MiB**）仅标记「允许切段」，等到下一个 `Snapshot` 事件边界时才封存旧段并以该 `Snapshot` 作为新段首条事件。
 - 取得写锁并创建子目录后，先同步会话目录以持久化 `segments/` 和 `artifacts/`，再同步会话根目录以持久化会话目录项。重开时也执行，失败则释放锁并返回错误。新建段文件及原子改名后同步父目录，Windows 和明确不支持目录同步的平台跳过此步骤。
-- 后台压缩封存段前，先从尾部反向扫描定位并剔除不完整尾行/半截批次，再把确定保留的原始字节前缀以 **1 MiB 独立帧**流式编码为标准 RFC 8878 `.jsonl.zst`（level 9 + checksum），写入临时文件 `fs::sync` 后原子 `rename`，最后删除旧 `.jsonl`。不阻塞新写入，峰值内存 `< 16 MiB`。
+- 后台压缩封存段前，先从尾部反向扫描定位并剔除不完整尾行/半截批次，再为该段创建一个 `ZstdCompressor`，逐帧复用其工作区，将保留的原始字节前缀按**每帧最多 1 MiB** 流式编码为标准 RFC 8878 `.jsonl.zst`（level 3，每帧独立并带 checksum），写入临时文件 `fs::sync` 后原子 `rename`，最后删除旧 `.jsonl`。不阻塞新写入，峰值内存 `< 16 MiB`。
 - **`SessionQuery` 统一只读模块**（由可链接包 `agent_store` 和 `inspect` 共享，冷态和写者在场时均不获取写锁）：
   - 正常恢复：从最新 `.jsonl` 尾部反向流式读取 commit，遇到首个可用 `Snapshot` 即停止并正向 fold 暂存后缀（无需读旧 `.zst` 段）；
   - `before(cursor, limit)` / `after(cursor, limit)`：按文件名首 `event_id` 二分定位 segment，在段内正向扫描配合 `O(limit)` 环形 buffer，跨段向前凑满即停；仅对进入最终窗口的行做完整反序列化。

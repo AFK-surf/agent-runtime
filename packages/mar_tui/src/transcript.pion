@@ -3,7 +3,7 @@ import "json"
 import "cellbuf"
 import "richtext"
 import "widgets"
-import "diff"
+import "agent_shell" as shell
 
 struct Entry {
   title : String
@@ -58,23 +58,14 @@ fn Transcript::live(self : Transcript,v : json::Json) -> Unit {
   }
 }
 
-fn preview(s : String) -> String {
-  if s.length()>16384 { c::prefix(s,16384)+"\n…" } else { s }
-}
-
 fn tool_entry(inv : json::Json) -> Entry {
   let tool = c::text(inv,"tool")
   let args = c::field(inv,"arguments")
-  let path = c::text(args,"path")
   let title = tool+"  "+c::text(args,"command",c::text(args,"path",c::text(inv,"action")))
   let body = if tool=="file.edit" || tool=="file.write" {
-    // file.write records only the submitted content. Never reopen the file
-    // or present the current workspace as a historical preimage.
-    let old = if tool=="file.edit" { c::text(args,"old") } else { "" }
-    let next = c::text(args,if tool=="file.edit" { "new" } else { "content" })
-    diff::unified_diff(preview(old),preview(next),if tool=="file.edit" { path } else { "write" },path,3,diff::Algorithm::Histogram)
+    shell::file_diff(tool,args)
   } else if tool=="shell.run" { c::text(args,"command") }
-  else { preview(c::encode(args)) }
+  else { shell::preview(c::encode(args)) }
   entry(title,body,tool)
 }
 
@@ -89,9 +80,9 @@ fn Entry::finish(self : Entry,event : json::Json) -> Unit {
     if data.get_str("tail") is Some(tail) { details.push(tail) }
     details.join("\n")
   } else if data.get_str("error").is_some() { c::text(data,"error") }
-  else if self.tool=="file.read" && data.get_str("content").is_some() { preview(c::text(data,"content")) }
+  else if self.tool=="file.read" && data.get_str("content").is_some() { shell::preview(c::text(data,"content")) }
   else if self.tool=="file.write" || self.tool=="file.edit" { c::count(data,"bytes").to_string()+" bytes" }
-  else { preview(c::encode(data)) }
+  else { shell::preview(c::encode(data)) }
 }
 
 // Durable rows arrive once in ascending event order. A live prefix can

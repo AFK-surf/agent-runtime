@@ -96,38 +96,31 @@ pub fn ShellClient::open_or_attach(chat : ShellClient,w : World,id : String) -> 
   }
   if attached && !chat.busy && (args.get("model").is_some() || args.get("provider").is_some() ||
     args.get("approval").is_some() || c::enabled(args,"no_agents_md")) {
-    let opts = retune_options(w,chat,args)?
-    let binding = c::field(status,"binding")
-    let execution = c::field(opts,"execution")
-    let same = c::text(binding,"profile_id")==c::text(execution,"profile_id") && c::text(binding,"model")==c::text(execution,"model") &&
-    c::text(binding,"protocol")==c::text(execution,"protocol")
-    let _ = chat.request(w,"retune",c::put(opts,"reason",c::str(if same { "credential_refresh" } else { "model_change" })))?
+    retune(w,chat,args,status)?
   }
   Ok(())
 }
 
-fn retune_options(w : World,chat : ShellClient,args : json::Json) -> Result[json::Json,String] {
+fn retune(w : World,chat : ShellClient,args : json::Json,status : json::Json) -> Result[Unit,String] {
   let opts = options(w,chat.root,c::put(args,"session_id",c::str(chat.session)))?
-  Ok(if args.get("approval").is_none() { c::remove_keys(opts,["approval_policy"]) } else { opts })
+  let binding = c::field(status,"binding")
+  let execution = c::field(opts,"execution")
+  let same = c::text(binding,"profile_id")==c::text(execution,"profile_id") && c::text(binding,"model")==c::text(execution,"model") &&
+  c::text(binding,"protocol")==c::text(execution,"protocol")
+  let params = if args.get("approval").is_none() { c::remove_keys(opts,["approval_policy"]) } else { opts }
+  let _ = chat.request(w,"retune",c::put(params,"reason",c::str(if same { "credential_refresh" } else { "model_change" })))?
+  Ok(())
 }
 
 pub fn ShellClient::set_model(chat : ShellClient,w : World,model : String) -> Result[Unit,String] {
-  let args = c::put(chat.args,"model",c::str(model))
-  let opts = retune_options(w,chat,args)?
-  let _ = chat.request(w,"retune",c::put(opts,"reason",c::str("model_change")))?
-  chat.args=args
-  Ok(())
+  chat.configure(w,c::put(chat.args,"model",c::str(model)))
 }
 
 pub fn ShellClient::set_approval(chat : ShellClient,w : World,policy : String) -> Result[Unit,String] {
   check_policy(policy)?
   // A peer may have changed the binding since this client was started.
   let current = c::remove_keys(chat.args,["provider","model","cwd"])
-  let args = c::put(current,"approval",c::str(policy))
-  let opts = retune_options(w,chat,args)?
-  let _ = chat.request(w,"retune",c::put(opts,"reason",c::str("credential_refresh")))?
-  chat.args=args
-  Ok(())
+  chat.configure(w,c::put(current,"approval",c::str(policy)))
 }
 
 pub fn ShellClient::prompt(chat : ShellClient,w : World,line : String) -> Result[Unit,String] {
@@ -159,5 +152,12 @@ pub fn ShellClient::approve_tool(chat : ShellClient,w : World,id : String,decisi
   let params = c::obj([("approval_id",c::str(id)),("decision",c::str(decision))])
   if chat.request(w,"approve_tool",params) is Err(e) && e!="approval expired" { return Err(e) }
   remove_approval(chat,id)
+  Ok(())
+}
+
+pub fn ShellClient::configure(chat : ShellClient,w : World,args : json::Json) -> Result[Unit,String] {
+  let status = chat.request(w,"status",c::obj())?
+  retune(w,chat,args,status)?
+  chat.args=args
   Ok(())
 }

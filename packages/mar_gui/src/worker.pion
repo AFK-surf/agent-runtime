@@ -1,0 +1,341 @@
+import "agent_core" as c
+import "agent_shell" as shell
+import "json"
+import "ui"
+
+pub struct Launch {
+  pub dark : Bool
+  pub home : String
+  pub bin : String
+  pub session : String
+  args : String
+}
+
+pub fn parse(argv : Array[String]) -> Result[Launch,String] {
+  let mut args = c::obj()
+  let mut home = ""
+  let mut bin = "mar"
+  let mut id = ""
+  let mut dark = false
+  let mut i = 1
+  while i<argv.length() {
+    let key = argv[i]
+    i+=1
+    if key=="--no-agents-md" { args=c::put(args,"no_agents_md",c::flag(true)); continue }
+    if i>=argv.length() || argv[i]=="" { return Err("missing option value") }
+    let value = argv[i]
+    i+=1
+    match key {
+      "--theme" => { if value!="light" && value!="dark" { return Err("expected light or dark") }; dark=value=="dark" }
+      "--mar-home" => home=value
+      "--mar-bin" => bin=value
+      "--session" => id=value
+      "--cwd" | "--provider" | "--model" | "--approval" => {
+        if key=="--approval" { shell::check_policy(value)? }
+        args=c::put(args,key.slice(2,key.length()),c::str(value))
+      }
+      _ => return Err("unknown desktop option")
+    }
+  }
+  Ok(Launch::{dark,home,bin,session:id,args:c::encode(args)})
+}
+
+fn describe(row : json::Json) -> Session {
+  let title = c::text(row,"title")
+  let first = if title=="" { c::text(row,"first_prompt") } else { title }
+  Session::{id:c::text(row,"id"),title:if first=="" { "New session" } else { first.replace("\n"," ") },
+    provider:c::text(row,"provider"),model:c::text(row,"model"),cwd:c::text(row,"cwd"),running:c::enabled(row,"running")}
+}
+
+fn output(data : json::Json) -> String {
+  let lines : Array[String] = []
+  if data.get_str("error") is Some(e) && e!="" { lines.push(e) }
+  if data.get_i64("exit_code") is Some(code) { lines.push("Exit code "+code.to_string()) }
+  for key in ["diff","content","tail","stdout"] {
+    if data.get_str(key) is Some(s) && s!="" { lines.push(s); break }
+  }
+  if lines.length()>0 { return lines.join("\n") }
+  if data.get_i64("bytes") is Some(bytes) { return bytes.to_string()+" bytes" }
+  c::encode(data)
+}
+
+// Keep the call and its eventual result together, including calls whose
+// result falls on the other side of a history window.
+fn timeline(events : Array[json::Json]) -> Array[Item] {
+  let rows : Array[Item] = []
+  let calls : Map[String,(Int,json::Json)] = Map::new()
+  for ev in events {
+    let id = c::text(ev,"event_id")
+    match c::text(ev,"type") {
+      "InputAppended" => rows.push(item(id,"user",c::text(c::field(ev,"input"),"content")))
+      "StepCompleted" => if c::text(ev,"purpose","Conversation")=="Conversation" {
+        let text = c::text(ev,"assistant_text")
+        if text!="" { rows.push(item(id,"assistant",text)) }
+        for inv in c::items(ev,"invocations") {
+          let key = c::text(inv,"invocation_id")
+          calls.set(key,(rows.length(),c::field(inv,"arguments")))
+          rows.push(item(key,"tool",c::encode(c::field(inv,"arguments")),c::text(inv,"tool")))
+        }
+      }
+      "ToolResult" => {
+        let key = c::text(ev,"invocation_id")
+        let result = output(c::field(ev,"data"))
+        let failed = c::text(ev,"outcome")!="Succeeded"
+        match calls.get(key) {
+          Some(call) => {
+            let (i,args) = call
+            let diff = if failed { "" } else { shell::file_diff(rows[i].title,args) }
+            if diff!="" {
+              let summary = c::text(args,"path")+"  "+result
+              rows[i]=Item::{..rows[i],body:summary,output:diff}
+            } else { rows[i]=Item::{..rows[i],output:result,failed} }
+          }
+          None => rows.push(item(key,"tool","",c::text(ev,"tool"),result,failed))
+        }
+      }
+      "ContextApplied" => rows.push(item(id,"marker","Context updated"))
+      "TurnFinished" => if c::text(ev,"outcome")!="Finished" { rows.push(item(id,"marker",c::text(ev,"outcome"))) }
+      _ => ()
+    }
+  }
+  rows
+}
+
+struct Feed {
+  mut history : Bool
+  mut listing : Bool
+  mut state : Bool
+  mut text : String
+  mut staging : Bool
+  early : Array[json::Json]
+}
+
+fn receive_notice(f : Feed,value : json::Json,emit : (Update) -> Unit) -> Unit {
+  if f.staging { f.early.push(value) } else { notice(f,value,emit) }
+}
+
+fn publish(f : Feed,snapshot : Array[Update],emit : (Update) -> Unit) -> Unit {
+  for update in snapshot { emit(update) }
+  f.staging=false
+  for ev in f.early { notice(f,ev,emit) }
+  f.early.clear()
+}
+
+fn notice(f : Feed,value : json::Json,emit : (Update) -> Unit) -> Unit {
+  match c::text(value,"event") {
+    "turn_started" => { f.state=true; f.history=true; emit(Update::Phase("Running")) }
+    "turn_ended" => {
+      f.state=true
+      f.history=true
+      f.listing=true
+      f.text=""
+      emit(Update::Phase(""))
+      if c::text(value,"message")!="" { emit(Update::Error(c::text(value,"message"))) }
+    }
+    "approval_required" => { f.state=true; f.history=true }
+    "approval_resolved" => {
+      emit(Update::Resolved(c::text(value,"approval_id")))
+      f.state=true
+      f.history=true
+    }
+    "fault" => {
+      f.state=true
+      if c::enabled(value,"fatal") {
+        f.text=""
+        f.history=true
+        f.listing=true
+        emit(Update::Phase(""))
+      }
+      emit(Update::Error(c::text(value,"message")))
+    }
+    "tools_lost" => emit(Update::Error(c::text(value,"why")))
+    "live" => {
+      let live = c::field(value,"live")
+      let id = c::text(live,"id")
+      match c::text(live,"kind") {
+        "phase" => emit(Update::Phase(match c::text(live,"phase") {
+          "requesting" => "Requesting"
+          "responding" => "Responding"
+          "working" => "Working"
+          _ => "Running"
+        }))
+        "start" => match c::text(live,"step") {
+          "text" => { f.text=id; emit(Update::Live(item(id,"assistant",""))) }
+          "tool" => {
+            let input = c::field(live,"input")
+            let body = if input.is_null() { "" } else { input.as_str().unwrap_or(c::encode(input)) }
+            f.history=true
+            emit(Update::Live(item(id,"tool",body,c::text(live,"tool"))))
+          }
+          _ => ()
+        }
+        "delta" => if id==f.text && id!="" { emit(Update::Delta(id,c::text(live,"text"))) }
+        "end" => { if id==f.text { f.text="" } else { f.history=true } }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+fn settings(w : World,root : String,status : json::Json,emit : (Update) -> Unit) -> Result[Unit,String] {
+  let (models,servers) = shell::settings_summary(w,root,status)?
+  emit(Update::Settings(models.to_imm(),servers.to_imm()))
+  Ok(())
+}
+
+struct Bridge {
+  root : String
+  connect : () -> Result[shell::DaemonClient,String]
+  initial : json::Json
+  mut chat : Option[shell::ShellClient]
+  mut feed : Feed
+  mut title : String
+}
+
+fn fresh() -> Feed { Feed::{history:true,listing:true,state:true,text:"",staging:true,early:[]} }
+
+fn sessions(w : World,b : Bridge,chat : shell::ShellClient,emit : (Update) -> Unit) -> Result[Unit,String] {
+  let rows : Array[Session] = []
+  for v in chat.list(w,100L)? {
+    let entry = describe(v)
+    if entry.id==chat.session { b.title=entry.title }
+    rows.push(entry)
+  }
+  emit(Update::Sessions(rows.to_imm()))
+  Ok(())
+}
+
+// A new subscription can produce notifications during attach, validation
+// or the history request. Commit its snapshot first, then replay those
+// events in order. A failed transaction never touches the current view.
+fn switch_session(w : World,b : Bridge,id : String,emit : (Update) -> Unit) -> Result[Unit,String] {
+  let f = fresh()
+  let conn = (b.connect)()?
+  let args = if b.chat.is_none() || id=="" { b.initial } else { c::obj() }
+  let chat = shell::ShellClient::new(conn,b.root,args,fn(ev : json::Json) -> Unit { receive_notice(f,ev,emit) })
+  // The daemon subscribes this peer before it replies to attach. Arm the
+  // session filter before reading that reply so even the first start is kept.
+  chat.session=id
+  if chat.open_or_attach(w,id) is Err(e) {
+    if b.chat.is_none() { let _ = sessions(w,b,chat,emit); let _ = settings(w,b.root,c::obj(),emit) }
+    conn.close(w)
+    return Err(e)
+  }
+  let candidate = Bridge::{..b,feed:f,chat:Some(chat),title:"New session"}
+  let snapshot : Array[Update] = []
+  if sync_view(w,candidate,chat,fn(ev : Update) -> Unit { snapshot.push(ev) },true) is Err(e) {
+    conn.close(w)
+    return Err(e)
+  }
+  if b.chat is Some(old) { old.client.close(w) }
+  b.chat=Some(chat)
+  b.feed=f
+  b.title=candidate.title
+  publish(f,snapshot,emit)
+  Ok(())
+}
+
+fn sync_view(w : World,b : Bridge,chat : shell::ShellClient,emit : (Update) -> Unit,refresh : Bool) -> Result[Unit,String] {
+  let f = b.feed
+  if f.listing {
+    f.listing=false
+    if sessions(w,b,chat,emit) is Err(e) { emit(Update::Error(e)) }
+  }
+  if f.state || refresh {
+    f.state=false
+    let status = chat.request(w,"status",c::obj())?
+    let binding = c::field(status,"binding")
+    let s = Session::{id:chat.session,title:b.title,cwd:c::text(binding,"workspace"),provider:c::text(binding,"profile_id"),
+      model:c::text(binding,"model"),running:status.get("active_turn").is_some()}
+    let no_agents = status.get_bool("no_agents_md").unwrap_or(c::enabled(chat.args,"no_agents_md"))
+    let policy = c::text(status,"approval_policy",c::text(chat.args,"approval","ask"))
+    // Retunes start from the live binding, never a stale launch override.
+    chat.args=c::obj([("provider",c::str(s.provider)),("model",c::str(s.model)),("cwd",c::str(s.cwd)),
+      ("approval",c::str(policy)),("no_agents_md",c::flag(no_agents))])
+    emit(Update::Current(s,policy,!no_agents))
+    let pending : Array[Item] = []
+    for req in c::items(status,"pending_approvals") {
+      pending.push(item(c::text(req,"approval_id"),"approval",c::text(req,"arguments_summary"),c::text(req,"tool")))
+    }
+    emit(Update::Pending(pending.to_imm()))
+    if refresh && settings(w,b.root,status,emit) is Err(e) { emit(Update::Error(e)) }
+  }
+  if f.history && f.text=="" {
+    f.history=false
+    let page = chat.request(w,"query_history",c::obj([("limit",c::num(256L))]))?
+    // The request itself can interleave a live start. Never erase that stream.
+    if f.text=="" { emit(Update::History(timeline(c::items(page,"events")).to_imm())) } else { f.history=true }
+  }
+  Ok(())
+}
+
+fn execute(w : World,b : Bridge,cmd : Command,emit : (Update) -> Unit) -> Result[Unit,String] {
+  if cmd is Open(id) { return switch_session(w,b,id,emit) }
+  let chat = match b.chat {
+    Some(v) => v
+    None => { if cmd is Refresh { return settings(w,b.root,c::obj(),emit) }; return Err("Open a session first") }
+  }
+  let f = b.feed
+  match cmd {
+    Open(_) => ()
+    Submit(text) => { chat.prompt(w,text)?; emit(Update::Sent(text)); f.history=true; f.listing=true }
+    Cancel => chat.cancel(w)?
+    Compact => chat.compact(w)?
+    Approve(id,decision) => chat.approve_tool(w,id,decision)?
+    Choose(provider,model) => {
+      let args = c::put(c::put(chat.args,"provider",c::str(provider)),"model",c::str(model))
+      chat.configure(w,args)?
+      f.listing=true
+    }
+    Policy(policy) => chat.set_approval(w,policy)?
+    Instructions(on) => chat.configure(w,c::put(chat.args,"no_agents_md",c::flag(!on)))?
+    Refresh => f.listing=true
+  }
+  f.state=true
+  sync_view(w,b,chat,emit,cmd is Refresh || cmd is Choose(_,_))
+}
+
+fn pump(w : World,b : Bridge,chat : shell::ShellClient,emit : (Update) -> Unit) -> Result[Unit,String] {
+  if chat.pump(w,50)? {
+    for i in 0..<128 { if !chat.pump(w,0)? { break } }
+  }
+  let f = b.feed
+  if !f.state && !f.listing && (!f.history || f.text!="") { return Ok(()) }
+  sync_view(w,b,chat,emit,false)
+}
+
+// WorkerCtx has only a blocking receive. Relay commands into a channel
+// the single socket owner can check between bounded reads. An idle read
+// produces no update and never schedules a frame.
+pub fn serve(w : World,launch : Launch,ctx : ui::WorkerCtx[Command,Update],
+  connect? : () -> Result[shell::DaemonClient,String]) -> Unit {
+  let root = if launch.home=="" { shell::home(w) } else { shell::open_home(w,launch.home) }
+  let dir = match root { Ok(v) => v; Err(e) => { ctx.emit(Update::Disconnected(e)); ctx.emit(Update::Ready); return } }
+  let dial = connect.unwrap_or(fn() -> Result[shell::DaemonClient,String] { shell::DaemonClient::connect(w,dir,true,launch.bin) })
+  let b = Bridge::{root:dir,connect:dial,initial:c::decode(launch.args).unwrap_or(c::obj()),chat:None,feed:fresh(),title:""}
+  let emit = fn(ev : Update) -> Unit { ctx.emit(ev) }
+  let queue : Channel[Command] = Channel::new(0)
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      ctx.run_loop(fn(cmd : Command,_ : (Update) -> Unit) -> Unit { let _ = queue.send(cmd) })
+      queue.close()
+    })
+    while true {
+      let next = if b.chat.is_none() { Ok(queue.recv()) } else { queue.try_recv() }
+      match next {
+        Ok(None) => break
+        Ok(Some(cmd)) => {
+          if execute(w,b,cmd,emit) is Err(e) { emit(Update::Error(e)) }
+          emit(Update::Ready)
+        }
+        Err(_) => if b.chat is Some(chat) && pump(w,b,chat,emit) is Err(e) {
+          chat.client.close(w)
+          b.chat=None
+          emit(Update::Disconnected(e))
+        }
+      }
+    }
+  })
+  if b.chat is Some(chat) { chat.client.close(w) }
+}

@@ -1,0 +1,368 @@
+import "fs"
+import "agent_shell" as shell
+import "agent_store" as store
+import "json"
+import "ui"
+import "view"
+import "agent_core" as c
+
+fn require(ok : Bool,msg : String = "unexpected desktop state") -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn fixture(width : Double = 1200.0) -> (Desktop,ui::Tester,Array[Command]) {
+  let seen : Array[Command] = []
+  let first = Session::{id:"one",title:"First prompt",cwd:"/project",provider:"local",model:"small",running:false}
+  let second = Session::{..first,id:"two",title:"Second prompt"}
+  let worker : ui::Worker[Command,Update] = ui::Worker::inline(fn(cmd : Command,emit : (Update) -> Unit) -> Unit {
+    seen.push(cmd)
+    match cmd {
+      Open(id) => emit(.Current(if id=="two" { second } else { Session::{..first,id:"three",title:"New session"} },"ask",true))
+      Submit(text) => { emit(.Sent(text)); emit(.Phase("Running")) }
+      Approve(_,_) => emit(.Pending([]))
+      Cancel => { emit(.Phase("")); emit(.Pending([])) }
+      Instructions(on) => emit(.Current(first,"ask",on))
+      _ => ()
+    }
+    emit(.Ready)
+  })
+  let d = Desktop::new(worker)
+  d.apply(.Current(first,"ask",true))
+  d.apply(.Sessions([first,second]))
+  d.apply(.Settings([("local","small","Not required")],[("docs","http","3 tools")]))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { mount(root,d) },w=width,h=680.0,scale=3.0)
+  (d,t,seen)
+}
+
+fn press(t : ui::Tester,label : String) -> Unit {
+  t.click(.Button,label~)
+  t.frame(ms=500.0)
+}
+
+test "desktop_sessions_theme_and_compaction" {
+  let (d,t,seen) = fixture()
+  d.field.set("draft")
+  press(t,"Second prompt")
+  require(d.session.get().id=="two" && d.field.text()=="")
+  press(t,"New session")
+  require(d.session.get().id=="three")
+  press(t,"Compact")
+  require(seen[2] is Compact)
+  press(t,"Switch theme")
+  require(d.dark.get())
+  t.dispose()
+}
+
+test "desktop_stream_and_tool_details" {
+  let (d,t,_) = fixture()
+  let f = fresh()
+  let emit = fn(ev : Update) -> Unit { d.apply(ev) }
+  for raw in ["{\"kind\":\"start\",\"step\":\"text\",\"id\":\"x\"}","{\"kind\":\"delta\",\"id\":\"x\",\"text\":\"Hello \"}","{\"kind\":\"delta\",\"id\":\"x\",\"text\":\"world\"}"] {
+    notice(f,c::obj([("event",c::str("live")),("live",c::decode(raw).unwrap_or(c::obj()))]),emit)
+    t.frame()
+  }
+  require(t.find("Hello world").is_some())
+  for pair in [("requesting","Requesting"),("responding","Responding"),("working","Working")] {
+    notice(f,live("{\"kind\":\"phase\",\"phase\":\""+pair.0+"\"}"),emit)
+    require(d.phase.get()==pair.1,"phase label")
+  }
+  notice(f,live("{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"t\",\"input\":\"\"}"),emit)
+  if d.rows.get("t") is Some(row) { require(row.untracked().body=="","empty tool arguments") } else { panic("missing tool") }
+  d.apply(.Live(item("t","tool","query.txt","file.read","contents")))
+  t.frame()
+  require(t.find("query.txt").is_none())
+  press(t,"file.read")
+  require(d.expanded.get()=="t" && t.find("query.txt").is_some())
+  press(t,"file.read")
+  require(d.expanded.get()=="" && t.find("query.txt").is_none())
+  t.dispose()
+}
+
+test "desktop_send_steer_stop" {
+  let (d,t,seen) = fixture()
+  d.field.set("start")
+  t.frame()
+  press(t,"Send")
+  require(d.field.text()=="" && d.phase.get()!="")
+  d.field.set("take care")
+  t.frame()
+  press(t,"Steer")
+  press(t,"Stop")
+  require(seen[0]==Command::Submit("start") && seen[1]==Command::Submit("take care") && seen[2] is Cancel)
+  require(t.find("Send").is_some())
+  t.dispose()
+}
+
+test "desktop_approval_actions_and_peer_resolution" {
+  let (d,t,seen) = fixture()
+  d.apply(.Phase("Running"))
+  for pair in [("Allow once","allow_once"),("Allow for session","allow_session"),("Deny","deny"),("External",""),("Cancel turn","")] {
+    let (label,choice) = pair
+    d.apply(.Pending([item("req","approval","{}","shell.run")]))
+    t.frame()
+    require(t.find("Tool Approval Required").is_some())
+    if label=="External" {
+      let f = fresh()
+      f.state=false
+      notice(f,c::obj([("event",c::str("approval_resolved")),("approval_id",c::str("req"))]),fn(ev : Update) -> Unit { d.apply(ev) })
+      require(f.state,"refresh status on resolution"); require(d.pending.get().length()==0,"remove resolved id")
+      t.frame()
+    } else {
+      press(t,label)
+      let cmd = seen[seen.length()-1]
+      require(if label=="Cancel turn" { cmd is Cancel } else { cmd==Command::Approve("req",choice) })
+    }
+    require(t.find("Tool Approval Required").is_none())
+  }
+  t.dispose()
+}
+
+test "desktop_settings_tabs_and_instructions" {
+  let (d,t,_) = fixture()
+  press(t,"Settings")
+  require(d.settings.get() && t.find("Not required").is_some())
+  t.tap_text("MCP Servers")
+  t.frame(ms=500.0)
+  require(t.find("3 tools").is_some())
+  t.tap_text("Permissions")
+  t.frame(ms=500.0)
+  t.click(.Switch,label="Use AGENTS.md")
+  t.frame()
+  require(!d.agents.get())
+  t.dispose()
+}
+
+test "desktop_narrow_sidebar_and_wrapping" {
+  let (d,t,_) = fixture(820.0)
+  d.apply(.Live(item("q","user","搜索没有匹配项时，请保留键盘焦点并显示空状态。Keep the search input focused when a long query returns no matching files, including names with 中文字符 and nested folders.")))
+  t.frame()
+  require(t.find("Settings").is_none() && t.find("Compact").is_some())
+  press(t,"Toggle Sidebar")
+  require(t.find("Settings").is_some())
+  t.dispose()
+}
+
+test "desktop_model_and_policy_selectors" {
+  let (d,t,seen) = fixture()
+  d.apply(.Settings([("local","small","Not required"),("local","large","Not required")],[]))
+  t.frame()
+  t.click(.Combobox,label="Model")
+  t.frame(ms=500.0)
+  t.tap_text("large")
+  t.frame(ms=500.0)
+  require(seen.length()==1 && seen[0]==Command::Choose("local","large"))
+  t.click(.Combobox,label="Approval policy")
+  t.frame(ms=500.0)
+  t.tap_text("Read only")
+  t.frame(ms=500.0)
+  require(seen.length()==2 && seen[1]==Command::Policy("read_only"))
+  t.dispose()
+}
+
+test "desktop_timeline_groups_invocations_and_results" {
+  let inv = c::obj([("invocation_id",c::str("i")),("tool",c::str("shell.run")),("arguments",c::obj())])
+  let step = c::obj([("event_id",c::str("s")),("type",c::str("StepCompleted")),("invocations",c::arr([inv])),("assistant_text",c::str("Inspect"))])
+  let result = c::obj([("event_id",c::str("r")),("type",c::str("ToolResult")),("invocation_id",c::str("i")),("tool",c::str("shell.run")),
+    ("data",c::obj([("tail",c::str("done"))])),("outcome",c::str("Succeeded"))])
+  let rows = timeline([step,result])
+  require(rows.length()==2 && rows[0].body=="Inspect" && rows[1]==item("i","tool","{}","shell.run","done"))
+  require(timeline([result])[0].output=="done")
+}
+
+test "desktop_launch_options" {
+  let arg = parse(["mar-gui","--mar-home","/sandbox","--mar-bin","mar","--cwd","/work","--provider","local","--model","one","--session","s","--approval","ask","--theme","dark"])
+  if arg is Ok(v) {
+    require(v.dark && v.session=="s" && v.home=="/sandbox" && v.bin=="mar")
+    let args = c::decode(v.args).unwrap_or(c::obj())
+    require(c::text(args,"model")=="one" && c::text(args,"provider")=="local" && c::text(args,"cwd")=="/work" && c::text(args,"approval")=="ask")
+  } else { require(false,"valid launch rejected") }
+  require(parse(["mar-gui","--theme","dim"]).is_err() && parse(["mar-gui","--session"]).is_err() && parse(["mar-gui","--approval","unsafe"]).is_err())
+}
+
+test "desktop_diff_preserves_unified_headers" {
+  let diff = "--- a/file\n+++ b/file\n@@ -24,2 +24,2 @@\n same\n-old\n+new"
+  require(diff_lines(diff)==" --- a/file\n +++ b/file\n @@ -24,2 +24,2 @@\n same\n-old\n+new")
+  let (d,t,_) = fixture()
+  d.apply(.Live(item("edit","tool","file","file.edit",diff)))
+  t.frame()
+  press(t,"file.edit")
+  require(t.find("@@ -24,2 +24,2 @@").is_some(),"render the whole hunk header")
+  t.dispose()
+}
+
+fn local_desktop(w : World,root : String) -> Result[Unit,String] {
+  let cwd = root+"/project"
+  fs::create_dir_all(w,cwd)?
+  fs::write_file(w,cwd+"/AGENTS.md","Project directions".to_bytes())?
+  let launch = parse(["mar-gui","--mar-home",root,"--cwd",cwd,"--provider","ollama","--model","alternate","--approval","read_only"])?
+  let (worker,ctx) : (ui::Worker[Command,Update],ui::WorkerCtx[Command,Update]) = ui::Worker::pair()
+  let commands : Array[Command] = [.Open(""),.Policy("ask"),.Instructions(false),.Choose("ollama","changed")]
+  for cmd in commands { require(worker.send(cmd),"enqueue command") }
+  worker.close()
+  scope(w,fn(s : Scope) -> Unit {
+    serve(w,launch,ctx,connect=fn() -> Result[shell::DaemonClient,String] { shell::DaemonClient::local(w,root,s) })
+  })
+  let sessions : Array[Session] = []
+  let policies : Array[String] = []
+  let flags : Array[Bool] = []
+  let _ = worker.drain(fn(update : Update) -> Unit {
+    match update {
+      Current(session,policy,agents) => { sessions.push(session); policies.push(policy); flags.push(agents) }
+      Error(msg) | Disconnected(msg) => panic(msg)
+      _ => ()
+    }
+  })
+  require(sessions.length()==4,"open and each retune publish the binding")
+  for i,session in sessions {
+    require(session.cwd==cwd && session.provider=="ollama" && session.model==if i==3 { "changed" } else { "alternate" },"preserve live workspace and model")
+    require(policies[i]==if i==0 { "read_only" } else { "ask" },"policy persists across subsequent changes")
+    require(flags[i]==(i<2),"instructions persist across model selection")
+  }
+  let query = store::query(store::disk(w),root+"/sessions",sessions[0].id)?
+  let anchor = c::obj([("tokens",c::num(42L))])
+  let active = c::SessionState::{..c::initial_state(),token_anchor:anchor,active_step:c::obj()}
+  let mut revisions = 0
+  for ev in query.before("",16)? {
+    if c::text(ev,"type")!="ConfigUpdated" { continue }
+    let state = c::fold(active,c::SessionEvent::ConfigUpdated(ev))
+    let changed = revisions==2
+    require(c::enabled(state.active_step,"model_changed")==changed,"retune during a step")
+    require(if changed { state.token_anchor.is_null() } else { state.token_anchor.eq(anchor) },"preserve token anchor")
+    revisions+=1
+  }
+  require(revisions==3,"all retunes reached the writer")
+  Ok(())
+}
+
+test "desktop_local_daemon_binding_and_retune" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"desktop-test-*").unwrap_or("")
+  require(dir!="","temporary home")
+  let result = local_desktop(w,fs::canonicalize(w,dir).unwrap_or(dir))
+  let _ = fs::remove_all(w,dir)
+  if result is Err(msg) { panic(msg) }
+}
+
+fn live(raw : String) -> json::Json {
+  c::obj([("event",c::str("live")),("live",c::decode(raw).unwrap_or(c::obj()))])
+}
+
+test "desktop_rejected_connection_cannot_mutate_old_view" {
+  let (d,t,_) = fixture()
+  let f = fresh()
+  d.apply(.Pending([item("same","approval","{}","shell.run")]))
+  let emit = fn(u : Update) -> Unit { d.apply(u) }
+  receive_notice(f,live("{\"kind\":\"phase\",\"phase\":\"working\"}"),emit)
+  receive_notice(f,live("{\"kind\":\"start\",\"step\":\"text\",\"id\":\"early\"}"),emit)
+  receive_notice(f,c::obj([("event",c::str("approval_resolved")),("approval_id",c::str("same"))]),emit)
+  require(d.ids.get().length()==0 && d.pending.get().length()==1 && d.phase.get()=="","candidate leaked into previous session")
+  t.dispose()
+}
+
+test "desktop_early_stream_survives_current_and_history" {
+  let (d,t,_) = fixture()
+  let f = fresh()
+  let emit = fn(u : Update) -> Unit { d.apply(u) }
+  receive_notice(f,live("{\"kind\":\"start\",\"step\":\"text\",\"id\":\"early\"}"),emit)
+  receive_notice(f,live("{\"kind\":\"delta\",\"id\":\"early\",\"text\":\"before \"}"),emit)
+  let next = Session::{..d.session.get(),id:"new",running:true}
+  publish(f,[.Current(next,"ask",true),.History([item("u","user","prompt")])],emit)
+  receive_notice(f,live("{\"kind\":\"delta\",\"id\":\"early\",\"text\":\"after\"}"),emit)
+  t.frame()
+  require(t.find("prompt").is_some() && t.find("before after").is_some(),"missing history or stream on attach")
+  t.dispose()
+}
+
+test "desktop_summary_and_tool_projection" {
+  let summary = c::obj([("type",c::str("StepCompleted")),("assistant_text",c::str("internal"))])
+  for purpose in ["Compact","Handoff","Compaction"] {
+    require(timeline([c::put(summary,"purpose",c::str(purpose))]).length()==0,"summary leaked")
+  }
+  let args = c::obj([("path",c::str("a.txt")),("old",c::str("before")),("new",c::str("after\nnext\n")),("content",c::str("after"))])
+  for tool in ["file.edit","file.write"] {
+    let call = c::obj([("tool",c::str(tool)),("invocation_id",c::str("id")),("arguments",args)])
+    let step = c::put(summary,"invocations",c::arr([call]))
+    let data = c::obj([("bytes",c::num(5L))])
+    let result = c::obj([("type",c::str("ToolResult")),("outcome",c::str("Succeeded")),("invocation_id",c::str("id")),("data",data)])
+    let row = timeline([step,result])[1]
+    require(row.body.contains("5 bytes") && row.output.starts_with("--- ") && row.output.contains("@@ -") && row.output.contains("+after"),"missing write preview")
+    require(row.output.contains("-before")==(tool=="file.edit"),"invented previous file")
+  }
+  require(output(c::obj([("content",c::str("raw"))]))=="raw","file read")
+  let message = output(c::obj([("exit_code",c::num(124L)),("tail",c::str("output")),("error",c::str("timeout"))]))
+  require(message.contains("124") && message.contains("output") && message.contains("timeout"),"shell failure details")
+  require(diff_lines("@@ a\n-x\n+y\n--- old\n+++ new\n@@ b")==" @@ a\n-x\n+y\n --- old\n +++ new\n @@ b","multiple file headers")
+}
+
+test "desktop_submit_shortcuts_and_model_disambiguation" {
+  let (d,t,seen) = fixture()
+  t.click(.TextField,label="Message")
+  t.type_text("first")
+  t.key(ui::key_code_enter,mods=ui::mod_shift_key)
+  t.type_text("second")
+  t.key(ui::key_code_enter)
+  t.frame()
+  require(seen.length()==1 && seen[0]==Command::Submit("first\nsecond"),"keyboard submit")
+  let models = [("a","same","Configured"),("b","same","Configured")]
+  require(model_label(models,"a","same")=="a / same","disambiguate equal names")
+  t.dispose()
+}
+
+test "desktop_smallest_header_and_reverse_wrap" {
+  let (d,t,_) = fixture(360.0)
+  d.apply(.Pending([item("req","approval","{}","shell.run")]))
+  t.frame()
+  for word in ["Compact","Ask","small","Deny","Allow once","Cancel turn"] {
+    let (x,y) = t.find(word).unwrap_or((-1.0,-1.0))
+    require(x>=0.0 && x<360.0 && y>=0.0 && y<680.0,word+" outside the window")
+  }
+  let primary = t.find("Allow once").unwrap_or((0.0,0.0))
+  let cancel = t.find("Cancel turn").unwrap_or((0.0,0.0))
+  require(primary.1>cancel.1,"primary action should stay below wrapped actions")
+  t.dispose()
+}
+
+test "desktop_idle_and_failed_switch_keep_the_connection" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"desktop-test-*").unwrap_or("")
+  require(dir!="","temporary home")
+  let root = fs::canonicalize(w,dir).unwrap_or(dir)
+  scope(w,fn(s : Scope) -> Unit {
+    let dial = fn() -> Result[shell::DaemonClient,String] { shell::DaemonClient::local(w,root,s) }
+    let initial = c::obj([("provider",c::str("ollama")),("model",c::str("other")),("cwd",c::str(root)),("approval",c::str("read_only"))])
+    let b = Bridge::{root,connect:dial,initial,chat:None,feed:fresh(),title:""}
+    let seen : Array[Update] = []
+    let emit = fn(u : Update) -> Unit { seen.push(u) }
+    if switch_session(w,b,"",emit) is Err(msg) { panic(msg) }
+    if b.chat is Some(chat) {
+      require(c::text(chat.args,"provider")=="ollama" && c::text(chat.args,"model")=="other" &&
+        c::text(chat.args,"cwd")==root && c::text(chat.args,"approval")=="read_only" &&
+        chat.args.get_bool("no_agents_md")==Some(false),"synchronize all options")
+      seen.clear()
+      if pump(w,b,chat,emit) is Err(msg) { panic(msg) }
+      require(seen.length()==0,"idle read scheduled a frame")
+      require(switch_session(w,b,"invalid-session",emit).is_err(),"invalid session opened")
+      require(seen.length()==0,"failed switch published a snapshot")
+      if b.chat is Some(current) {
+        require(current.session==chat.session && current.request(w,"status",c::obj()).is_ok(),"lost previous connection")
+        current.client.close(w)
+      } else { panic("previous connection cleared") }
+    } else { panic("missing connection") }
+  })
+  let _ = fs::remove_all(w,dir)
+}
+
+test "desktop_terminal_notice_releases_unfinished_stream" {
+  for kind in ["turn_ended","fault"] {
+    let f = fresh()
+    let events : Array[Update] = []
+    let emit = fn(u : Update) -> Unit { events.push(u) }
+    notice(f,live("{\"kind\":\"start\",\"step\":\"text\",\"id\":\"open\"}"),emit)
+    notice(f,c::obj([("event",c::str("fault")),("fatal",c::flag(false))]),emit)
+    require(f.text=="open","recoverable error interrupted text")
+    f.history=false
+    notice(f,c::obj([("event",c::str(kind)),("fatal",c::flag(true))]),emit)
+    require(f.text=="" && f.history,"terminal event must unblock history")
+    events.clear()
+    notice(f,live("{\"kind\":\"delta\",\"id\":\"open\",\"text\":\"late\"}"),emit)
+    require(events.length()==0,"late delta applied after termination")
+  }
+}

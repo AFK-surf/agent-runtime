@@ -27,6 +27,11 @@ fn env_value(w : World,key : String) -> String {
   env_get(w,key).unwrap_or("").trim()
 }
 
+fn provider_env(w : World,name : String,p : json::Json) -> String {
+  let key = env_value(w,c::text(p,"api_key_env"))
+  if key=="" && name=="kimi" { env_value(w,"KIMI_API_KEY") } else { key }
+}
+
 pub fn provider(w : World,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
   let p = preset(name).merge_object(c::field(config,"providers").get(name).unwrap_or(c::obj()))?
   let protocol = match c::text(p,"protocol") {
@@ -49,8 +54,7 @@ pub fn provider(w : World,config : json::Json,name : String,model : String,auth 
   let _ = c::selection(exec)?
   let entry = c::field(auth,name)
   let file = c::text(entry,"key_file")
-  let mut key = env_value(w,c::text(p,"api_key_env"))
-  if key=="" && name=="kimi" { key=env_value(w,"KIMI_API_KEY") }
+  let mut key = provider_env(w,name,p)
   if key=="" { key=c::text(entry,"api_key") }
   if protocol=="openai_codex_responses" {
     if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires a 0600 access token file (mar auth set codex --key-file PATH)") }
@@ -140,7 +144,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   let exec = provider(w,cfg,name,model,auth)?
   let servers = mcp_servers(w,cfg)?
   let mut opts = c::obj([("standalone",c::flag(true)),("data_dir",c::str(sessions)),("workspace",c::str(cwd)),("cwd",c::str(cwd)),
-    ("execution",exec),("system_prompt",c::str(prompt)),("approval_policy",c::str(approval)),("mcp_servers",servers)])
+    ("execution",exec),("system_prompt",c::str(prompt)),("no_agents_md",c::flag(c::enabled(args,"no_agents_md"))),("approval_policy",c::str(approval)),("mcp_servers",servers)])
   if id!="" { opts=c::put(opts,"session_id",c::str(id)) }
   Ok(opts)
 }
@@ -205,4 +209,49 @@ pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json
     c::put(local,"system_prompt",c::str(c::redact(prompt,values)))
   } else { local }
   Ok(c::put(c::put(safe,"protection",protection),"approval_policy",c::str(policy)))
+}
+
+// The UI never receives the configuration, authentication data, MCP
+// environment, server URLs or headers. Report configuration, not validity.
+pub fn settings_summary(w : World,root : String,status : json::Json) -> Result[(Array[(String,String,String)],Array[(String,String,String)]),String] {
+  let cfg = config(w,root)?
+  let binding = c::field(status,"binding")
+  let active = c::text(binding,"profile_id")
+  let names = c::keys(c::field(cfg,"providers"))
+  let default_name = c::text(cfg,"default_provider","openai")
+  for name in [default_name,active] { if name!="" && !c::includes(names,name) { names.push(name) } }
+  let saved : Map[String,String] = Map::new()
+  for row in auth_list(w,root)? {
+    saved.set(row.0,row.1)
+    if !c::includes(names,row.0) { names.push(row.0) }
+  }
+  for name in ["openai","anthropic","deepseek","openrouter","gemini","kimi","ollama"] {
+    if !c::includes(names,name) && (name=="ollama" || provider_env(w,name,preset(name))!="") { names.push(name) }
+  }
+  let rows : Array[(String,String,String)] = []
+  for name in names {
+    let p = preset(name).merge_object(c::field(cfg,"providers").get(name).unwrap_or(c::obj()))?
+    let configured = if c::text(p,"protocol")=="codex_responses" { saved.get(name)==Some("key_file") } else {
+      saved.get(name)==Some("api_key") || provider_env(w,name,p)!=""
+    }
+    let state = if name=="ollama" || c::enabled(p,"anonymous") { "Not required" } else if configured { "Configured" } else { "Missing" }
+    let models : Array[String] = []
+    if name==default_name { models.push(c::text(cfg,"default_model")) }
+    models.push(c::text(p,"default_model"))
+    if name==active { models.push(c::text(binding,"model")) }
+    let shown : Array[String] = []
+    for model in models {
+      if model!="" && !c::includes(shown,model) { rows.push((name,model,state)); shown.push(model) }
+    }
+    if shown.length()==0 { rows.push((name,"",state)) }
+  }
+  let servers : Array[(String,String,String)] = []
+  let entries = c::field(cfg,"mcp")
+  let counts = c::field(status,"mcp_tool_counts")
+  for key in c::keys(entries) {
+    let count = c::count(counts,key)
+    let summary = if counts.is_null() { "Not connected" } else if count==0L { "No tools available" } else if count==1L { "1 tool" } else { count.to_string()+" tools" }
+    servers.push((key,c::text(c::field(entries,key),"transport"),summary))
+  }
+  Ok((rows,servers))
 }

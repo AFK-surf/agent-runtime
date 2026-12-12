@@ -1,0 +1,180 @@
+import "agent_core" as c
+import "json"
+import "cellbuf"
+import "richtext"
+import "widgets"
+import "diff"
+
+struct Entry {
+  title : String
+  mut body : String
+  tool : String
+  mut result : String
+  mut outcome : String
+  mut width : Int
+  mut expanded : Bool
+  mut rows : Array[richtext::StyledLine]
+}
+
+fn entry(title : String,body : String,tool : String = "") -> Entry {
+  Entry::{title,body,tool,result:"",outcome:"",width:0,expanded:false,rows:[]}
+}
+
+struct Transcript {
+  entries : Array[Entry]
+  tools : Map[String,Entry]
+  mut stream_id : String
+  mut stream : Entry
+  mut scroll : Int
+}
+
+fn Transcript::new() -> Transcript {
+  Transcript::{entries:[],tools:Map::new(),stream_id:"",stream:entry("Assistant",""),scroll:0}
+}
+
+// Live text blocks use <step_id>-<seq>. A thinking block can separate
+// consecutive text blocks belonging to one assistant message.
+fn stream_step(id : String) -> String {
+  let mut i = id.length()
+  while i>0 {
+    i-=1
+    if id.code_unit_at(i)==45 { return id.slice(0,i) }
+  }
+  id
+}
+
+fn Transcript::live(self : Transcript,v : json::Json) -> Unit {
+  let id = c::text(v,"id")
+  match c::text(v,"kind") {
+    "start" => if c::text(v,"step")=="text" {
+      if self.stream_id=="" || stream_step(self.stream_id)!=stream_step(id) { self.stream=entry("Assistant","") }
+      self.stream_id=id
+    }
+    "delta" => if id!="" && id==self.stream_id {
+      self.stream.body+=c::text(v,"text")
+      self.stream.width=0
+    }
+    _ => ()
+  }
+}
+
+fn preview(s : String) -> String {
+  if s.length()>16384 { c::prefix(s,16384)+"\n…" } else { s }
+}
+
+fn tool_entry(inv : json::Json) -> Entry {
+  let tool = c::text(inv,"tool")
+  let args = c::field(inv,"arguments")
+  let path = c::text(args,"path")
+  let title = tool+"  "+c::text(args,"command",c::text(args,"path",c::text(inv,"action")))
+  let body = if tool=="file.edit" || tool=="file.write" {
+    // file.write records only the submitted content. Never reopen the file
+    // or present the current workspace as a historical preimage.
+    let old = if tool=="file.edit" { c::text(args,"old") } else { "" }
+    let next = c::text(args,if tool=="file.edit" { "new" } else { "content" })
+    diff::unified_diff(preview(old),preview(next),if tool=="file.edit" { path } else { "write" },path,3,diff::Algorithm::Histogram)
+  } else if tool=="shell.run" { c::text(args,"command") }
+  else { preview(c::encode(args)) }
+  entry(title,body,tool)
+}
+
+fn Entry::finish(self : Entry,event : json::Json) -> Unit {
+  let data = c::field(event,"data")
+  self.outcome=c::text(event,"outcome")
+  self.width=0
+  self.result=if self.tool=="shell.run" {
+    let details = []
+    if data.get_str("error") is Some(message) { details.push(message) }
+    if data.get_i64("exit_code") is Some(code) { details.push("exit "+code.to_string()) }
+    if data.get_str("tail") is Some(tail) { details.push(tail) }
+    details.join("\n")
+  } else if data.get_str("error").is_some() { c::text(data,"error") }
+  else if self.tool=="file.read" && data.get_str("content").is_some() { preview(c::text(data,"content")) }
+  else if self.tool=="file.write" || self.tool=="file.edit" { c::count(data,"bytes").to_string()+" bytes" }
+  else { preview(c::encode(data)) }
+}
+
+// Durable rows arrive once in ascending event order. A live prefix can
+// precede its commit or arrive while fetching an earlier page.
+fn Transcript::history(self : Transcript,row : json::Json) -> String {
+  let kind = c::text(row,"type")
+  match kind {
+    "InputAppended" => {
+      let text = c::text(c::field(row,"input"),"content")
+      self.entries.push(entry("You",text))
+      return "You · "+text
+    }
+    "StepCompleted" | "StepInterrupted" | "StepFailed" => {
+      if stream_step(self.stream_id)==c::text(row,"step_id") { self.stream_id="" }
+      if c::text(row,"purpose")!="Conversation" { return "" }
+      let text = c::text(row,"assistant_text")
+      if text!="" { self.entries.push(entry("Assistant",text)) }
+      for inv in c::items(row,"invocations") {
+        let card = tool_entry(inv)
+        self.tools.set(c::text(inv,"invocation_id"),card)
+        self.entries.push(card)
+      }
+      if text!="" { return "Assistant · "+text }
+    }
+    "ToolResult" => {
+      let id = c::text(row,"invocation_id")
+      if self.tools.get(id) is Some(card) {
+        card.finish(row)
+        let _ = self.tools.remove(id)
+        return card.title+" · "+card.outcome
+      }
+    }
+    _ => ()
+  }
+  ""
+}
+
+fn Entry::lines(self : Entry,width : Int,expanded : Bool,theme : widgets::Theme) -> Array[richtext::StyledLine] {
+  if self.width==width && (self.tool=="" || self.expanded==expanded) { return self.rows }
+  self.width=width
+  self.expanded=expanded
+  let rows : Array[richtext::StyledLine] = []
+  let tool = self.tool!=""
+  let color = if !tool { if self.title=="You" { theme.accent } else { theme.active_green } }
+  else if self.outcome=="" { theme.warning_amber } else if self.outcome=="Succeeded" { theme.muted } else { theme.error_red }
+  let prefix = if !tool { "" } else if expanded { "[-] " } else { "[+] " }
+  let status = if tool { "  "+(if self.outcome=="" { "pending" } else { self.outcome }) } else { "" }
+  let title = widgets::truncate(self.title.replace("\n"," "), (width-prefix.length()-status.length()).max(1))
+  rows.push(richtext::StyledLine::{spans:[richtext::span(prefix+title+status,widgets::style(color,-1,1))],background:-1})
+  if !tool {
+    for line in richtext::markdown_lines(self.body,markdown_tree(self.body),width,theme) { rows.push(line) }
+  } else if expanded {
+    let details = if self.tool=="file.edit" || self.tool=="file.write" { richtext::diff_lines(self.body,width,theme) }
+    else { richtext::code_lines(self.body,"","",width,theme) }
+    for line in details { rows.push(line) }
+    if self.result!="" {
+      for line in richtext::code_lines(self.result,"","",width,theme) { rows.push(line) }
+    }
+  }
+  self.rows=rows
+  rows
+}
+
+fn Transcript::draw(self : Transcript,screen : cellbuf::ScreenBuf,area : cellbuf::Rect,expanded : Bool,theme : widgets::Theme) -> Unit {
+  if area.empty() { return }
+  let mut y = area.h+self.scroll
+  let visible : Array[(Int,Array[richtext::StyledLine])] = []
+  let mut i = self.entries.length()
+  if self.stream_id=="" { i-=1 }
+  while i>=0 && y>0 {
+    let e = if i==self.entries.length() { self.stream } else { self.entries[i] }
+    let rows = e.lines(area.w,expanded,theme)
+    y-=rows.length()
+    visible.push((y,rows))
+    y-=1
+    i-=1
+  }
+  let overshoot = (y+1).max(0).min(self.scroll)
+  self.scroll-=overshoot
+  for item in visible {
+    let (top,rows) = item
+    let start = top-overshoot
+    if start>=area.h { continue }
+    for j in (-start).max(0)..rows.length().min(area.h-start) { rows[j].draw(screen,area,start+j) }
+  }
+}

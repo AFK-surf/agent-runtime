@@ -4,6 +4,7 @@ version = "0.1.0"
 license = "MIT"
 
 [dependencies]
+mar_tui = { path = "../mar_tui" }
 agent_core = { path = "../agent_core" }
 agent_store = { path = "../agent_store" }
 agent_runtime = { path = "../agent_runtime" }
@@ -19,3 +20,4 @@ build_bin = true
 [dev-dependencies]
 proc = { std = true }
 http1 = { workspace = true }
+tuitest = { workspace = true }

@@ -2,6 +2,13 @@
 version = 1
 
 [[package]]
+name = "app"
+git = "https://github.com/AFK-surf/pion-tui.git"
+ref = "tag:v0.1.0"
+rev = "1b1c2408622d79e021892b33b3fc5532b807cd03"
+subdir = "packages/app"
+
+[[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
@@ -9,11 +16,25 @@ rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/base64"
 
 [[package]]
+name = "cellbuf"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/cellbuf"
+
+[[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
 rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/crypto"
+
+[[package]]
+name = "diff"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/diff"
 
 [[package]]
 name = "flate"
@@ -37,6 +58,13 @@ rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/http1"
 
 [[package]]
+name = "input"
+git = "https://github.com/AFK-surf/pion-tui.git"
+ref = "tag:v0.1.0"
+rev = "1b1c2408622d79e021892b33b3fc5532b807cd03"
+subdir = "packages/input"
+
+[[package]]
 name = "json"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
@@ -44,11 +72,32 @@ rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/json"
 
 [[package]]
+name = "markdown"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/markdown"
+
+[[package]]
+name = "qrcode"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/qrcode"
+
+[[package]]
 name = "regex"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
 rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/regex"
+
+[[package]]
+name = "richtext"
+git = "https://github.com/AFK-surf/pion-tui.git"
+ref = "tag:v0.1.0"
+rev = "1b1c2408622d79e021892b33b3fc5532b807cd03"
+subdir = "packages/richtext"
 
 [[package]]
 name = "sse"
@@ -65,11 +114,46 @@ rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/toml"
 
 [[package]]
+name = "tuitest"
+git = "https://github.com/AFK-surf/pion-tui.git"
+ref = "tag:v0.1.0"
+rev = "1b1c2408622d79e021892b33b3fc5532b807cd03"
+subdir = "packages/tuitest"
+
+[[package]]
+name = "unicode_linebreak"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/unicode_linebreak"
+
+[[package]]
+name = "unicode_segment"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/unicode_segment"
+
+[[package]]
+name = "unicode_width"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/unicode_width"
+
+[[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
 rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/url"
+
+[[package]]
+name = "utf16"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/utf16"
 
 [[package]]
 name = "uuid"
@@ -79,11 +163,25 @@ rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/uuid"
 
 [[package]]
+name = "vt100"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/vt100"
+
+[[package]]
 name = "websocket"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
 rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/websocket"
+
+[[package]]
+name = "widgets"
+git = "https://github.com/AFK-surf/pion-tui.git"
+ref = "tag:v0.1.0"
+rev = "1b1c2408622d79e021892b33b3fc5532b807cd03"
+subdir = "packages/widgets"
 
 [[package]]
 name = "zstd"

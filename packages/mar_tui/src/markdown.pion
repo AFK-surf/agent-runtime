@@ -1,0 +1,66 @@
+import "agent_core" as c
+import "json"
+import "markdown" as md
+
+// Convert the shared GFM parser's AST to richtext's literal-run tree.
+// Literal strings avoid mixing UTF-8 byte offsets with UTF-16 source spans.
+fn node(tag : String,children : Array[json::Json],attrs : json::Json = c::obj()) -> json::Json {
+  c::arr([c::str(tag),c::arr(children),attrs])
+}
+
+fn inlines(parts : Array[md::Inline],depth : Int) -> Array[json::Json] {
+  let out = []
+  if depth>64 { return [c::str("…")] }
+  for part in parts {
+    out.push(match part {
+      Text(s) | HtmlInline(s) | FootnoteReference(s) | Math(_,s) => c::str(s)
+      Code(s) => node("code",[],c::obj([("content",c::str(s))]))
+      SoftBreak | HardBreak => node("br",[])
+      Strong(xs) => node("b",inlines(xs,depth+1))
+      Emphasis(xs) => node("i",inlines(xs,depth+1))
+      Strikethrough(xs) => node("s",inlines(xs,depth+1))
+      Link(url,_,xs) => node("a",inlines(xs,depth+1),c::obj([("href",c::str(url))]))
+      Image(_,_,xs) => node("i",inlines(xs,depth+1))
+    })
+  }
+  out
+}
+
+fn table_row(cells : Array[md::TableCell],tag : String) -> json::Json {
+  let row = []
+  for cell in cells { row.push(node(tag,inlines(cell.inlines,0))) }
+  node("tr",row)
+}
+
+fn blocks(items : Array[md::Block],depth : Int) -> Array[json::Json] {
+  let out = []
+  if depth>32 { return [node("p",[c::str("…")])] }
+  for block in items {
+    out.push(match block {
+      Paragraph(xs) => node("p",inlines(xs,0))
+      Heading(n,xs) => node("h",inlines(xs,0),c::obj([("depth",c::num(n.to_int64()))]))
+      BlockQuote(xs) | FootnoteDefinition(_,xs) => node("quote",blocks(xs,depth+1))
+      CodeBlock(_,lang,code) => node("pre",[],c::obj([("lang",c::str(lang)),("code",c::str(code))]))
+      List(start,_,entries) => {
+        let children = []
+        for item in entries {
+          let attrs = match item.checked { Some(b) => c::obj([("checked",c::flag(b))]); None => c::obj() }
+          children.push(node("li",blocks(item.blocks,depth+1),attrs))
+        }
+        node("list",children,c::obj([("ordered",c::flag(start.is_some())),("start",c::num(start.unwrap_or(1L)))]))
+      }
+      Table(_,header,rows) => {
+        let children = [table_row(header,"th")]
+        for row in rows { children.push(table_row(row,"td")) }
+        node("table",children)
+      }
+      ThematicBreak => node("hr",[])
+      HtmlBlock(html) => node("p",[c::str(html)])
+    })
+  }
+  out
+}
+
+fn markdown_tree(text : String) -> json::Json {
+  c::arr(blocks(md::parse_document(text,md::Options::gfm()).blocks,0))
+}

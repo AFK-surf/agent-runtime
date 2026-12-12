@@ -10,12 +10,13 @@ pub fn compress_segment(io : StoreIo,path : String,session : String) -> Result[U
   if boundary.bytes==0L { return Err("empty sealed segment") }
   let temp = path+".zst.tmp"
   io.truncate(temp,0L)?
+  let compressor = zstd::ZstdCompressor::new()
   let mut pos = 0L
   while pos<boundary.bytes {
     let remaining = boundary.bytes-pos
     let n = if remaining>1048576L { FRAME } else { remaining.to_int() }
     let block = io.read(path,pos,n)?
-    let compressed = zstd::compress_with_checksum(block,9)?
+    let compressed = compressor.compress(block,3,true)?
     pos+=n.to_int64()
     io.append(temp,compressed,pos==boundary.bytes)?
   }

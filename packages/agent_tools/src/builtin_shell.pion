@@ -22,17 +22,38 @@ fn wait_process(w : World,child : proc::Child,timeout : Int64,stop : m::Cancella
   Err("process unavailable")
 }
 
-pub fn processes(w : World) -> ProcessSpawner {
+fn private_options(config : json::Json) -> proc::SpawnOptions {
+  let unset = [
+    "ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_BASE_URL","ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_OAUTH_TOKEN","OPENAI_API_KEY","OPENAI_BASE_URL","CODEX_HOME",
+    "DEEPSEEK_API_KEY","XAI_API_KEY","GEMINI_API_KEY","AI_GATEWAY_API_KEY","CURSOR_API_KEY",
+    "MOONSHOT_API_KEY","KIMI_API_KEY","OPENROUTER_API_KEY"
+  ]
+  for item in c::items(config,"env_unset") {
+    if item.as_str() is Some(key) && key!="" && !c::includes(unset,key) { unset.push(key) }
+  }
+  let opts = proc::SpawnOptions::{..proc::spawn_options(),env_unset:unset}
+  let env = c::field(config,"env")
+  for key in c::keys(env) {
+    if !c::includes(unset,key) { opts.env_set.set(key,c::text(env,key)) }
+  }
+  opts
+}
+
+pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = [],protection : json::Json = json::Json::Null) -> ProcessSpawner {
   ProcessSpawner::{run:fn(cmd : String,cwd : String,log : String,timeout : Int64,stop : m::Cancellation) -> Result[json::Json,String] {
     if cmd=="" || stop.cancelled() { return Err("missing command or cancelled") }
     let file = fs::create_new(w,log)?
     fs::close(w,file)?
-    let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:cwd,new_process_group:true,kill_group_on_reap:true,
-      stdout:proc::Stdio::Append(log),stderr:proc::Stdio::Append(log),stdin:proc::Stdio::Null}
-    let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { ["/bin/sh","-c",cmd] }
+    let base = if private_env { private_options(protection) } else { proc::spawn_options() }
+    let opts = proc::SpawnOptions::{..base,cwd:cwd,new_process_group:true,kill_group_on_reap:true,
+      stdout:if private_env { proc::Stdio::Pipe } else { proc::Stdio::Append(log) },
+      stderr:if private_env { proc::Stdio::Null } else { proc::Stdio::Append(log) },stdin:proc::Stdio::Null}
+    let script = if private_env { "exec 2>&1\n"+cmd } else { cmd }
+    let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { ["/bin/sh","-c",script] }
     let child = proc::start(w,argv,opts)?
     if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid child identity") }
-    let result = wait_process(w,child,timeout,stop)
+    let result = if private_env { capture(w,child,log,secrets,timeout,stop) } else { wait_process(w,child,timeout,stop) }
     if result.is_err() { let _ = proc::child_terminate(w,child,2000) }
     proc::child_close(w,child)
     let (code,outcome) = result?
@@ -49,4 +70,40 @@ pub fn processes(w : World) -> ProcessSpawner {
     let preview = if websocket::validate_utf8(tail) { tail.to_string() } else { "Binary output in artifact" }
     Ok(c::obj([("exit_code",c::num(code.to_int64())),("path",c::str(log)),("tail",c::str(preview)),("outcome",c::str(outcome))]))
   }}
+}
+
+fn capture(w : World,child : proc::Child,log : String,secrets : Array[String],timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
+  let file = fs::open_append(w,log)?
+  let result = drain_output(w,child,file,secrets,timeout,stop)
+  fs::close(w,file)?
+  result
+}
+
+fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[String],timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
+  let start = clock_monotonic_us()
+  let mut pending = ""
+  let mut eof = false
+  while true {
+    if stop.cancelled() || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
+      let status = proc::child_terminate(w,child,2000)?
+      return Ok((status.shell_code(),if stop.cancelled() { "Cancelled" } else { "TimedOut" }))
+    }
+    if !eof {
+      match proc::child_read_stdout_timeout(w,child,65536,20)? {
+        Data(b) => {
+          let (safe,rest) = c::redact_chunk(pending+b.to_string(),secrets,false)
+          pending=rest
+          fs::write_str(w,file,safe)?
+          continue
+        }
+        Timeout => ()
+        Eof => eof=true
+      }
+    }
+    if proc::child_wait_timeout(w,child,if eof { 20 } else { 0 })? is Some(status) {
+      fs::write_str(w,file,pending)?
+      return Ok((status.shell_code(),"Succeeded"))
+    }
+  }
+  Err("child unavailable")
 }

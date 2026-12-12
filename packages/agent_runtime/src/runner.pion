@@ -39,6 +39,8 @@ pub struct Runner {
   mut summary_range : Option[(Int,Int)]
   mut step_execution : json::Json
   mut active_usage : json::Json
+  mut approvals : json::Json
+  mut grants : json::Json
   mut waiting : json::Json
   mut cancelling : json::Json
 }
@@ -130,7 +132,8 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
     let id = r.ports.ids.next()
     let mut inv = c::obj([("invocation_id",c::str(id)),("provider_id",c::str(c::text(call,"id",id))),
       ("tool",c::str(c::text(args,"tool","invalid"))),("arguments",c::field(args,"arguments")),("action",c::str(c::text(args,"action")))])
-    if c::text(call,"name")!="call" { inv=c::put(inv,"error",c::str("Only call is supported")) }
+    if c::enabled(call,"blocked") { inv=c::put(inv,"error",c::str("Tool arguments contain a configured credential")) }
+    else if c::text(call,"name")!="call" { inv=c::put(inv,"error",c::str("Only call is supported")) }
     else {
       match c::parse_call(args) {
         Err(e) => inv=c::put(inv,"error",c::str(e))
@@ -217,6 +220,8 @@ pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
     settle_controls(self,now)?
     let s = self.log.state
     if !s.active_step.is_null() || s.active_turn.is_null() { return Ok(()) }
+    // A wait=0 cannot let a turn end while an approval is outstanding.
+    if c::keys(self.approvals).length()>0 { return Ok(()) }
     if c::enabled(s.active_turn,"cancel_requested") && self.live.length()>0 { return Ok(()) }
     // The recovered catalog is still provisional. Accept inputs but never
     // consume them or announce removals before discovery has settled.

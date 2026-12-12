@@ -96,10 +96,19 @@ fn load_registry(w : World,options : json::Json,stop : m::Cancellation) -> (tool
   let r = tools::registry(policy(options))
   let errors : Array[String] = []
   if c::enabled(r.policy,"text_only") { return (r,errors) }
-  for server in c::items(options,"mcp_servers") {
+  for raw in c::items(options,"mcp_servers") {
+    let server = if c::enabled(options,"standalone") { raw } else { c::remove_keys(raw,["standalone","command","args"]) }
     if stop.cancelled() { break }
     match tools::discover(w,server,stop) {
-      Ok((active,tools_list)) => tools::mount(r,active,tools_list)
+      Ok((active,tools_list)) => {
+        let secrets : Array[String] = []
+        for value in c::items(c::field(options,"protection"),"secrets") {
+          if value.as_str() is Some(v) && v!="" { secrets.push(v) }
+        }
+        let safe : Array[json::Json] = []
+        for spec in tools_list { safe.push(c::redact_json(spec,secrets)) }
+        tools::mount(r,active,safe)
+      }
       Err(e) => errors.push(e)
     }
   }
@@ -130,7 +139,7 @@ fn cancel_discovery(w : World,active : Map[String,m::Cancellation]) -> Unit {
 fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mail,active : Map[String,m::Cancellation]) -> Result[Unit,String] {
   match mail {
     Host(line) => {
-      let req = match c::parse_request(line) {
+      let req = match c::parse_request(line,c::enabled(r.options,"standalone") || c::text(r.options,"approval_policy")=="ask") {
         Ok(req) => req
         Err(e) => { r.ports.send(c::response(c::field(c::decode(line).unwrap_or(c::obj()),"id"),Err(e))); return Ok(()) }
       }
@@ -232,7 +241,7 @@ pub fn Runner::fault(self : Runner,stage : String,message : String) -> Result[Bo
 }
 
 /// All external producers enqueue messages. Only this loop touches the log.
-pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Mail],send : (json::Json) -> Unit,once : Bool) -> Unit {
+pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Mail],send : (json::Json) -> Unit,once : Bool,initial : m::Cancellation = m::cancellation()) -> Unit {
   let active : Map[String,m::Cancellation] = Map::new()
   let ports = real_ports(w,s,mailbox,active,send)
   let mut opened : Option[Runner] = None
@@ -245,7 +254,7 @@ pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Ma
     if req.method!="open" { send(c::response(req.id,Err("open a session first"))); if once || req.method=="shutdown" { return }; continue }
     let (registry,errors) = if c::enabled(req.params,"recover_only") {
       (tools::registry(policy(req.params)),[])
-    } else { load_registry(w,req.params,m::cancellation()) }
+    } else { load_registry(w,req.params,initial) }
     match open_session(ports,req.params,registry) {
       Err(e) => { send(c::response(req.id,Err(e))); if once { return } }
       Ok(r) => {

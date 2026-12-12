@@ -1,0 +1,20 @@
+[package]
+name = "agent_shell"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+agent_model = { path = "../agent_model" }
+agent_runtime = { path = "../agent_runtime" }
+agent_store = { path = "../agent_store" }
+agent_tools = { path = "../agent_tools" }
+json = { workspace = true }
+toml = { workspace = true }
+websocket = { workspace = true }
+fs = { std = true }
+ioerr = { std = true }
+proc = { std = true }
+os = { std = true }
+net = { std = true }
+dial = { std = true }

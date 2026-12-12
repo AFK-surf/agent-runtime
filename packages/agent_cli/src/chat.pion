@@ -1,0 +1,145 @@
+import "agent_core" as c
+import "agent_shell" as shell
+import "json"
+import "os"
+import "net"
+
+struct Renderer {
+  raw : Bool
+  mut text_id : String
+}
+
+fn render(w : World,chat : Renderer,value : json::Json) -> Unit {
+  let raw = chat.raw
+  if raw { output(w,value) }
+  match c::text(value,"event") {
+    "turn_ended" => if !raw && c::text(value,"outcome")!="completed" { note(w,c::text(value,"outcome")+" "+c::text(value,"message")) }
+    "live" => if !raw {
+      let live = c::field(value,"live")
+      let id = c::text(live,"id")
+      match c::text(live,"kind") {
+        "start" => {
+          if c::text(live,"step")=="text" { chat.text_id=id }
+          if c::text(live,"step")=="tool" { note(w,"• "+c::text(live,"tool")) }
+        }
+        "delta" => if id==chat.text_id { let _ = os::stdout_write_str(w,c::text(live,"text")) }
+        "end" => if id==chat.text_id { out(w,""); chat.text_id="" }
+        _ => ()
+      }
+    }
+    "approval_required" => note(w,c::text(value,"tool")+" "+c::text(value,"arguments_summary")+"\nAllow? [y] once, [s] session, [N] deny, /cancel")
+    "fault" => note(w,c::text(value,"message"))
+    "tools_lost" => if !raw { note(w,c::text(value,"why")) }
+    _ => ()
+  }
+}
+
+fn sessions(w : World,chat : shell::ShellClient,show : Bool) -> Result[String,String] {
+  let limit = c::count(chat.args,"limit",if show { 50L } else { 1L })
+  let rows = chat.list(w,limit)?
+  if show {
+    if c::enabled(chat.args,"json") { output(w,c::arr(rows)) }
+    else {
+      for row in rows {
+        out(w,c::text(row,"id")+"  "+c::text(row,"provider")+"/"+c::text(row,"model")+"  "+
+          (if c::enabled(row,"running") { "* " } else { "" })+c::text(row,"title").replace("\n"," "))
+      }
+    }
+  }
+  Ok(if rows.length()==0 { "" } else { c::text(rows[0],"id") })
+}
+
+fn open_chat(w : World,chat : shell::ShellClient,id : String) -> Result[Unit,String] {
+  chat.open_or_attach(w,id)?
+  if !c::enabled(chat.args,"json") { note(w,"Session "+chat.session) }
+  Ok(())
+}
+
+fn answer(w : World,chat : shell::ShellClient,line : String) -> Result[Unit,String] {
+  if line=="/cancel" { chat.cancel(w)?; return Ok(()) }
+  let decision = match line {
+    "y" => "allow_once"
+    "allow_once" => "allow_once"
+    "s" => "allow_session"
+    "allow_session" => "allow_session"
+    _ => "deny"
+  }
+  chat.approve_tool(w,c::text(chat.approvals[0],"approval_id"),decision)
+}
+
+fn wait_turn(w : World,chat : shell::ShellClient,interactive : Bool) -> Result[Unit,String] {
+  let tty = os::isatty(w,0)
+  let p = net::poller_new(w)?
+  let watch = tty && net::poller_add(w,p,0,net::EV_READ)
+  let result = consume(w,chat,p,watch,interactive)
+  net::poller_close(w,p)
+  result
+}
+
+fn consume(w : World,chat : shell::ShellClient,p : net::Poller,watch : Bool,interactive : Bool) -> Result[Unit,String] {
+  while chat.busy {
+    let pending = chat.approvals.length()>0
+    if (pending || (watch && interactive)) && (!watch || net::poller_wait(w,p,0)>0) {
+      let line = io_read_line(w).unwrap_or("").trim()
+      if pending { answer(w,chat,line)? }
+      else if line=="/cancel" { chat.cancel(w)? }
+      else if line!="" { chat.prompt(w,line)? }
+    }
+    if chat.busy { let _ = chat.pump(w,if watch { 60 } else { -1 })? }
+  }
+  Ok(())
+}
+
+fn repl(w : World,chat : shell::ShellClient) -> Result[Unit,String] {
+  while true {
+    wait_turn(w,chat,true)?
+    if os::isatty(w,0) { let _ = os::stderr_write_str(w,"> ") }
+    let line = match io_read_line(w) { Some(s) => s.trim(); None => break }
+    if line=="/quit" { break }
+    if line=="" { continue }
+    if line=="/sessions" { let _ = sessions(w,chat,true)?; continue }
+    if line.starts_with("/resume ") {
+      open_chat(w,chat,line.slice(8,line.length()).trim())?
+      continue
+    }
+    if line=="/cancel" { chat.cancel(w)?; continue }
+    if line=="/compact" { chat.compact(w)?; continue }
+    if line=="/model" {
+      let status = chat.request(w,"status",c::obj())?
+      out(w,c::text(c::field(status,"binding"),"model"))
+      continue
+    }
+    if line.starts_with("/model ") {
+      chat.set_model(w,line.slice(7,line.length()).trim())?
+      continue
+    }
+    chat.prompt(w,line)?
+  }
+  Ok(())
+}
+
+fn run_client(w : World,chat : shell::ShellClient,cmd : String) -> Result[Unit,String] {
+  if cmd=="sessions" { let _ = sessions(w,chat,true)?; return Ok(()) }
+  if cmd=="daemon" {
+    let stop = c::text(chat.args,"action")=="stop"
+    let reply = chat.request(w,if stop { "daemon_stop" } else { "daemon_ping" },c::obj())?
+    if stop {
+      chat.client.wait_closed(w,30000)?
+      out(w,"daemon stopped")
+    } else { output(w,reply) }
+    return Ok(())
+  }
+  let mut id = c::text(chat.args,"session_id")
+  if c::enabled(chat.args,"continue") || (cmd=="resume" && id=="") {
+    id=sessions(w,chat,false)?
+    if id=="" { return Err("no previous sessions") }
+  }
+  open_chat(w,chat,id)?
+  let text = c::text(chat.args,"prompt")
+  if text=="" { return repl(w,chat) }
+  if chat.busy { return Err("session busy; use mar resume to attach") }
+  chat.prompt(w,text)?
+  wait_turn(w,chat,false)?
+  if chat.failed { return Err("turn did not complete") }
+  Ok(())
+}

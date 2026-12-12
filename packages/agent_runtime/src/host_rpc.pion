@@ -46,15 +46,17 @@ pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegi
   if resume==(log.seq==0L) { log.close(); return Err("session identity mismatch") }
   let runner = Runner::{ports:ports,log:log,root:root,artifacts:c::text(params,"tmp_dir",root+"/"+id+"/artifacts"),
     registry:registry,catalog_revision:0L,cold_catalog_due:None,summary_range:None,execution:execution,options:if cold { c::remove_keys(params,["execution"]) } else { params },compact:"",background:false,seq:0L,recovered:json::Json::Null,
-    due:None,closing:false,shutdown_at:None,live:[],block_id:"",block_kind:"",step_execution:json::Json::Null,active_usage:c::obj(),waiting:c::obj(),cancelling:c::obj()}
+    due:None,closing:false,shutdown_at:None,live:[],block_id:"",block_kind:"",step_execution:json::Json::Null,active_usage:c::obj(),approvals:c::obj(),grants:c::obj(),waiting:c::obj(),cancelling:c::obj()}
   if resume {
     match cold_recovery(runner) {
       Ok(recovered) => runner.recovered=recovered
       Err(e) => { log.close(); return Err(e) }
     }
-    if !cold && !log.state.selection.eq(selection) {
+    let refresh = c::enabled(params,"standalone") && c::text(params,"system_prompt")!=log.state.system_prompt
+    if !cold && (!log.state.selection.eq(selection) || refresh) {
       let updated = c::obj([("selection",selection),("updated_at_ms",c::num(ports.clock.now())),("reason",c::str("model_change"))])
-      if log.commit([c::SessionEvent::ConfigUpdated(updated)]) is Err(e) { log.close(); return Err(e) }
+      let data = if refresh { c::put(updated,"system_prompt",c::field(params,"system_prompt")) } else { updated }
+      if log.commit([c::SessionEvent::ConfigUpdated(data)]) is Err(e) { log.close(); return Err(e) }
     }
   } else {
     let created = c::obj([("session_id",c::str(id)),("created_at_ms",c::num(ports.clock.now())),("selection",selection),
@@ -65,7 +67,13 @@ pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegi
   Ok(runner)
 }
 
-pub fn Runner::status(self : Runner) -> json::Json { c::status(self.log.state,self.recovered,self.seq) }
+pub fn Runner::status(self : Runner) -> json::Json {
+  let status = c::status(self.log.state,self.recovered,self.seq)
+  if c::keys(self.approvals).length()==0 { return status }
+  let pending : Array[json::Json] = []
+  for id in c::keys(self.approvals) { pending.push(approval_info(self,find_pending(self.log.state,id))) }
+  c::put(status,"pending_approvals",c::arr(pending))
+}
 
 fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,String] {
   if r.execution.is_null() { return Err("retune required after recovery") }
@@ -78,6 +86,13 @@ fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,St
     if !r.log.state.active_turn.is_null() { return Err("turn already running") }
     if !c::includes(["handoff","compaction"],c::text(params,"strategy","compaction")) { return Err("invalid context strategy") }
   } else {
+    if c::enabled(r.options,"standalone") {
+      for secret in c::items(c::field(r.options,"protection"),"secrets") {
+        if secret.as_str() is Some(v) && v!="" && c::text(params,"text").contains(v) {
+          return Err("input contains a configured credential")
+        }
+      }
+    }
     match c::admit(r.log.state,params,steer)? {
       Duplicate => {
         if !steer && r.log.state.active_turn.is_null() {
@@ -111,6 +126,7 @@ fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,St
 }
 
 pub fn Runner::retune(self : Runner,params : json::Json,registry : tools::ToolRegistry) -> Result[json::Json,String] {
+  if c::keys(self.approvals).length()>0 { return Err("resolve pending approvals before retuning") }
   let options = self.options.merge_object(params)?
   let execution = c::field(params,"execution")
   let config = if options.get("context").is_none() && options.get("context_cap").is_none() { self.log.state.context_config } else { context_config(options) }
@@ -126,6 +142,9 @@ pub fn Runner::retune(self : Runner,params : json::Json,registry : tools::ToolRe
   let update = c::obj([("selection",selection),("system_prompt",c::str(c::text(options,"system_prompt",self.log.state.system_prompt))),
     ("context_config",config),("reason",c::str(reason)),("updated_at_ms",c::num(self.ports.clock.now()))])
   self.log.commit([c::SessionEvent::ConfigUpdated(update)])?
+  if c::text(self.options,"approval_policy")!=c::text(options,"approval_policy") || !registry.policy.eq(self.registry.policy) || !c::field(options,"mcp_servers").eq(c::field(self.options,"mcp_servers")) {
+    self.grants=c::obj()
+  }
   self.execution=execution
   self.options=options
   self.registry=registry
@@ -137,6 +156,7 @@ pub fn Runner::rpc(self : Runner,req : c::Request) -> Result[json::Json,String] 
   let s = self.log.state
   match req.method {
     "status" => Ok(self.status())
+    "approve_tool" => approve(self,params)
     "prompt" => begin(self,params,req.method)
     "steer" => begin(self,params,req.method)
     "compact" => begin(self,params,req.method)

@@ -1,0 +1,160 @@
+import "agent_core" as c
+import "fs"
+import "agent_store" as store
+
+fn config_case(w : World,dir : String) -> Result[Unit,String] {
+  let raw = "default_provider='fixture'\napproval_policy='read_only'\ncontext_window=5000\nmax_output_tokens=500\n"+
+  "[providers.fixture]\nprotocol='openai_chat'\nbase_url='http://127.0.0.1'\ndefault_model='local'\nheaders={X='test'}\n"+
+  "[mcp.editor]\ntransport='stdio'\ncommand='editor'\nargs=['serve']\nenv={EDITOR_MODE='test'}\nenv_passthrough=['PATH']\ntimeout_ms=20000\n"
+  fs::write_file(w,dir+"/config.toml",raw.to_bytes())?
+  let cfg = config(w,dir)?
+  save_config(w,dir,cfg)?
+  let again = config(w,dir)?
+  let servers = c::items(c::obj([("servers",mcp_servers(w,again)?)]),"servers")
+  let env = c::field(servers[0],"env")
+  if c::text(env,"EDITOR_MODE")!="test" || c::text(env,"PATH")!=env_get(w,"PATH").unwrap_or("") ||
+  c::count(servers[0],"timeout_ms")!=20000L { return Err("stdio env or timeout") }
+  store_auth(w,dir,"fixture","api_key","fixture-value")?
+  let path = dir+"/credentials.json"
+  if fs::stat(w,path)?.mode!=384 { return Err("expected mode 0600") }
+  let exec = provider(w,again,"fixture","",credentials(w,dir)?)?
+  if c::text(exec,"protocol")!="openai_chat_completions" || c::text(c::field(exec,"auth"),"value")!="fixture-value" ||
+  c::text(c::field(exec,"headers"),"X")!="test" || c::encode(c::selection(exec)?).contains("fixture-value") { return Err("invalid provider") }
+  fs::set_permissions(w,path,420)?
+  if credentials(w,dir).is_ok() || store_auth(w,dir,"new","api_key","x").is_ok() { return Err("accepted overbroad file") }
+  fs::set_permissions(w,path,384)?
+  store_auth(w,dir,"fixture","remove","")?
+  if c::keys(credentials(w,dir)?).length()!=0 { return Err("remove failed") }
+  fs::remove_file(w,path)?
+  fs::symlink(w,dir+"/config.toml",path)?
+  if credentials(w,dir).is_ok() { return Err("accepted symlink") }
+  Ok(())
+}
+
+test "isolated_config_auth_round_trip" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-test-*") {
+    Ok(dir) => {
+      let result = config_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(_) => debug_assert(false,"temp directory")
+  }
+}
+
+fn instruction_case(w : World,dir : String) -> Result[Unit,String] {
+  let repo = dir+"/repo"
+  let child = repo+"/src"
+  fs::create_dir_all(w,child)?
+  fs::create_dir_all(w,repo+"/.git")?
+  fs::write_file(w,dir+"/AGENTS.md","outside".to_bytes())?
+  fs::write_file(w,repo+"/AGENTS.md","parent rules".to_bytes())?
+  fs::write_file(w,child+"/CLAUDE.md","child rules".to_bytes())?
+  let prompt = instructions(w,child)?
+  if prompt.contains("outside") || prompt.index_of("parent rules")<0 || prompt.index_of("child rules")<=prompt.index_of("parent rules") {
+    return Err("incorrect instruction order or boundary")
+  }
+  fs::symlink(w,dir+"/AGENTS.md",child+"/AGENTS.md")?
+  fs::symlink(w,"AGENTS.md",repo+"/CLAUDE.md")?
+  if instructions(w,child)?!=prompt { return Err("duplicate or escaped instructions") }
+  fs::remove_file(w,repo+"/CLAUDE.md")?
+  fs::symlink(w,"missing",repo+"/CLAUDE.md")?
+  if instructions(w,child)?!=prompt { return Err("broken link") }
+  fs::remove_file(w,repo+"/CLAUDE.md")?
+  fs::write_file(w,repo+"/rules","linked instructions".to_bytes())?
+  fs::symlink(w,"rules",repo+"/CLAUDE.md")?
+  if !instructions(w,child)?.contains("linked instructions") { return Err("missing in-repo target") }
+  Ok(())
+}
+
+test "instructions_stop_at_repository_and_reject_links" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-test-*") {
+    Ok(dir) => {
+      let result = instruction_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(_) => debug_assert(false,"temp directory")
+  }
+}
+
+fn loose_case(w : World,dir : String) -> Result[Unit,String] {
+  let root = fs::canonicalize(w,dir)?
+  let home = root+"/home"
+  let child = home+"/src"
+  fs::create_dir_all(w,child)?
+  fs::symlink(w,home,root+"/alias")?
+  fs::write_file(w,root+"/AGENTS.md","outside".to_bytes())?
+  fs::symlink(w,root+"/AGENTS.md",home+"/CLAUDE.md")?
+  fs::write_file(w,home+"/AGENTS.md","home rules".to_bytes())?
+  fs::write_file(w,child+"/CLAUDE.md","local rules".to_bytes())?
+  let bad = Bytes::new(1)
+  bad[0]=(255).to_byte()
+  fs::write_file(w,child+"/AGENTS.md",bad)?
+  let prompt = instruction_files(w,child,root+"/alias")?
+  if prompt.contains("outside") || !prompt.contains("home rules") || !prompt.contains("local rules") { return Err("home boundary or UTF-8") }
+  fs::write_file(w,child+"/AGENTS.md",Bytes::new(1048576))?
+  if instruction_files(w,child,home)?!=prompt { return Err("oversized section consumed budget") }
+  fs::remove_file(w,child+"/AGENTS.md")?
+  fs::symlink(w,home+"/AGENTS.md",child+"/AGENTS.md")?
+  fs::create_dir_all(w,root+"/hom")?
+  for other in ["",root+"/alias/missing","/",root+"/hom"] {
+    let local = instruction_files(w,child,other)?
+    if !local.contains("local rules") || local.contains("outside") || local.contains("home rules") { return Err("local boundary") }
+  }
+  Ok(())
+}
+
+test "instructions_outside_git_skip_invalid_sections_and_bound_links" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-rules-*") {
+    Ok(dir) => {
+      let result = loose_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(_) => debug_assert(false,"temp directory")
+  }
+}
+
+fn archived_case(w : World,root : String) -> Result[Unit,String] {
+  let id = "00000000000000000000000000"
+  let dir = root+"/sessions"
+  fs::create_dir_all(w,dir+"/00000000000000000000000001/segments")?
+  let log = store::open_store(store::disk(w),dir,id)?
+  let created = c::SessionEvent::SessionCreated(c::obj([("session_id",c::str(id)),("created_at_ms",c::num(1L)),
+    ("selection",c::obj()),("workspace",c::str(".")),("system_prompt",c::str("test")),
+    ("context_config",c::obj()),("initial_tools",c::obj())]))
+  let input = c::SessionEvent::InputAppended(c::obj([("input",c::obj([("content",c::str("archived")),("input_id",c::num(1L))]))]))
+  log.commit([created,input])?
+  let path = log.path
+  log.close()
+  store::compress_segment(store::disk(w),path,id)?
+  let broken = dir+"/00000000000000000000000002/segments"
+  fs::create_dir_all(w,broken)?
+  // Sort the unreadable session first even on equal timestamps.
+  fs::write_file(w,broken+"/broken.jsonl.zst","bad".to_bytes())?
+  let rows = c::items(list_sessions(w,root,[],1L)?,"sessions")
+  if rows.length()!=1 || c::text(rows[0],"title")!="archived" || c::count(rows[0],"updated_at")!=fs::stat(w,path+".zst")?.mtime_ms {
+    return Err("missing sealed session")
+  }
+  Ok(())
+}
+
+test "list_sessions_sealed_only_and_empty_directory" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-archive-*") {
+    Ok(dir) => {
+      let result = archived_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(_) => debug_assert(false,"temp directory")
+  }
+}
+
+test "daemon_handshake_checks_protocol_and_release" {
+  let info = c::obj([("version",c::str(VERSION)),("protocol",c::str(PROTOCOL))])
+  debug_assert(compatible(c::response(c::num(0L),Ok(info))),"matching daemon")
+  for key in ["version","protocol"] {
+    debug_assert(!compatible(c::response(c::num(0L),Ok(c::put(info,key,c::str("incompatible"))))),"reject mismatched daemon")
+  }
+}

@@ -1,0 +1,52 @@
+import "json"
+
+pub fn redact(value : String,secrets : Array[String]) -> String {
+  let mut safe = value
+  for secret in secrets { if secret!="" { safe=safe.replace(secret,"[redacted]") } }
+  safe
+}
+
+// Only visit the JSON tree when a credential occurs in its wire encoding.
+// Never replace JSON syntax, numeric IDs or envelope keys by textual match.
+pub fn redact_json(value : json::Json,secrets : Array[String]) -> json::Json {
+  if secrets.length()==0 { return value }
+  let raw = encode(value)
+  for secret in secrets {
+    if secret=="" { continue }
+    let encoded = encode(str(secret))
+    if raw.contains(encoded.slice(1,encoded.length()-1)) { return clean_values(value,secrets) }
+  }
+  return value
+}
+
+fn clean_values(value : json::Json,secrets : Array[String]) -> json::Json {
+  if value.as_str() is Some(s) { return str(redact(s,secrets)) }
+  if value.as_array() is Some(values) {
+    let out : Array[json::Json] = []
+    for v in values { out.push(clean_values(v,secrets)) }
+    return arr(out)
+  }
+  if value.as_obj().is_some() {
+    let mut out = obj()
+    for key in keys(value) { out=put(out,key,clean_values(field(value,key),secrets)) }
+    return out
+  }
+  value
+}
+
+// Keep a suffix that could begin a credential spanning two stream chunks.
+pub fn redact_chunk(data : String,secrets : Array[String],final : Bool) -> (String,String) {
+  let safe = redact(data,secrets)
+  let mut held = 0
+  if !final {
+    for secret in secrets {
+      let mut n = safe.length().min(secret.length()-1)
+      while n>held {
+        if safe.ends_with(secret.slice(0,n)) { held=n; break }
+        n-=1
+      }
+    }
+  }
+  let cut = safe.length()-held
+  (safe.slice(0,cut),safe.slice(cut,safe.length()))
+}

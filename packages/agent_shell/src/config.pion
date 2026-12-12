@@ -1,0 +1,231 @@
+import "agent_core" as c
+import "agent_tools" as tools
+import "fs"
+import "ioerr"
+import "os"
+import "json"
+import "toml"
+import "websocket"
+
+pub let VERSION : String = pkg_version()
+
+pub fn home(w : World) -> Result[String,String] {
+  let raw = match env_get(w,"MAR_HOME") { Some(v) => v; None => os::home_dir(w)?+"/.mar" }
+  if raw=="" { return Err("empty MAR_HOME") }
+  let present = fs::try_exists(w,raw)?
+  fs::create_dir_all(w,raw)?
+  if !(fs::lstat(w,raw)?.kind is fs::FileKind::Dir) { return Err("MAR_HOME must be a private directory") }
+  let root = fs::canonicalize(w,raw)?
+  if root=="/" || root==os::home_dir(w)? || root==fs::temp_dir(w) { return Err("use a dedicated MAR_HOME") }
+  if !present { fs::set_permissions(w,root,448)? }
+  if (fs::stat(w,root)?.mode & 63)!=0 { return Err("use a private MAR_HOME directory (chmod 700)") }
+  Ok(root)
+}
+
+fn exists(w : World,path : String) -> Result[Bool,String] {
+  match fs::lstat(w,path) {
+    Ok(info) => {
+      if !(info.kind is fs::FileKind::File) { return Err("expected a regular file, not a link") }
+      Ok(true)
+    }
+    Err(e) => if e.kind is ioerr::ErrorKind::NotFound { Ok(false) } else { Err("cannot inspect file") }
+  }
+}
+
+fn bounded(w : World,f : fs::File) -> Result[String,String] {
+  if !(fs::file_metadata(w,f)?.kind is fs::FileKind::File) { return Err("regular file required") }
+  let data = StringBuilder::new()
+  while data.length()<1048577 {
+    match fs::read(w,f,1048577-data.length())? {
+      Eof => break
+      Data(bytes) => data.write_bytes(bytes)
+    }
+  }
+  let b = data.take_bytes()
+  if b.length()>1048576 || !websocket::validate_utf8(b) { return Err("expected UTF-8 up to 1 MiB") }
+  Ok(b.to_string())
+}
+
+fn read_text(w : World,path : String) -> Result[String,String] {
+  if !exists(w,path)? { return Ok("") }
+  let f = fs::open_read_nofollow(w,path)?
+  let result = bounded(w,f)
+  fs::close(w,f)?
+  result
+}
+
+fn parent(path : String) -> String {
+  let mut i = path.length()
+  while i>1 && path.code_unit_at(i-1)!=47 { i-=1 }
+  if i<=1 { "/" } else { path.slice(0,i-1) }
+}
+
+pub fn instructions(w : World,cwd : String) -> Result[String,String] {
+  instruction_files(w,fs::canonicalize(w,cwd)?,os::home_dir(w).unwrap_or(""))
+}
+
+fn instruction_files(w : World,cwd : String,home_dir : String) -> Result[String,String] {
+  let mut dir = cwd
+  let dirs = [cwd]
+  while dir!="/" && !fs::lstat(w,dir+"/.git").is_ok() {
+    dir=parent(dir)
+    dirs.push(dir)
+  }
+  if dir=="/" && cwd!="/" {
+    let home = if home_dir=="" { "" } else { fs::canonicalize(w,home_dir).unwrap_or("") }
+    dir=if home!="" && (cwd==home || cwd.starts_with(home+"/")) { home } else { cwd }
+  }
+  let boundary = if dir=="/" { "/" } else { dir+"/" }
+  dirs.reverse()
+  let sections : Array[String] = []
+  let seen : Array[String] = []
+  let mut total = 0
+  for base in dirs {
+    if base!=dir && !base.starts_with(boundary) { continue }
+    for name in ["AGENTS.md","CLAUDE.md"] {
+      let target = match fs::canonicalize(w,fs::join(base,name)) { Ok(path) => path; Err(_) => continue }
+      if !target.starts_with(boundary) || c::includes(seen,target) { continue }
+      if !(fs::lstat(w,target) is Ok(info) && info.kind is fs::FileKind::File) { continue }
+      let content = match read_text(w,target) { Ok(v) => v; Err(_) => continue }
+      seen.push(target)
+      if content=="" { continue }
+      let section = "\n\n"+name+" ("+base+")\n"+content
+      if total+section.length()>1048576 { continue }
+      total+=section.length()
+      sections.push(section)
+    }
+  }
+  Ok(sections.join(""))
+}
+
+fn from_toml(value : toml::TomlValue) -> Result[json::Json,String] {
+  match value {
+    Str(s) => Ok(c::str(s))
+    Int(n) => Ok(c::num(n))
+    Bool(b) => Ok(c::flag(b))
+    Array(items) => {
+      let out : Array[json::Json] = []
+      for item in items { out.push(from_toml(item)?) }
+      Ok(c::arr(out))
+    }
+    Table(values) => {
+      let mut out = c::obj()
+      for entry in values { let (key,v) = entry; out=c::put(out,key,from_toml(v)?) }
+      Ok(out)
+    }
+    _ => Err("unsupported config value")
+  }
+}
+
+fn to_toml(value : json::Json) -> toml::TomlValue {
+  if value.as_i64() is Some(n) { return toml::TomlValue::Int(n) }
+  if value.as_bool() is Some(b) { return toml::TomlValue::Bool(b) }
+  if value.as_str() is Some(s) { return toml::TomlValue::Str(s) }
+  if value.as_array() is Some(items) {
+    let out : Array[toml::TomlValue] = []
+    for item in items { out.push(to_toml(item)) }
+    return toml::TomlValue::Array(out)
+  }
+  let out : Array[(String,toml::TomlValue)] = []
+  for key in c::keys(value) { out.push((key,to_toml(c::field(value,key)))) }
+  toml::TomlValue::Table(out)
+}
+
+pub fn check_policy(policy : String) -> Result[Unit,String] {
+  if !c::includes(["auto","ask","read_only"],policy) { return Err("expected auto, ask or read_only") }
+  Ok(())
+}
+
+fn validate(config : json::Json) -> Result[Unit,String] {
+  check_policy(c::text(config,"approval_policy","ask"))?
+  for name in ["context_window","max_output_tokens"] {
+    if config.get(name).is_some() && c::count(config,name)<=0L { return Err("invalid "+name) }
+  }
+  for name in ["default_model","default_provider","approval_policy"] {
+    if config.get(name).is_some() && c::text(config,name)=="" { return Err("invalid "+name) }
+  }
+  for table in ["providers","mcp"] {
+    if config.get(table).is_some() && c::field(config,table).as_obj().is_none() { return Err("expected table") }
+    for key in c::keys(c::field(config,table)) {
+      let entry = c::field(c::field(config,table),key)
+      if entry.as_obj().is_none() || !valid_name(key) { return Err("invalid provider or MCP name") }
+      if entry.get("auth").is_some() || entry.get("subscription").is_some() || entry.get("api_key").is_some() {
+        return Err("use mar auth for API keys or a Codex key file")
+      }
+    }
+  }
+  Ok(())
+}
+
+pub fn config(w : World,root : String) -> Result[json::Json,String] {
+  let raw = read_text(w,root+"/config.toml")?
+  let parsed = match toml::parse(raw) {
+    Ok(v) => from_toml(v)?
+    Err(e) => return Err("invalid config.toml at line "+e.line.to_string())
+  }
+  validate(parsed)?
+  Ok(parsed)
+}
+
+pub fn save_config(w : World,root : String,value : json::Json) -> Result[Unit,String] {
+  validate(value)?
+  let raw = match toml::stringify(to_toml(value)) { Ok(v) => v; Err(_) => return Err("invalid config") }
+  if raw.length()>1048576 { return Err("config too large") }
+  fs::write_atomic(w,root+"/config.toml",raw.to_bytes())?
+  Ok(())
+}
+
+pub fn valid_name(key : String) -> Bool {
+  for i in 0..key.length() {
+    let b = key.code_unit_at(i)
+    if !(b==45 || b==95 || (b>=48 && b<=57) || (b>=65 && b<=90) || (b>=97 && b<=122)) { return false }
+  }
+  key!=""
+}
+
+pub fn credentials(w : World,root : String) -> Result[json::Json,String] {
+  let file = root+"/credentials.json"
+  if !exists(w,file)? { return Ok(c::obj()) }
+  let raw = match tools::files(w).open_read_nofollow(file) {
+    Ok(v) => v
+    Err(_) => return Err("credentials.json must be a regular 0600 file (chmod 600 credentials.json)")
+  }
+  if c::decode(raw) is Ok(v) && v.as_obj().is_some() { return Ok(v) }
+  Err("invalid credentials.json")
+}
+
+pub fn store_auth(w : World,root : String,name : String,kind : String,value : String) -> Result[Unit,String] {
+  if !valid_name(name) { return Err("invalid provider name") }
+  let lock = fs::open_append(w,root+"/auth.lock")?
+  let result = edit_auth(w,root,name,kind,value,lock)
+  fs::close(w,lock)?
+  result
+}
+
+fn edit_auth(w : World,root : String,name : String,kind : String,value : String,lock : fs::File) -> Result[Unit,String] {
+  fs::lock(w,lock)?
+  let current = credentials(w,root)?
+  let mut next = c::remove_keys(current,[name])
+  if kind!="remove" {
+    if !c::includes(["key_file","api_key"],kind) || value=="" || value.contains("\n") || value.contains("\r") ||
+    value.starts_with("sk-ant-oat") || value.starts_with("Bearer ") { return Err("expected an API key or Codex key file") }
+    if kind=="key_file" {
+      if !value.starts_with("/") || (tools::files(w).open_read_nofollow(value)).is_err() {
+        return Err("Codex key_file requires an absolute path to a 0600 file")
+      }
+    }
+    next=c::put(next,name,c::obj([(kind,c::str(value))]))
+  }
+  let raw = c::encode(next)+"\n"
+  if raw.length()>65536 { return Err("credentials.json exceeds 64 KiB") }
+  let path = root+"/credentials.json"
+  // For a missing target atomic_create uses 0666 under the umask.
+  // Restrict the empty temporary before the first credential byte.
+  let temp = fs::atomic_create(w,path)?
+  if fs::set_permissions(w,temp.temp_path,384).is_err() || fs::write_str(w,temp.file,raw).is_err() {
+    let _ = fs::atomic_abort(w,temp)
+    return Err("cannot write private credentials")
+  }
+  fs::atomic_commit(w,temp)?
+  Ok(())
+}

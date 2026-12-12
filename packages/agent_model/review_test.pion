@@ -83,6 +83,10 @@ test "hardening_rate_limit_not_overflow" {
 }
 
 test "hardening_sensitive_headers_only" {
+  for name in ["Password","X-Credential","Auth","PAT","pat_name","PAT-name","github_pat","X-PAT"] {
+    debug_assert(sensitive_header(name),name)
+  }
+  for name in ["path","pattern","compat","X-Path","X-Pattern"] { debug_assert(!sensitive_header(name),name) }
   let headers = c::obj([("anthropic-version",c::str("2023-06-01")),("X-Route",c::str("west")),
     ("PROXY-AUTHORIZATION",c::str("Bearer hidden-a")),("X-SecRet",c::str("hidden-b")),
     ("X-App-Token",c::str("hidden-c")),("Cookie",c::str("hidden-d")),("api-key",c::str("hidden-e")),

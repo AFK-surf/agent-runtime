@@ -6,7 +6,8 @@
 ## Package Boundaries & `#verify` Purity
 - `packages/agent_core`: **zero I/O, zero `World`, zero closures, zero `Float`/`Double` logic**. Use `Int64` milliseconds and token counts so the pure core remains compatible with Pion `#verify` and `pionc extract-lean`.
 - `packages/agent_store`, `packages/agent_model`, `packages/agent_tools`, `packages/agent_runtime`: library packages must never bind global ports, register process signals, or mutate process-wide environment. All external side effects sit behind the 6 testkit ports (`ModelPort`, `Clock`, `IdGen`, `FileSystem`, `StoreIo`, `ProcessSpawner`).
-- `packages/agent_cli`: thin binary host (`monoid-rpc`, `run`, `acp`, `inspect`).
+- `packages/agent_shell`: standalone configuration, private Unix IPC and reusable clients. Bind only the requested local socket. Leave process signals and environment ownership to the host.
+- `packages/agent_cli`: binary host for the stdio protocol, standalone terminal and daemon entry point. Install termination handlers only when serving the daemon.
 - Keep source files focused (<= 800 lines per file where practical).
 
 ## Dependencies & Toolchain

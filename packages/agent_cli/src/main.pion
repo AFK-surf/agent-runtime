@@ -66,14 +66,21 @@ fn inspect(w : World,argv : Array[String]) -> Result[Unit,String] {
 pub fn main(w : World) -> Int {
   let argv = world_args(w)
   let cmd = if argv.length()>1 { argv[1] } else { "" }
+  if cmd=="" && !(argv[0]=="mar" || argv[0].ends_with("/mar")) {
+    note(w,"usage: agent-runtime monoid-rpc | run | inspect DATA_DIR SESSION_ID | --version")
+    return 2
+  }
+  if cmd=="run" && argv.length()==2 { return rpc(w,true) }
   match cmd {
-    "--version" => { io_println(w,"agent-runtime "+VERSION+" (protocol=monoid-rpc/1)"); 0 }
+    "--version" => { io_println(w,(if argv[0]=="mar" || argv[0].ends_with("/mar") { "mar " } else { "agent-runtime " })+VERSION+" (protocol=monoid-rpc/1)"); 0 }
     "monoid-rpc" => rpc(w,false)
-    "run" => rpc(w,true)
     "inspect" => match inspect(w,argv) {
       Ok(_) => 0
       Err(e) => { let _ = os::stderr_write_str(w,e+"\n"); 1 }
     }
-    _ => { let _ = os::stderr_write_str(w,"usage: agent-runtime --version | monoid-rpc | run | inspect DATA_DIR SESSION_ID [before|after [ID]]\n"); 2 }
+    _ => match standalone(w,argv,cmd) {
+      Ok(_) => 0
+      Err(e) => { note(w,e); 1 }
+    }
   }
 }

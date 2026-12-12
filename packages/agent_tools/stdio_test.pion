@@ -1,0 +1,39 @@
+import "agent_core" as c
+import "agent_model" as m
+
+test "stdio_mcp_initialized_discovery_and_call" (w : World) {
+  let script =
+  #|import sys,json,os,time
+  #|assert os.environ["MCP_SETTING"]=="present"
+  #|ready=False
+  #|for line in sys.stdin:
+  #|    q=json.loads(line)
+  #|    method=q["method"]
+  #|    if method=="initialize":
+  #|        result={"protocolVersion":q["params"]["protocolVersion"]}
+  #|    elif method=="notifications/initialized":
+  #|        ready=True
+  #|        continue
+  #|    elif method=="tools/list" and ready:
+  #|        result={"tools":[{"name":"echo","description":"echo","inputSchema":{}}]}
+  #|    elif method=="tools/call" and ready:
+  #|        assert q["params"]["name"]=="echo"
+  #|        if q["params"]["arguments"]["message"]=="slow":
+  #|            time.sleep(0.25)
+  #|        result={"content":[{"type":"text","text":q["params"]["arguments"]["message"]}]}
+  #|    else:
+  #|        raise ValueError()
+  #|    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
+  let server = c::obj([("standalone",c::flag(true)),("env",c::obj([("MCP_SETTING",c::str("present"))])),("name",c::str("test")),("command",c::str("python3")),("args",c::arr([c::str("-c"),c::str(script)]))])
+  let registry = registry(c::obj())
+  match discover(w,server,m::cancellation()) {
+    Ok((active,tools)) => mount(registry,active,tools)
+    Err(e) => debug_assert(false,e)
+  }
+  let actual = c::field(registry.servers,"mcp.test.echo")
+  let answer = mcp_call(w,actual,c::obj([("message",c::str("fixture-reply"))]),m::cancellation())
+  let state = health()
+  let timeout = invoke_mcp(w,c::put(actual,"timeout_ms",c::num(10L)),c::obj([("message",c::str("slow"))]),m::cancellation(),state)
+  debug_assert(timeout is Err("MCP stdio timeout") && !state.disconnected,"call timeout is not a disconnect")
+  debug_assert(answer is Ok(reply) && c::encode(reply).contains("fixture-reply"),"stdio echo")
+}

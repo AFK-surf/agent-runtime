@@ -1,0 +1,152 @@
+import "agent_core" as c
+import "json"
+import "fs"
+
+// One reader owns the connection. The notification callback runs inline
+// after state updates and must not issue a nested request on the same fd.
+pub struct ShellClient {
+  pub client : DaemonClient
+  root : String
+  pub mut args : json::Json
+  mut serial : Int64
+  pub mut session : String
+  pub mut busy : Bool
+  pub mut failed : Bool
+  pub mut approvals : Array[json::Json]
+  notify : (json::Json) -> Unit
+}
+
+pub fn ShellClient::new(client : DaemonClient,root : String,args : json::Json,notify : (json::Json) -> Unit) -> ShellClient {
+  ShellClient::{client:client,root:root,args:args,serial:0L,session:"",busy:false,failed:false,approvals:[],notify:notify}
+}
+
+fn remove_approval(chat : ShellClient,id : String) -> Unit {
+  let remaining : Array[json::Json] = []
+  for info in chat.approvals { if c::text(info,"approval_id")!=id { remaining.push(info) } }
+  chat.approvals=remaining
+}
+
+fn event(chat : ShellClient,value : json::Json) -> Unit {
+  if c::text(value,"session_id")!=chat.session { return }
+  match c::text(value,"event") {
+    "turn_started" => { chat.busy=true; chat.failed=false }
+    "turn_ended" => { chat.busy=false; chat.approvals=[]; chat.failed=c::text(value,"outcome")!="completed" }
+    "fault" => if c::enabled(value,"fatal") { chat.busy=false; chat.failed=true; chat.approvals=[] }
+    "approval_required" => {
+      for info in chat.approvals { if c::text(info,"approval_id")==c::text(value,"approval_id") { return } }
+      chat.approvals.push(value)
+    }
+    "approval_resolved" => remove_approval(chat,c::text(value,"approval_id"))
+    _ => ()
+  }
+  chat.notify(value)
+}
+
+pub fn ShellClient::pump(chat : ShellClient,w : World,timeout_ms : Int = -1) -> Result[Bool,String] {
+  if chat.client.receive(w,timeout_ms)? is Some(value) {
+    if value.get("event").is_none() { return Err("unexpected response") }
+    event(chat,value)
+    return Ok(true)
+  }
+  Ok(false)
+}
+
+pub fn ShellClient::request(chat : ShellClient,w : World,method : String,params : json::Json) -> Result[json::Json,String] {
+  chat.serial+=1L
+  chat.client.send(w,c::num(chat.serial),method,params)?
+  while true {
+    match chat.client.receive(w,30000)? {
+      None => return Err("daemon response timed out")
+      Some(value) => {
+        if value.get("event").is_some() { event(chat,value); continue }
+        if c::count(value,"id")!=chat.serial { return Err("unexpected response") }
+        if value.get("error") is Some(err) { return Err(c::text(err,"message","daemon error")) }
+        return Ok(c::field(value,"result"))
+      }
+    }
+  }
+  Err("request incomplete")
+}
+
+pub fn ShellClient::list(chat : ShellClient,w : World,limit : Int64) -> Result[Array[json::Json],String] {
+  let list = chat.request(w,"list_sessions",c::obj([("limit",c::num(limit))]))?
+  Ok(c::items(list,"sessions"))
+}
+
+pub fn ShellClient::open_or_attach(chat : ShellClient,w : World,id : String) -> Result[Unit,String] {
+  let args = if id=="" { c::remove_keys(chat.args,["session_id"]) } else { c::put(chat.args,"session_id",c::str(id)) }
+  let mut status = json::Json::Null
+  if id!="" {
+    match chat.request(w,"attach",c::obj([("session_id",c::str(id))])) {
+      Ok(v) => status=v
+      Err(e) => if e!="session not active" { return Err(e) }
+    }
+  }
+  let attached = !status.is_null()
+  if !attached { status=chat.request(w,"open",options(w,chat.root,args)?)? }
+  chat.session=c::text(status,"session_id")
+  chat.busy=status.get("active_turn").is_some()
+  chat.failed=false
+  chat.approvals=[]
+  for approval in c::items(status,"pending_approvals") {
+    event(chat,c::put(c::put(approval,"event",c::str("approval_required")),"session_id",c::str(chat.session)))
+  }
+  if attached && args.get_str("cwd") is Some(cwd) && fs::canonicalize(w,cwd)?!=c::text(c::field(status,"binding"),"workspace") {
+    return Err("invalid or changed session workspace")
+  }
+  if attached && !chat.busy && (args.get("model").is_some() || args.get("provider").is_some() ||
+    args.get("approval").is_some() || c::enabled(args,"no_agents_md")) {
+    let opts = retune_options(w,chat,args)?
+    let binding = c::field(status,"binding")
+    let execution = c::field(opts,"execution")
+    let same = c::text(binding,"profile_id")==c::text(execution,"profile_id") && c::text(binding,"model")==c::text(execution,"model") &&
+    c::text(binding,"protocol")==c::text(execution,"protocol")
+    let _ = chat.request(w,"retune",c::put(opts,"reason",c::str(if same { "credential_refresh" } else { "model_change" })))?
+  }
+  Ok(())
+}
+
+fn retune_options(w : World,chat : ShellClient,args : json::Json) -> Result[json::Json,String] {
+  let opts = options(w,chat.root,c::put(args,"session_id",c::str(chat.session)))?
+  Ok(if args.get("approval").is_none() { c::remove_keys(opts,["approval_policy"]) } else { opts })
+}
+
+pub fn ShellClient::set_model(chat : ShellClient,w : World,model : String) -> Result[Unit,String] {
+  let args = c::put(chat.args,"model",c::str(model))
+  let opts = retune_options(w,chat,args)?
+  let _ = chat.request(w,"retune",c::put(opts,"reason",c::str("model_change")))?
+  chat.args=args
+  Ok(())
+}
+
+pub fn ShellClient::prompt(chat : ShellClient,w : World,line : String) -> Result[Unit,String] {
+  let state = chat.request(w,"status",c::obj())?
+  let last = c::input_number(c::field(c::field(state,"last_input_receipt"),"input_id"))
+  let id = (last+1L).max(clock_now_ms(w)).to_string()
+  let active = c::field(state,"active_turn")
+  let params = c::obj([("input_id",c::str(id)),("request_id",c::str(id)),("host_turn_id",c::str(c::text(active,"host_turn_id",id))),
+    ("text",c::str(line)),("content_hash",c::str(c::content_hash(line)))])
+  let accepted = chat.request(w,if active.is_null() { "prompt" } else { "steer" },params)?
+  if !c::enabled(accepted,"accepted") { return Err("turn is no longer active") }
+  chat.busy=true
+  chat.failed=false
+  Ok(())
+}
+
+pub fn ShellClient::cancel(chat : ShellClient,w : World) -> Result[Unit,String] {
+  let _ = chat.request(w,"cancel",c::obj())?
+  Ok(())
+}
+
+pub fn ShellClient::compact(chat : ShellClient,w : World) -> Result[Unit,String] {
+  let _ = chat.request(w,"compact",c::obj())?
+  chat.busy=true
+  Ok(())
+}
+
+pub fn ShellClient::approve_tool(chat : ShellClient,w : World,id : String,decision : String) -> Result[Unit,String] {
+  let params = c::obj([("approval_id",c::str(id)),("decision",c::str(decision))])
+  if chat.request(w,"approve_tool",params) is Err(e) && e!="approval expired" { return Err(e) }
+  remove_approval(chat,id)
+  Ok(())
+}

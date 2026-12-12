@@ -2,6 +2,7 @@ import "agent_core" as c
 import "agent_model" as m
 import "agent_store" as store
 import "json"
+import "fs"
 
 pub struct ToolExecutor {
   pub start : (json::Json) -> Unit
@@ -66,17 +67,35 @@ pub fn normalize(io : m::FileSystem,job : json::Json,result : Result[json::Json,
 }
 
 pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health = health()) -> json::Json {
-  let io = files(w)
+  let protection = c::field(job,"protection")
+  let private_env = !protection.is_null()
+  let secrets : Array[String] = []
+  for secret in c::items(protection,"secrets") {
+    if secret.as_str() is Some(value) && value!="" { secrets.push(value) }
+  }
+  let base = files(w)
+  let io = if !private_env { base } else {
+    m::FileSystem::{..base,read:fn(path : String,pos : Int64,n : Int) -> Result[Bytes,String] {
+      let meta = fs::stat(w,path)?
+      for file in c::items(protection,"files") {
+        if fs::stat(w,file.as_str().unwrap_or("")) is Ok(info) && meta.dev==info.dev && meta.ino==info.ino {
+          return Err("protected credential or configuration file")
+        }
+      }
+      base.read(path,pos,n)
+    }}
+  }
   let server = c::field(job,"server")
   let result = if !server.is_null() {
     invoke_mcp(w,server,c::field(c::field(job,"inv"),"arguments"),stop,health)
   } else {
     match store::query(store::disk(w),c::text(job,"root"),c::text(job,"session_id")) {
-      Ok(reader) => local(io,processes(w),reader,job,stop)
+      Ok(reader) => local(io,processes(w,private_env,secrets,protection),reader,job,stop)
       Err(e) => Err(e)
     }
   }
-  let output = normalize(io,job,result,stop,clock_now_ms(w))
+  let safe = match result { Ok(v) => Ok(c::redact_json(v,secrets)); Err(e) => Err(c::redact(e,secrets)) }
+  let output = normalize(io,job,safe,stop,clock_now_ms(w))
   if health.disconnected { return c::put(output,"tools_lost",c::flag(true)) }
   output
 }

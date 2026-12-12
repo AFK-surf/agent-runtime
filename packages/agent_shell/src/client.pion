@@ -1,0 +1,225 @@
+import "agent_core" as c
+import "json"
+import "os"
+import "fs"
+import "proc"
+import "dial"
+import "net"
+
+// std/dial exposes connect but no Unix listener. Keep the POSIX ABI here,
+// and let std/net own readiness, partial writes and peer shutdown.
+extern "C" fn socket(domain : Int,kind : Int,protocol : Int) -> Int = "socket"
+extern "C" fn bind_fd(fd : Int,address : Ptr,len : Int) -> Int = "bind"
+extern "C" fn listen_fd(fd : Int,backlog : Int) -> Int = "listen"
+extern "C" fn socket_pair(domain : Int,kind : Int,protocol : Int,pair : Ptr) -> Int = "socketpair"
+extern "C" fn fd_flags(fd : Int,op : Int,arg : Int) -> Int = "fcntl"
+
+fn prepare(w : World,fd : Int) -> Bool {
+  fd>=0 && fd_flags(fd,2,1)==0 && tcp_set_nonblock(w,fd,true)
+}
+
+fn listen(w : World,path : String) -> Result[Int,String] {
+  let apple = os::os_name()=="macos"
+  let n = 3+path.length()
+  if n>(if apple { 106 } else { 110 }) || path.contains("\x00") { return Err("invalid or too long daemon socket path") }
+  let fd = socket(1,1,0)
+  if fd<0 { return Err("Unix socket unavailable") }
+  let address = ptr_alloc(n.to_int64())
+  ptr_write_u8(address,0L,if apple { n } else { 1 })
+  ptr_write_u8(address,1L,if apple { 1 } else { 0 })
+  for i in 0..path.length() { ptr_write_u8(address,i.to_int64()+2L,path.code_unit_at(i)) }
+  ptr_write_u8(address,n.to_int64()-1L,0)
+  let ok = prepare(w,fd) && bind_fd(fd,address,n)==0
+  ptr_free(address)
+  if !ok { tcp_close(w,fd); return Err("cannot bind daemon.sock") }
+  if fs::set_permissions(w,path,384).is_err() || listen_fd(fd,64)!=0 {
+    tcp_close(w,fd)
+    let _ = fs::remove_file(w,path)
+    return Err("cannot listen on daemon.sock")
+  }
+  Ok(fd)
+}
+
+pub struct DaemonClient {
+  pub fd : Int
+  poll : net::Poller
+  mut buffered : String
+  mut closed : Bool
+}
+
+fn client(w : World,fd : Int) -> Result[DaemonClient,String] {
+  let poll = match net::poller_new(w) { Ok(p) => p; Err(e) => { tcp_close(w,fd); return Err(e) } }
+  if !prepare(w,fd) || !net::poller_add(w,poll,fd,net::EV_READ) {
+    net::poller_close(w,poll)
+    tcp_close(w,fd)
+    return Err("cannot register daemon connection")
+  }
+  Ok(DaemonClient::{fd:fd,poll:poll,buffered:"",closed:false})
+}
+
+pub let PROTOCOL : String = "monoid-rpc/1"
+
+fn compatible(reply : json::Json) -> Bool {
+  let info = c::field(reply,"result")
+  reply.get_i64("id")==Some(0L) && c::text(info,"version")==VERSION && c::text(info,"protocol")==PROTOCOL
+}
+
+fn ping(w : World,fd : Int) -> Result[(DaemonClient,json::Json),String] {
+  let cli = client(w,fd)?
+  if cli.send(w,c::num(0L),"daemon_ping",c::obj()).is_ok() && cli.receive(w,3000) is Ok(Some(reply)) {
+    let info = c::field(reply,"result")
+    if reply.get_i64("id")==Some(0L) && reply.get("error").is_none() && c::text(info,"version")!="" && c::text(info,"protocol")!="" {
+      return Ok((cli,reply))
+    }
+  }
+  cli.close(w)
+  Err("daemon handshake failed")
+}
+
+pub fn DaemonClient::connect_control(w : World,root : String) -> Result[DaemonClient,String] {
+  if dial::unix_connect_timeout(w,root+"/daemon.sock",500) is Ok(fd) {
+    let (cli,_) = ping(w,fd)?
+    return Ok(cli)
+  }
+  Err("daemon is not running")
+}
+
+fn idle(info : json::Json) -> Bool {
+  if info.get("active_turns").is_none() { return info.get_i64("active_sessions")==Some(0L) }
+  info.get_i64("active_turns")==Some(0L) && info.get_i64("attached_peers")==Some(0L)
+}
+
+pub fn DaemonClient::wait_closed(self : DaemonClient,w : World,timeout_ms : Int) -> Result[Unit,String] {
+  if !self.closed && self.buffered=="" && net::poller_wait(w,self.poll,timeout_ms)>0 &&
+  net::tcp_read_nb_result(w,self.fd,StringBuilder::new(),1) is net::IoResult::Eof { return Ok(()) }
+  Err("daemon did not stop cleanly")
+}
+
+fn stop_idle(w : World,cli : DaemonClient) -> Result[Unit,String] {
+  cli.send(w,c::num(1L),"daemon_stop",c::obj([("if_idle",c::flag(true))]))?
+  if cli.receive(w,3000) is Ok(Some(reply)) && reply.get_i64("id")==Some(1L) &&
+  reply.get("error").is_none() && c::field(reply,"result").as_obj().is_some() {
+    return cli.wait_closed(w,5000)
+  }
+  Err("daemon did not confirm idle shutdown; wait for activity to finish or run mar daemon stop")
+}
+
+// The listener and peer sockets close before the session writers finish.
+fn wait_released(w : World,root : String) -> Result[Unit,String] {
+  let until = clock_monotonic_us()+5000000L
+  let mut delay = 5
+  while clock_monotonic_us()<until {
+    if !fs::try_exists(w,root+"/daemon.sock")? {
+      let file = fs::open_append(w,root+"/daemon.lock")?
+      let locked = fs::try_lock(w,file)
+      fs::close(w,file)?
+      if locked? { return Ok(()) }
+    }
+    sleep_ms(w,delay)
+    delay=(delay*2).min(100)
+  }
+  Err("timed out waiting for the old daemon to release its socket and lock")
+}
+
+pub fn DaemonClient::connect(w : World,root : String,start : Bool,executable : String = "") -> Result[DaemonClient,String] {
+  let path = root+"/daemon.sock"
+  if dial::unix_connect_timeout(w,path,500) is Ok(fd) {
+    let (cli,reply) = ping(w,fd)?
+    if compatible(reply) { return Ok(cli) }
+    let info = c::field(reply,"result")
+    if !start || !idle(info) {
+      cli.close(w)
+      let why = if start { "sessions or turns may be active; wait for them to finish or run mar daemon stop" }
+      else { "run mar daemon start to upgrade" }
+      return Err("daemon "+c::text(info,"version")+" ("+c::text(info,"protocol")+"), expected "+VERSION+" ("+PROTOCOL+"); "+why)
+    }
+    let stopped = stop_idle(w,cli)
+    cli.close(w)
+    stopped?
+    wait_released(w,root)?
+  } else if !start { return Err("daemon is not running") }
+  let bin = if executable=="" { os::current_exe(w)? } else { executable }
+  let opts = proc::spawn_options()
+  opts.env_set.set("MAR_HOME",root)
+  let _ = proc::spawn_detached(w,[bin,"daemon","serve"],opts)?
+  let until = clock_monotonic_us()+5000000L
+  let mut delay = 5
+  while clock_monotonic_us()<until {
+    if dial::unix_connect_timeout(w,path,500) is Ok(fd) {
+      let (cli,reply) = ping(w,fd)?
+      if compatible(reply) { return Ok(cli) }
+      cli.close(w)
+      return Err("started daemon has an incompatible version or protocol")
+    }
+    sleep_ms(w,delay)
+    delay=(delay*2).min(100)
+  }
+  Err("daemon startup failed; check MAR_HOME permissions and socket path length")
+}
+
+pub fn DaemonClient::local(w : World,root : String,s : Scope) -> Result[DaemonClient,String] {
+  let pair = ptr_alloc(8L)
+  if socket_pair(1,1,0,pair)!=0 { ptr_free(pair); return Err("cannot create private socket pair") }
+  let left = ptr_read_i32(pair,0L)
+  let right = ptr_read_i32(pair,4L)
+  ptr_free(pair)
+  let cli = match client(w,left) { Ok(v) => v; Err(e) => { tcp_close(w,right); return Err(e) } }
+  spawn(s,fn() -> Unit { let _ = serve(w,root,-1,right) })
+  Ok(cli)
+}
+
+pub fn DaemonClient::close(self : DaemonClient,w : World) -> Unit {
+  if self.closed { return }
+  self.closed=true
+  net::poller_close(w,self.poll)
+  tcp_close(w,self.fd)
+}
+
+pub fn frame(id : json::Json,method : String,params : json::Json) -> json::Json {
+  c::obj([("id",id),("method",c::str(method)),("params",params)])
+}
+
+pub fn DaemonClient::send(self : DaemonClient,w : World,id : json::Json,method : String,params : json::Json) -> Result[Unit,String] {
+  if self.closed { return Err("client closed") }
+  let q = net::write_queue_new()
+  net::wq_push(q,c::encode(frame(id,method,params))+"\n")
+  while true {
+    match net::wq_flush_result(w,self.fd,q) {
+      Flushed => return Ok(())
+      Error => return Err("daemon write failed")
+      WouldBlock => {
+        let _ = net::poller_mod(w,self.poll,self.fd,net::EV_WRITE)
+        let ready = net::poller_wait(w,self.poll,5000)
+        let _ = net::poller_mod(w,self.poll,self.fd,net::EV_READ)
+        if ready<=0 { return Err("daemon write timeout") }
+      }
+    }
+  }
+  Err("daemon write failed")
+}
+
+pub fn DaemonClient::receive(self : DaemonClient,w : World,timeout_ms : Int = -1) -> Result[Option[json::Json],String] {
+  if self.closed { return Err("client closed") }
+  let until = clock_monotonic_us()+timeout_ms.to_int64()*1000L
+  while true {
+    let n = self.buffered.index_of("\n")
+    if n>=0 {
+      let line = self.buffered.slice(0,n)
+      self.buffered=self.buffered.slice(n+1,self.buffered.length())
+      return Ok(Some(c::decode(line)?))
+    }
+    if self.buffered.length()>134217728 { return Err("oversized response") }
+    let b = StringBuilder::new()
+    match net::tcp_read_nb_result(w,self.fd,b,65536) {
+      Bytes(_) => self.buffered+=b.to_string()
+      WouldBlock => {
+        let ms = if timeout_ms<0 { -1 } else { ((until-clock_monotonic_us()+999L)/1000L).max(0L).to_int() }
+        let ready = net::poller_wait(w,self.poll,ms)
+        if ready==0 { return Ok(None) }
+        if ready<0 { return Err("daemon poll failed") }
+      }
+      _ => return Err("daemon disconnected")
+    }
+  }
+  Ok(None)
+}

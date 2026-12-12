@@ -1,0 +1,108 @@
+import "agent_core" as c
+import "agent_shell" as shell
+import "json"
+import "os"
+import "fs"
+
+fn out(w : World,line : String) -> Unit { let _ = os::stdout_write_str(w,line+"\n") }
+fn note(w : World,line : String) -> Unit { let _ = os::stderr_write_str(w,line+"\n") }
+
+fn auth(w : World,root : String,argv : Array[String]) -> Result[Unit,String] {
+  let help = "usage: mar auth list | remove PROVIDER | set PROVIDER (--key-env NAME | --stdin | --key-file PATH)"
+  let n = argv.length()
+  if n==3 && argv[2]=="list" {
+    let values = shell::credentials(w,root)?
+    for name in c::keys(values) {
+      if !shell::valid_name(name) { return Err("invalid provider name") }
+      out(w,name+" "+if c::field(values,name).get("key_file").is_some() { "key_file" } else { "api_key" })
+    }
+    return Ok(())
+  }
+  if n==4 && argv[2]=="remove" { return shell::store_auth(w,root,argv[3],"remove","") }
+  if n<5 || argv[2]!="set" { return Err(help) }
+  let name = argv[3]
+  if n==6 && argv[4]=="--key-file" {
+    let entry = c::field(c::field(shell::config(w,root)?,"providers"),name)
+    if c::text(entry,"protocol",if name=="codex" { "codex_responses" } else { "" })!="codex_responses" {
+      return Err("key_file is for Codex only")
+    }
+    if fs::canonicalize(w,argv[5]) is Ok(path) && path==argv[5] {
+      return shell::store_auth(w,root,name,"key_file",path)
+    }
+    return Err("use the absolute path of a private token file")
+  }
+  if name=="codex" { return Err("use --key-file PATH for Codex") }
+  let key = if n==6 && argv[4]=="--key-env" { env_get(w,argv[5]).unwrap_or("").trim() }
+  else if n==5 && argv[4]=="--stdin" {
+    if os::isatty(w,0) { return Err("pipe a key to --stdin or use --key-env to avoid terminal echo") }
+    os::stdin_read_all_bytes(w)?.to_string().trim()
+  } else { return Err(help) }
+  shell::store_auth(w,root,name,"api_key",key)
+}
+
+fn settings(w : World,root : String,argv : Array[String]) -> Result[Unit,String] {
+  let help = "usage: mar config path | show | set KEY VALUE"
+  if argv.length()==3 && argv[2]=="path" { out(w,root+"/config.toml"); return Ok(()) }
+  let cfg = shell::config(w,root)?
+  if argv.length()==3 && argv[2]=="show" {
+    let mut safe = c::obj()
+    for key in ["default_provider","default_model","approval_policy","context_window","max_output_tokens"] {
+      if cfg.get(key) is Some(v) { safe=c::put(safe,key,v) }
+    }
+    for table in ["providers","mcp"] {
+      let mut entries = c::obj()
+      let values = c::field(cfg,table)
+      for name in c::keys(values) {
+        let entry = c::field(values,name)
+        let mut row = c::obj()
+        for key in ["default_model","api_key_env","transport","protocol","bearer_env"] {
+          if entry.get_str(key) is Some(value) { row=c::put(row,key,c::str(value)) }
+        }
+        entries=c::put(entries,name,row)
+      }
+      safe=c::put(safe,table,entries)
+    }
+    output(w,safe)
+    return Ok(())
+  }
+  if argv.length()!=5 || argv[2]!="set" { return Err(help) }
+  let parts = argv[3].split(".")
+  let key = parts[parts.length()-1]
+  let value = if key=="context_window" || key=="max_output_tokens" { c::num(c::input_number(c::str(argv[4]))) }
+  else { c::str(argv[4]) }
+  if parts.length()==1 && c::includes(["default_provider","default_model","approval_policy","context_window","max_output_tokens"],key) {
+    return shell::save_config(w,root,c::put(cfg,key,value))
+  }
+  if parts.length()==3 && parts[0]=="providers" && c::includes(["protocol","base_url","default_model","api_key_env","context_window","max_output_tokens"],key) {
+    let providers = c::field(cfg,"providers")
+    let entry = c::put(c::field(providers,parts[1]),key,value)
+    return shell::save_config(w,root,c::put(cfg,"providers",c::put(providers,parts[1],entry)))
+  }
+  Err("unsupported setting")
+}
+
+fn mcp(w : World,root : String,argv : Array[String]) -> Result[Unit,String] {
+  let cfg = shell::config(w,root)?
+  let servers = c::field(cfg,"mcp")
+  let help = "usage: mar mcp list | remove NAME | add NAME (stdio PROGRAM [ARG...] | http URL [BEARER_ENV] | unix_http SOCKET [BEARER_ENV])"
+  let n = argv.length()
+  if n==3 && argv[2]=="list" {
+    for key in c::keys(servers) { out(w,key+" "+c::text(c::field(servers,key),"transport")) }
+    return Ok(())
+  }
+  if n==4 && argv[2]=="remove" {
+    return shell::save_config(w,root,c::put(cfg,"mcp",c::remove_keys(servers,[argv[3]])))
+  }
+  if n<6 || argv[2]!="add" { return Err(help) }
+  let transport = argv[4]
+  let mut entry = c::obj([("transport",c::str(transport))])
+  if transport=="stdio" {
+    let args : Array[json::Json] = []
+    for i in 6..n { args.push(c::str(argv[i])) }
+    entry=c::put(c::put(entry,"command",c::str(argv[5])),"args",c::arr(args))
+  } else if (transport=="http" || transport=="unix_http") && n<=7 {
+    entry=c::put(entry,if transport=="http" { "url" } else { "socket_path" },c::str(argv[5]))
+    if n==7 { entry=c::put(entry,"bearer_env",c::str(argv[6])) }
+  } else { return Err(help) }
+  shell::save_config(w,root,c::put(cfg,"mcp",c::put(servers,argv[3],entry)))
+}

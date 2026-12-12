@@ -24,10 +24,14 @@ fn mcp_rpc(w : World,server : json::Json,method : String,params : json::Json,sto
   let token = c::text(server,"token")
   let endpoint = c::text(server,"url")
   let uri = url::Url::parse(if sock!="" && endpoint=="" { "http://localhost/mcp" } else { endpoint })?
-  if sock=="" && (uri.scheme()!="http" || uri.hostname()!="127.0.0.1" || token=="" ||
-    uri.username()!="" || uri.password().is_some()) { return Err("invalid loopback MCP configuration") }
+  let standalone = c::enabled(server,"standalone")
+  if sock=="" {
+    let local = uri.scheme()=="http" && uri.hostname()=="127.0.0.1"
+    let valid = if standalone { local || uri.scheme()=="https" } else { local && token!="" }
+    if !valid || uri.username()!="" || uri.password().is_some() { return Err("invalid MCP address or authentication") }
+  }
   let path = if sock=="" { uri.path() } else { c::text(server,"path",uri.path()) }
-  if path!="/mcp" && path!="/mcp/core" && !path.starts_with("/mcp/x/") { return Err("invalid MCP path") }
+  if !standalone && path!="/mcp" && path!="/mcp/core" && !path.starts_with("/mcp/x/") { return Err("invalid MCP path") }
   let address = if sock!="" { "http://localhost"+path } else { endpoint }
   let mut headers = c::obj([("Accept",c::str("application/json, text/event-stream")),("MCP-Protocol-Version",c::str(MCP_VERSION))])
   if token!="" { headers=c::put(headers,"Authorization",c::str("Bearer "+token)) }
@@ -59,9 +63,13 @@ fn mcp_rpc(w : World,server : json::Json,method : String,params : json::Json,sto
   Ok((c::field(response,"result"),next))
 }
 
-fn initialize(w : World,server : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
-  let params = c::obj([("protocolVersion",c::str(MCP_VERSION)),("capabilities",c::obj()),
+fn init_params() -> json::Json {
+  c::obj([("protocolVersion",c::str(MCP_VERSION)),("capabilities",c::obj()),
     ("clientInfo",c::obj([("name",c::str("agent-runtime")),("version",c::str("1"))]))])
+}
+
+fn initialize(w : World,server : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
+  let params = init_params()
   let (result,initialized) = mcp_rpc(w,server,"initialize",params,stop)?
   if c::text(result,"protocolVersion")!=MCP_VERSION { return Err("incompatible MCP version") }
   let (_,active) = mcp_rpc(w,initialized,"notifications/initialized",c::obj(),stop)?
@@ -82,6 +90,10 @@ fn session_rpc(w : World,server : json::Json,method : String,params : json::Json
 }
 
 pub fn discover(w : World,server : json::Json,stop : m::Cancellation) -> Result[(json::Json,Array[json::Json]),String] {
+  if c::enabled(server,"standalone") && server.get("command").is_some() {
+    let result = stdio_rpc(w,server,"tools/list",c::obj(),stop)?
+    return Ok((server,c::items(result,"tools")))
+  }
   let mut active = initialize(w,c::remove_keys(server,["session_id"]),stop)?
   let all : Array[json::Json] = []
   let seen : Array[String] = []
@@ -116,7 +128,18 @@ pub fn mcp_call(w : World,server : json::Json,args : json::Json,stop : m::Cancel
 
 fn invoke_mcp(w : World,server : json::Json,args : json::Json,stop : m::Cancellation,health : Health) -> Result[json::Json,String] {
   let params = c::obj([("name",c::field(server,"remote_name")),("arguments",args)])
-  let (result,_) = session_rpc(w,server,"tools/call",params,stop,health)?
+  let result = if c::enabled(server,"standalone") && server.get("command").is_some() {
+    match stdio_rpc(w,server,"tools/call",params,stop) {
+      Ok(reply) => reply
+      Err(e) => {
+        health.disconnected=!stop.cancelled() && e!="MCP stdio timeout" && e!="MCP stdio RPC failed"
+        return Err(e)
+      }
+    }
+  } else {
+    let (reply,_) = session_rpc(w,server,"tools/call",params,stop,health)?
+    reply
+  }
   if c::enabled(result,"isError") {
     let out = StringBuilder::new()
     let token = c::text(server,"token")

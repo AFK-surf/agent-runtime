@@ -42,6 +42,7 @@ pub fn credentials(fs : FileSystem,execution : json::Json) -> Result[json::Json,
     _ => return Err("unsupported authentication kind")
   }
   if value=="" || value.contains("\r") || value.contains("\n") { return Err("invalid credential") }
+  if c::enabled(execution,"standalone") && forbidden_auth(value,headers) { return Err("unsupported authentication") }
   let name = c::text(auth,"header",if anthropic && kind=="api_key" { "x-api-key" } else { "Authorization" })
   let bearer = kind=="bearer" || http::ascii_lower(name)=="authorization"
   let token = if bearer && !http::ascii_lower(value).starts_with("bearer ") { "Bearer "+value } else { value }

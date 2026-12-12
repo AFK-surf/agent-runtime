@@ -187,7 +187,7 @@ pub fn SessionQuery::state(self : SessionQuery) -> Result[c::SessionState,String
   while i>0 {
     i-=1
     let path = paths[i]
-    if path.ends_with(".zst") { break }
+    if path.ends_with(".zst") { return replay_all(self,paths,i) }
     let size = self.io.size(path)?
     let found = tail(self.io,path,self.session,size,true)?
     if found.state.session_id==self.session { return Ok(found.state) }

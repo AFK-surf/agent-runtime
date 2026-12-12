@@ -21,6 +21,115 @@ pionc build --release packages/agent_cli -o out/agent-runtime
 out/agent-runtime --version
 ```
 
+## Standalone CLI
+
+Build the same entry point as `out/mar` or link it to `out/agent-runtime`.
+Both names support the existing host protocol and version probe. The standalone
+shell targets Linux and macOS. It uses a dedicated private directory
+`$MAR_HOME` (default `~/.mar`, mode 0700) for configuration, credentials,
+the Unix socket and sessions.
+
+```sh
+ln -s agent-runtime out/mar
+out/mar config set default_provider ollama
+out/mar config set default_model llama3.2
+out/mar -p "Explain this repository" --approval read_only
+out/mar run "What did we miss?" --continue --json
+out/mar sessions --limit 10
+out/mar resume
+out/mar daemon status
+out/mar daemon stop
+```
+
+`mar` and `mar chat` start a line-oriented chat. Use `/sessions`,
+`/resume ID`, `/model [NAME]`, `/compact`, `/cancel` or `/quit`. On a terminal
+you can steer or cancel while a response streams. Use `mar resume ID` to
+join a running turn. The CLI starts a daemon on demand. `--no-daemon` uses
+a private socket pair in this process. An active writer holds its session
+lock, so a private instance cannot take over a live daemon session. The
+`tui` and `gui` subcommands are reserved for future clients.
+
+After an upgrade the CLI can replace an idle daemon automatically. If a
+turn, background task or attached client is still present, finish the work
+and detach before retrying. Older daemons must have no open sessions.
+`mar daemon status` and `mar daemon stop` work across versions. Explicitly
+stopping the daemon interrupts ongoing work.
+
+Use `--provider`, `--model`, `--session ID` or `--continue`, `--cwd DIR`,
+`--approval auto|ask|read_only`, `--json` and `--no-agents-md` with a prompt.
+JSON mode emits notifications, including the session ID, to stdout. Diagnostics
+and approval questions go to stderr. The default policy is `ask`. Enter
+`y` for a single use, `s` to trust that tool for the current live session,
+or `n` to refuse. An unanswered request at EOF is denied. `read_only` denies
+file mutation, commands and MCP calls. `auto` permits execution under your OS
+identity. Review configured MCP programs before enabling them. Discovery can
+start those programs even before a model makes a call. The working directory
+and approval policy do not sandbox a shell command.
+
+Run `agent-runtime` without arguments to print usage and exit with code 2.
+Resuming a live session keeps its current settings unless you explicitly
+override them. Instruction files may link to regular files inside the
+repository. Each canonical file is included once.
+
+### Providers and secrets
+
+Run `mar config path` to locate `config.toml`. The built-in providers are
+`openai` (default), `anthropic`, `deepseek`, `openrouter`, `gemini`, `kimi`,
+`ollama` and `codex`. Environment keys take precedence over saved keys.
+Use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`,
+`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `MOONSHOT_API_KEY` or `KIMI_API_KEY`.
+Ollama defaults to an anonymous local endpoint. Custom providers specify
+their token limits, protocol and endpoint.
+
+```toml
+default_provider = "local"
+default_model = "local-model"
+approval_policy = "ask"
+context_window = 32768
+max_output_tokens = 4096
+
+[providers.local]
+protocol = "openai_chat"
+base_url = "http://127.0.0.1:8080/v1"
+api_key_env = "LOCAL_API_KEY"
+default_model = "local-model"
+headers = { X-Client = "mar" }
+
+[mcp.docs]
+transport = "http"
+url = "http://127.0.0.1:8400/mcp"
+bearer_env = "DOCS_TOKEN"
+```
+
+Protocols are `openai_responses`, `openai_chat`, `anthropic_messages` and
+`codex_responses`. Use `mar auth set NAME --key-env VAR` or pipe the key
+to `mar auth set NAME --stdin`. `mar auth list` shows the saved names and
+credential types. `mar auth remove NAME` removes an entry. The file is
+`credentials.json`, mode 0600. For Codex use `mar auth set codex --key-file PATH`
+with an absolute path to a 0600 regular file containing a short-lived access
+token. An external account manager rotates it. Claude.ai subscription
+authentication is unsupported. Keep secrets out of prompts, headers,
+command arguments and workspace instructions.
+
+Manage MCP entries with `mar mcp list`, `mar mcp remove NAME` and
+`mar mcp add NAME` followed by `stdio PROGRAM [ARG...]`,
+`unix_http SOCKET [BEARER_ENV]` or `http URL [BEARER_ENV]`.
+HTTP requires HTTPS or loopback at 127.0.0.1. Each stdio operation owns
+a fresh initialized process. Initialization and discovery have a ten-second
+deadline per request. Calls accept cancellation and an optional positive
+`timeout_ms` in the stdio server table. A call timeout fails the tool.
+
+Commands and stdio servers inherit the daemon environment, including SSH,
+GitHub, proxy and build settings. Known provider credentials and
+all configured `api_key_env` and `bearer_env` names are stripped. In a stdio
+table, use `env_passthrough = ["PROJECT_MODE"]` to forward a client variable
+or `env = { LOG_LEVEL = "info" }` to set a value. Explicit values take
+precedence. Neither setting restores stripped variables.
+
+Use HTTP for servers requiring session state
+across calls. See [the standalone protocol](SPEC.md#standalone) for the
+Pion client and attach semantics.
+
 ## Release benchmarks
 
 Run the four scale checks separately from the fast test suite on Linux.
@@ -43,7 +152,7 @@ microseconds for operations, including result validation. A positive
 margin shows how far a measurement falls below a cap or exceeds a minimum.
 A failed check exits nonzero.
 
-## Run one turn
+## Legacy JSON run
 
 Start a local Chat Completions server with streaming enabled. Set the model
 name, endpoint and token limits below to match that server. This example

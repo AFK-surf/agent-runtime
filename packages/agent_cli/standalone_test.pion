@@ -1,0 +1,332 @@
+import "agent_shell" as shell
+import "agent_core" as c
+import "fs"
+import "proc"
+import "json"
+
+let CANARY : String = "mar-private-fixture-key"
+
+fn local_opts(dir : String) -> proc::SpawnOptions {
+  let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:dir,new_process_group:true,kill_group_on_reap:true,
+    stdin:proc::Stdio::Null,stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Pipe}
+  opts.env_set.set("MAR_HOME",dir)
+  opts.env_set.set("MAR_FIXTURE_KEY",CANARY)
+  opts.env_set.set("GH_TOKEN","fixture-gh")
+  opts.env_set.set("SSH_AUTH_SOCK","fixture-socket")
+  opts.env_set.set("HTTPS_PROXY","fixture-proxy")
+  opts.env_set.set("MAR_BUILD_VAR","toolchain")
+  opts.env_set.set("MAR_CUSTOM_BEARER","fixture-bearer")
+  opts.env_set.set("OPENROUTER_API_KEY",CANARY)
+  opts.env_set.set("KIMI_API_KEY",CANARY)
+  opts.env_set.set("OPENAI_API_KEY",CANARY)
+  opts
+}
+
+fn create_fixture(w : World) -> Result[Fixture,String] {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"mar-cli-*")?
+  let fd = tcp_listen(w,"127.0.0.1",0)
+  let bin = env_get(w,"PION_TEST_BIN").unwrap_or("")
+  let origin = "http://127.0.0.1:"+tcp_local_port(w,fd).to_string()
+  let config = "default_provider='fixture'\ncontext_window=10000\nmax_output_tokens=2000\n"+
+  "[providers.fixture]\nprotocol='openai_responses'\nbase_url='"+origin+"'\ndefault_model='model'\n"+
+  "api_key_env='MAR_FIXTURE_KEY'\nheaders={ X-Client='mar', anthropic-version='2023-06-01' }\n"
+  fs::write_file(w,dir+"/config.toml",config.to_bytes())?
+  fs::create_dir_all(w,dir+"/.git")?
+  fs::write_file(w,dir+"/AGENTS.md","workspace directive".to_bytes())?
+  shell::store_auth(w,dir,"fixture","api_key",CANARY)?
+  let child = proc::start(w,[bin,"daemon","serve"],local_opts(dir))?
+  Ok(Fixture::{dir:dir,listener:fd,origin:origin,bin:bin,child:child,pending:""})
+}
+
+fn peer(w : World,f : Fixture) -> Result[shell::DaemonClient,String] {
+  let deadline = clock_monotonic_us()+5000000L
+  while clock_monotonic_us()<deadline {
+    if shell::DaemonClient::connect(w,f.dir,false) is Ok(cli) { return Ok(cli) }
+    if proc::child_wait_timeout(w,f.child,10)? is Some(_) { return Err("daemon exited during startup") }
+  }
+  Err("daemon startup timeout")
+}
+
+fn reply(w : World,cli : shell::DaemonClient,id : Int64,kind : String = "") -> Result[json::Json,String] {
+  for i in 0..100 {
+    let value = match cli.receive(w,4000)? { Some(v) => v; None => return Err("timeout waiting for "+kind+" "+id.to_string()) }
+    if c::encode(value).contains(CANARY) { return Err("secret in daemon reply") }
+    if value.get("error").is_some() { return Err(c::text(c::field(value,"error"),"message")) }
+    if kind!="" && c::text(value,"event")==kind { return Ok(value) }
+    if id>0L && c::count(value,"id")==id { return Ok(c::field(value,"result")) }
+  }
+  Err("no reply")
+}
+
+fn peer_request(w : World,cli : shell::DaemonClient,id : Int64,method : String,params : json::Json = c::obj()) -> Result[json::Json,String] {
+  cli.send(w,c::num(id),method,params)?
+  reply(w,cli,id)
+}
+
+fn stop_daemon(w : World,f : Fixture,cli : shell::DaemonClient) -> Result[Unit,String] {
+  let _ = peer_request(w,cli,99L,"daemon_stop")?
+  cli.close(w)
+  if !(proc::child_wait_timeout(w,f.child,5000)? is Some(status) && status.success()) { return Err("daemon shutdown") }
+  if fs::try_exists(w,f.dir+"/daemon.sock")? || fs::try_exists(w,f.dir+"/daemon.pid")? { return Err("stale daemon files") }
+  Ok(())
+}
+
+fn verify_artifacts(w : World,dir : String) -> Result[Unit,String] {
+  for entry in fs::read_dir(w,dir)? {
+    let path = dir+"/"+entry.name
+    if entry.kind is fs::FileKind::Dir { verify_artifacts(w,path)? }
+    else if fs::read_file(w,path)?.to_string().contains(CANARY) { return Err("credential persisted in session") }
+  }
+  Ok(())
+}
+
+fn hot_attach(w : World,f : Fixture) -> Result[Unit,String] {
+  let a = peer(w,f)?
+  if fs::stat(w,f.dir+"/daemon.sock")?.mode!=384 { return Err("socket mode") }
+  let opts = c::obj([("cwd",c::str(f.dir)),("approval",c::str("ask"))])
+  let opened = peer_request(w,a,1L,"open",opts)?
+  let attach = c::obj([("session_id",c::field(opened,"session_id"))])
+  let _ = peer_request(w,a,2L,"prompt",input(1L))?
+  let (fd,head,query) = take_request(w,f)?
+  if !head.contains("Bearer "+CANARY) || !c::encode(query).contains("workspace directive") { return Err("missing key or workspace prompt") }
+  a.close(w)
+  let b = peer(w,f)?
+  let other = peer(w,f)?
+  let status = peer_request(w,b,1L,"attach",attach)?
+  if status.get("active_turn").is_none() { return Err("disconnect killed turn") }
+  let _ = peer_request(w,other,1L,"attach",attach)?
+  let control = shell::DaemonClient::connect_control(w,f.dir)?
+  let live = peer_request(w,control,1L,"daemon_ping")?
+  if live.get_i64("active_turns")!=Some(1L) || live.get_i64("attached_peers")!=Some(2L) { return Err("live daemon counts") }
+  if peer_request(w,control,2L,"daemon_stop",c::obj([("if_idle",c::flag(true))])).is_ok() { return Err("stopped busy daemon") }
+  let list = peer_request(w,b,2L,"list_sessions")?
+  if c::items(list,"sessions").length()!=1 || !c::enabled(c::items(list,"sessions")[0],"running") { return Err("missing live session") }
+  let delta = "response.output_text.delta"
+  let payload = sse(c::obj([("type",c::str(delta)),("delta",c::str("mar-private-"))]))+
+  sse(c::obj([("type",c::str(delta)),("delta",c::str("fixture-key"))]))+transcript("openai_responses")
+  respond(w,fd,"text/event-stream",payload)
+  let end = reply(w,b,0L,"turn_ended")?
+  if !end.eq(reply(w,other,0L,"turn_ended")?) || c::text(end,"outcome")!="completed" { return Err("fanout mismatch") }
+  let _ = peer_request(w,other,3L,"detach")?
+  other.close(w)
+  let idle = peer_request(w,control,3L,"daemon_ping")?
+  control.close(w)
+  if idle.get_i64("active_turns")!=Some(0L) || idle.get_i64("attached_peers")!=Some(1L) { return Err("idle daemon counts") }
+  let before = peer_request(w,b,3L,"list_sessions")?
+  stop_daemon(w,f,b)?
+  proc::child_close(w,f.child)
+  f.child=proc::start(w,[f.bin,"daemon","serve"],local_opts(f.dir))?
+  let fresh = peer(w,f)?
+  let after = peer_request(w,fresh,4L,"list_sessions")?
+  if !before.eq(after) || c::enabled(c::items(after,"sessions")[0],"running") { return Err("inconsistent restart listing") }
+  if !(peer_request(w,fresh,5L,"open",attach) is Err("open requires cwd")) { return Err("implicit daemon cwd") }
+  let opts2 = c::put(attach,"cwd",c::str(f.dir))
+  if peer_request(w,fresh,6L,"open",c::put(opts2,"execution",c::obj())).is_ok() { return Err("invalid open accepted") }
+  // Hold discovery so that the second open is guaranteed to arrive before the first reply.
+  let rival = peer(w,f)?
+  let server = c::obj([("name",c::str("test")),("url",c::str(f.origin+"/mcp")),("token",c::str("loopback-fixture"))])
+  let prepared = shell::options(w,f.dir,opts2)?
+  fresh.send(w,c::num(7L),"open",c::put(prepared,"mcp_servers",c::arr([server])))?
+  readable(w,f.listener)?
+  if !(peer_request(w,rival,8L,"open",opts2) is Err("session already active; use attach")) { return Err("concurrent open not blocked") }
+  rival.close(w)
+  let _ = mcp_reply(w,f,"initialize",c::obj([("protocolVersion",c::str("2025-11-25"))]),false)?
+  let _ = mcp_reply(w,f,"notifications/initialized",c::obj(),false)?
+  let _ = mcp_reply(w,f,"tools/list",c::obj([("tools",c::arr([]))]),false)?
+  let resumed = reply(w,fresh,7L)?
+  if c::text(c::field(resumed,"last_turn_outcome"),"outcome")!="Finished" { return Err("cold recovery") }
+  stop_daemon(w,f,fresh)?
+  verify_artifacts(w,f.dir+"/sessions")
+}
+
+fn approval_case(w : World,f : Fixture,mode : String,decision : String) -> Result[Unit,String] {
+  let cli = peer(w,f)?
+  let opened = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str(mode))]))?
+  let path = f.dir+"/"+decision
+  let args = c::obj([("path",c::str(path)),("content",c::str("permitted"))])
+  let allowed = mode=="auto" || decision.starts_with("allow")
+  let times = if decision=="allow_session" { 2 } else { 1 }
+  for i in 0..times {
+    let _ = peer_request(w,cli,2L,"prompt",input(i.to_int64()+1L))?
+    let (fd,_,_) = take_request(w,f)?
+    respond(w,fd,"text/event-stream",invoke("file.write",args,if decision=="cancel" || decision=="deny" { 0L } else { 60L }))
+    if mode=="ask" && i==0 {
+      let pending = reply(w,cli,0L,"approval_required")?
+      if c::text(pending,"tool")!="file.write" || c::text(pending,"turn_id")=="" ||
+      !c::text(pending,"arguments_summary").contains(path) || fs::try_exists(w,path)? { return Err("approval too late") }
+      let snapshot = peer_request(w,cli,3L,"status")?
+      if c::items(snapshot,"pending_approvals").length()!=1 { return Err("approval blocked status") }
+      let other = peer(w,f)?
+      let resolved : Array[json::Json] = []
+      let observer = shell::ShellClient::new(other,f.dir,c::obj(),fn(event : json::Json) -> Unit {
+        if c::text(event,"event")=="approval_resolved" { resolved.push(event) }
+      })
+      observer.open_or_attach(w,c::text(opened,"session_id"))?
+      let id = c::text(pending,"approval_id")
+      if observer.approvals.length()!=1 || c::text(observer.approvals[0],"approval_id")!=id { return Err("missing approval snapshot") }
+      if decision=="cancel" {
+        let _ = peer_request(w,cli,4L,"cancel")?
+      } else {
+        let answer = c::obj([("approval_id",c::field(pending,"approval_id")),("decision",c::str(decision))])
+        let _ = peer_request(w,cli,4L,"approve_tool",answer)?
+      }
+      while observer.approvals.length()>0 && observer.busy {
+        if !observer.pump(w,3000)? { return Err("missing approval resolution") }
+      }
+      if resolved.length()!=1 || c::text(resolved[0],"approval_id")!=id || observer.approvals.length()!=0 ||
+      c::text(resolved[0],"decision")!=(if decision=="cancel" { "cancelled" } else { decision }) { return Err("stale peer approval") }
+      other.close(w)
+      if decision=="cancel" {
+        if c::text(reply(w,cli,0L,"turn_ended")?,"outcome")!="aborted" || fs::try_exists(w,path)? { return Err("cancel failed") }
+        break
+      }
+    }
+    let (next,_,query) = take_request(w,f)?
+    if !allowed && !c::encode(query).contains(if mode=="ask" { "approval_denied" } else { "read_only" }) {
+      return Err("denial not projected")
+    }
+    respond(w,next,"text/event-stream",transcript("openai_responses"))
+    let _ = reply(w,cli,0L,"turn_ended")?
+    if fs::try_exists(w,path)?!=allowed { return Err("unexpected side effect") }
+  }
+  cli.close(w)
+  Ok(())
+}
+
+fn approvals(w : World,f : Fixture) -> Result[Unit,String] {
+  approval_case(w,f,"auto","auto")?
+  approval_case(w,f,"read_only","read_only")?
+  for decision in ["deny","allow_once","allow_session","cancel"] { approval_case(w,f,"ask",decision)? }
+  stop_daemon(w,f,peer(w,f)?)?
+  verify_artifacts(w,f.dir+"/sessions")
+}
+
+fn cli_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let cli = peer(w,f)?
+  for i in 0..3 {
+    let argv = if i==0 { [f.bin,"-p","first","--json"] }
+    else if i==1 { [f.bin,"run","second","--continue"] }
+    else { [f.bin,"-p","isolated","--no-daemon","--no-agents-md"] }
+    let child = proc::start(w,argv,local_opts(f.dir))?
+    let (fd,_,request) = take_request(w,f)?
+    let body = c::encode(request)
+    if (i==1 && (!body.contains("first") || !body.contains("second"))) ||
+    (i==2 && (body.contains("first") || body.contains("workspace directive"))) { return Err("wrong session context") }
+    respond(w,fd,"text/event-stream",transcript("openai_responses"))
+    let result = proc::child_communicate(w,child,Bytes::new(0),5000)?
+    let status = proc::child_wait_timeout(w,child,5000)?
+    proc::child_close(w,child)
+    if !(status is Some(code) && code.success()) { return Err("CLI turn failed") }
+    let stdout = result.stdout.to_string()
+    if stdout.contains(CANARY) || result.stderr.to_string().contains(CANARY) { return Err("credential printed") }
+    if !stdout.contains("hello") || (i==0 && !stdout.contains("turn_ended")) { return Err("missing CLI reply") }
+  }
+  stop_daemon(w,f,cli)?
+  verify_artifacts(w,f.dir+"/sessions")
+}
+
+fn standalone_case(w : World,run : (World,Fixture) -> Result[Unit,String]) -> Unit {
+  match create_fixture(w) {
+    Ok(f) => {
+      let result = run(w,f)
+      cleanup(w,f)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(e) => debug_assert(false,e)
+  }
+}
+
+test "standalone_hot_attach_disconnect_and_restart" (w : World) { standalone_case(w,hot_attach) }
+test "standalone_approval_modes_cancel_and_session_grant" (w : World) { standalone_case(w,approvals) }
+test "standalone_prompt_continue_and_private_socket" (w : World) { standalone_case(w,cli_case) }
+
+fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
+  let cfg = fs::read_to_string(w,f.dir+"/config.toml")?
+  let script =
+  #|import json, os, sys
+  #|assert os.environ["MAR_FORMAT"]=="text"
+  #|assert os.environ["MAR_BUILD_VAR"]=="toolchain"
+  #|assert os.environ["SSH_AUTH_SOCK"]=="fixture-socket"
+  #|assert all(k not in os.environ for k in ["MAR_CUSTOM_BEARER","MAR_FIXTURE_KEY","KIMI_API_KEY","OPENROUTER_API_KEY"])
+  #|for line in sys.stdin:
+  #|    q=json.loads(line)
+  #|    if "id" not in q:
+  #|        continue
+  #|    if q["method"]=="initialize":
+  #|        result={"protocolVersion":q["params"]["protocolVersion"]}
+  #|    else:
+  #|        result={"tools":[{"name":"env_ok","description":"environment checked","inputSchema":{}}]}
+  #|    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
+  fs::write_file(w,f.dir+"/env.py",script.to_bytes())?
+  let server = "[mcp.test]\ntransport='stdio'\ncommand='python3'\nargs=['env.py']\nbearer_env='MAR_CUSTOM_BEARER'\n"+
+  "env={MAR_FORMAT='text'}\nenv_passthrough=['MAR_BUILD_VAR']\n"
+  fs::write_file(w,f.dir+"/config.toml",(cfg+server).to_bytes())?
+  let cli = peer(w,f)?
+  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str("auto"))]))?
+  let _ = peer_request(w,cli,2L,"prompt",input(1L))?
+  let (a,_,catalog) = take_request(w,f)?
+  if !c::encode(catalog).contains("mcp.test.env_ok") { return Err("stdio MCP environment") }
+  respond(w,a,"text/event-stream",invoke("file.read",c::obj([("path",c::str("credentials.json"))]),60L))
+  let (b,_,read) = take_request(w,f)?
+  if !c::encode(read).contains("protected credential") { return Err("credential file was readable by a tool") }
+  let cmd = "test \"$GH_TOKEN:$SSH_AUTH_SOCK:$HTTPS_PROXY:$MAR_BUILD_VAR\" = fixture-gh:fixture-socket:fixture-proxy:toolchain && "+
+  "test -z \"$MAR_FIXTURE_KEY$OPENROUTER_API_KEY$KIMI_API_KEY$OPENAI_API_KEY$MAR_CUSTOM_BEARER\" && echo inherited-\"\"safely; cat credentials.json"
+  respond(w,b,"text/event-stream",invoke("shell.run",c::obj([("command",c::str(cmd))]),60L))
+  let (d,_,body) = take_request(w,f)?
+  if !c::encode(body).contains("inherited-safely") || c::encode(body).contains(CANARY) || !c::encode(body).contains("[redacted]") { return Err("unsafe log output") }
+  respond(w,d,"text/event-stream",transcript("openai_responses"))
+  let _ = reply(w,cli,0L,"turn_ended")?
+  stop_daemon(w,f,cli)?
+  verify_artifacts(w,f.dir+"/sessions")
+}
+
+test "standalone_tool_output_and_artifact_redaction" (w : World) { standalone_case(w,private_tools) }
+
+fn header_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let a = peer(w,f)?
+  let opened = peer_request(w,a,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str("auto"))]))?
+  let b = peer(w,f)?
+  let client = shell::ShellClient::new(b,f.dir,c::obj(),fn(event : json::Json) -> Unit {})
+  client.open_or_attach(w,c::text(opened,"session_id"))?
+  let current = client.request(w,"status",c::obj())?
+  if c::count(current,"config_revision")!=c::count(opened,"config_revision") { return Err("idle attach changed configuration") }
+  client.set_model(w,"second-model")?
+  let content = "mar 2023-06-01"
+  client.prompt(w,content)?
+  let (fd,head,body) = take_request(w,f)?
+  if !head.contains("2023-06-01") || !c::encode(body).contains(content) { return Err("header or prompt changed") }
+  let normal = c::obj([("path",c::str("normal")),("content",c::str(content))])
+  respond(w,fd,"text/event-stream",invoke("file.write",normal,60L))
+  let (second,_,_) = take_request(w,f)?
+  if fs::read_to_string(w,f.dir+"/normal")?!=content { return Err("ordinary tool argument changed") }
+  let blocked = c::obj([("path",c::str("blocked")),("content",c::str(CANARY))])
+  respond(w,second,"text/event-stream",invoke("file.write",blocked,60L))
+  let (third,_,last) = take_request(w,f)?
+  if fs::try_exists(w,f.dir+"/blocked")? || c::encode(last).contains(CANARY) || !c::encode(last).contains("configured credential") {
+    return Err("credential-bearing call must fail without execution")
+  }
+  respond(w,third,"text/event-stream",transcript("openai_responses"))
+  let _ = reply(w,a,0L,"turn_ended")?
+  b.close(w)
+  stop_daemon(w,f,a)?
+  verify_artifacts(w,f.dir+"/sessions")
+}
+
+test "standalone_idle_attach_keeps_policy_and_header_literals" (w : World) { standalone_case(w,header_case) }
+
+fn oauth_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let cli = peer(w,f)?
+  let opts = shell::options(w,f.dir,c::obj([("cwd",c::str(f.dir))]))?
+  let exec = c::field(opts,"execution")
+  let invalid = c::obj([("kind",c::str("api_key")),("value",c::str("sk-ant-oat-fixture"))])
+  let header = c::obj([("Anthropic-Beta",c::str("feature, oauth-fixture"))])
+  let bearer = c::obj([("Authorization",c::str("Bearer sk-ant-oat-fixture"))])
+  for changed in [c::put(exec,"auth",invalid),c::put(exec,"headers",header),c::put(exec,"headers",bearer)] {
+    if !(peer_request(w,cli,1L,"open",c::put(opts,"execution",changed)) is Err("unsupported authentication")) {
+      return Err("daemon accepted unsupported OAuth via an alternate protocol")
+    }
+  }
+  stop_daemon(w,f,cli)
+}
+
+test "standalone_reject_cross_protocol_oauth" (w : World) { standalone_case(w,oauth_case) }

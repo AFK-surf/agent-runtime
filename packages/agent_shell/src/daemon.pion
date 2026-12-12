@@ -1,0 +1,398 @@
+import "agent_core" as c
+import "agent_runtime" as rt
+import "agent_model" as model
+import "json"
+import "net"
+import "fs"
+import "os"
+
+struct Peer {
+  serial : Int
+  fd : Int
+  writes : net::WriteQueue
+  mut pending : String
+  mut slot : String
+  mut dead : Bool
+}
+
+struct Slot {
+  input : Channel[rt::Mail]
+  queued : AtomicInt
+  mut session : String
+  initial : model::Cancellation
+  mut background : Bool
+  mut touched : Int64
+  mut running : Bool
+}
+
+struct Output {
+  slot : String
+  line : String
+}
+
+struct Hub {
+  root : String
+  poll : net::Poller
+  wake : net::WakeHandle
+  out : Channel[Output]
+  supervisor : rt::Supervisor
+  alarms : Channel[rt::Alarm]
+  peers : Map[Int,Peer]
+  slots : Map[String,Slot]
+  start : Int64
+  mut next : Int
+  mut listing : Int
+  mut stopping : Bool
+  mut stopper : Int
+}
+
+fn watch(w : World,h : Hub,p : Peer,result : net::FlushResult) -> Unit {
+  if result is net::FlushResult::Error || net::wq_pending(p.writes)>8388608 { p.dead=true; return }
+  if !net::poller_mod(w,h.poll,p.fd,net::interest(true,!net::wq_is_empty(p.writes))) { p.dead=true }
+}
+
+fn write_line(w : World,h : Hub,p : Peer,line : String) -> Unit {
+  if !p.dead { watch(w,h,p,net::wq_send_result(w,p.fd,p.writes,line+"\n")) }
+}
+
+fn respond(w : World,h : Hub,p : Peer,id : json::Json,reply : Result[json::Json,String]) -> Unit {
+  write_line(w,h,p,c::encode(c::response(id,reply)))
+}
+
+fn add_peer(w : World,h : Hub,fd : Int) -> Unit {
+  if h.peers.length()>=256 || !prepare(w,fd) || !net::poller_add(w,h.poll,fd,net::EV_READ) {
+    tcp_close(w,fd)
+    return
+  }
+  h.next+=1
+  h.peers.set(fd,Peer::{serial:h.next,fd:fd,writes:net::write_queue_new(),pending:"",slot:"",dead:false})
+}
+
+fn start_slot(w : World,s : Scope,h : Hub,id : String) -> Result[Slot,String] {
+  if h.slots.length()>=128 { return Err("daemon session capacity reached") }
+  let box = h.supervisor.reserve(id)?
+  let input : Channel[rt::Mail] = Channel::new(66)
+  let queued = AtomicInt::new(0)
+  let initial = model::cancellation()
+  let alarms = h.alarms
+  let out = h.out
+  let wake = h.wake
+  // A busy writer must not block the poller while delivering its own events.
+  spawn(s,fn() -> Unit {
+    while input.recv() is Some(mail) {
+      let _ = queued.fetch_add(-1)
+      if !box.send(mail) { break }
+    }
+    let _ = box.send(rt::Mail::End)
+  })
+  spawn(s,fn() -> Unit {
+    rt::run_slot(w,s,alarms,box,fn(value : json::Json) -> Unit {
+      let _ = out.send(Output::{slot:id,line:c::encode(value)})
+      let _ = net::waker_wake(w,wake)
+    },false,initial)
+    input.close()
+    let _ = out.send(Output::{slot:id,line:""})
+    let _ = net::waker_wake(w,wake)
+  })
+  let slot = Slot::{input:input,queued:queued,session:"",running:false,initial:initial,background:false,touched:clock_monotonic_us()}
+  h.slots.set(id,slot)
+  Ok(slot)
+}
+
+fn by_session(h : Hub,id : String) -> String {
+  if id!="" {
+    for key in h.slots.keys() {
+      if h.slots.get(key) is Some(slot) && slot.session==id { return key }
+    }
+  }
+  ""
+}
+
+fn submit(p : Peer,slot : Slot,id : json::Json,method : String,params : json::Json) -> Result[Unit,String] {
+  if slot.queued.load()>=64 { return Err("session queue full") }
+  // Reused fds and identical request IDs from different peers cannot collide.
+  let route = c::obj([("fd",c::num(p.fd.to_int64())),("client",c::num(p.serial.to_int64())),("id",id),("method",c::str(method))])
+  let request = frame(c::str(c::encode(route)),if method=="attach" { "status" } else { method },params)
+  slot.touched=clock_monotonic_us()
+  let _ = slot.queued.fetch_add(1)
+  if !slot.input.send(rt::Mail::Host(c::encode(request))) { return Err("session closed") }
+  Ok(())
+}
+
+fn activity(h : Hub) -> (Int64,Int64) {
+  let mut turns = 0L
+  let mut attached = 0L
+  for key in h.slots.keys() {
+    if h.slots.get(key) is Some(slot) && (slot.running || slot.background) { turns+=1L }
+  }
+  for fd in h.peers.keys() {
+    if h.peers.get(fd) is Some(peer) && peer.slot!="" { attached+=1L }
+  }
+  (turns,attached)
+}
+
+fn route(w : World,s : Scope,h : Hub,p : Peer,req : c::Request) -> Result[Unit,String] {
+  let method = req.method
+  let params = req.params
+  let session = c::text(params,"session_id")
+  if method=="daemon_ping" {
+    let (turns,attached) = activity(h)
+    respond(w,h,p,req.id,Ok(c::obj([("version",c::str(VERSION)),("protocol",c::str(PROTOCOL)),("pid",c::num(os::pid(w).to_int64())),
+      ("uptime",c::num((clock_monotonic_us()-h.start)/1000000L)),("active_sessions",c::num(h.slots.length().to_int64())),
+      ("active_turns",c::num(turns)),("attached_peers",c::num(attached))])))
+    return Ok(())
+  }
+  if method=="daemon_stop" {
+    // An attachment can race the upgrade client's ping.
+    if c::enabled(params,"if_idle") {
+      let (turns,attached) = activity(h)
+      if turns!=0L || attached!=0L { return Err("daemon became busy") }
+    }
+    respond(w,h,p,req.id,Ok(c::obj()))
+    h.stopper=p.fd
+    h.stopping=true
+    return Ok(())
+  }
+  if method=="list_sessions" {
+    let running : Array[String] = []
+    for key in h.slots.keys() {
+      if h.slots.get(key) is Some(slot) && slot.running { running.push(slot.session) }
+    }
+    if h.listing>=4 { return Err("too many concurrent listings") }
+    h.listing+=1
+    let root = h.root
+    let limit = c::count(params,"limit",9223372036854775807L)
+    let ids = running.join(",")
+    let out = h.out
+    let wake = h.wake
+    let route = c::encode(c::obj([("fd",c::num(p.fd.to_int64())),("client",c::num(p.serial.to_int64())),("id",req.id)]))
+    spawn(s,fn() -> Unit {
+      let result = list_sessions(w,root,ids.split(","),limit)
+      let _ = out.send(Output::{slot:"",line:c::encode(c::response(c::str(route),result))})
+      let _ = net::waker_wake(w,wake)
+    })
+    return Ok(())
+  }
+  if method=="detach" {
+    p.slot=""
+    respond(w,h,p,req.id,Ok(c::obj()))
+    return Ok(())
+  }
+  if method=="attach" {
+    let key = by_session(h,session)
+    if key=="" { return Err("session not active") }
+    p.slot=key
+  }
+  if method=="open" {
+    let cwd = c::text(params,"cwd")
+    if !c::enabled(params,"recover_only") && cwd=="" { return Err("open requires cwd") }
+    if by_session(h,session)!="" { return Err("session already active; use attach") }
+    let raw = if params.get("execution").is_none() && !c::enabled(params,"recover_only") {
+      options(w,h.root,params)?
+    } else if !c::enabled(params,"recover_only") {
+      let path = fs::canonicalize(w,cwd)?
+      if !(fs::stat(w,path)?.kind is fs::FileKind::Dir) { return Err("invalid cwd") }
+      c::put(params,"workspace",c::str(path))
+    } else { params }
+    let opts = protect(w,h.root,raw)?
+    h.next+=1
+    let key = h.next.to_string()
+    let slot = start_slot(w,s,h,key)?
+    // Reserve before any other peer can open this id. The open reply
+    // replaces it with the durable id or clears it on failure.
+    slot.session=session
+    p.slot=key
+    let result = submit(p,slot,req.id,method,opts)
+    if result.is_err() { slot.session=""; slot.input.close(); p.slot="" }
+    return result
+  }
+  let slot = match h.slots.get(p.slot) { Some(slot) => slot; None => return Err("open or attach first") }
+  if session!="" && slot.session!=session { return Err("wrong session") }
+  let value = if method=="retune" {
+    let safe = protect(w,h.root,params)?
+    if params.get("approval_policy").is_none() { c::remove_keys(safe,["approval_policy"]) } else { safe }
+  } else { params }
+  submit(p,slot,req.id,method,value)
+}
+
+fn read_peer(w : World,s : Scope,h : Hub,p : Peer) -> Unit {
+  let b = StringBuilder::new()
+  match net::tcp_read_nb_result(w,p.fd,b,65536) {
+    Bytes(_) => p.pending+=b.to_string()
+    WouldBlock => return
+    _ => { p.dead=true; return }
+  }
+  if p.pending.length()>8388608 { p.dead=true; return }
+  while !h.stopping && !p.dead {
+    let n = p.pending.index_of("\n")
+    if n<0 { return }
+    let line = p.pending.slice(0,n)
+    p.pending=p.pending.slice(n+1,p.pending.length())
+    match c::parse_request(line,true) {
+      Err(_) => respond(w,h,p,c::field(c::decode(line).unwrap_or(c::obj()),"id"),Err("invalid daemon request"))
+      Ok(req) => if route(w,s,h,p,req) is Err(e) { respond(w,h,p,req.id,Err(e)) }
+    }
+  }
+}
+
+fn deliver(w : World,h : Hub,item : Output) -> Unit {
+  let key = item.slot
+  if key=="" {
+    h.listing-=1
+    let value = c::decode(item.line).unwrap_or(c::obj())
+    send_reply(w,h,value,c::decode(c::text(value,"id")).unwrap_or(c::obj()))
+    return
+  }
+  let slot = match h.slots.get(key) { Some(slot) => slot; None => return }
+  slot.touched=clock_monotonic_us()
+  if item.line=="" {
+    for fd in h.peers.keys() {
+      if h.peers.get(fd) is Some(p) && p.slot==key { p.slot="" }
+    }
+    h.supervisor.release(key)
+    let _ = h.slots.remove(key)
+    return
+  }
+  let value = c::decode(item.line).unwrap_or(c::obj())
+  let event = c::text(value,"event")
+  if event!="" {
+    let live = c::field(value,"live")
+    if c::text(live,"kind")=="tasks" { slot.background=c::items(live,"tasks").length()>0 }
+    if event=="turn_started" { slot.running=true }
+    if event=="turn_ended" { slot.running=false }
+    for fd in h.peers.keys() {
+      if h.peers.get(fd) is Some(p) && p.slot==key { write_line(w,h,p,item.line) }
+    }
+    return
+  }
+  let route = c::decode(c::text(value,"id")).unwrap_or(c::obj())
+  if c::text(route,"method")=="open" {
+    slot.session=c::text(c::field(value,"result"),"session_id")
+    if slot.session=="" { slot.input.close() }
+  }
+  send_reply(w,h,value,route)
+}
+
+fn send_reply(w : World,h : Hub,value : json::Json,route : json::Json) -> Unit {
+  if h.peers.get(c::count(route,"fd").to_int()) is Some(p) && p.serial.to_int64()==c::count(route,"client") {
+    write_line(w,h,p,c::encode(c::put(value,"id",c::field(route,"id"))))
+  }
+}
+
+fn sweep(w : World,h : Hub) -> Unit {
+  for fd in h.peers.keys() {
+    if h.peers.get(fd) is Some(p) && (p.dead || h.stopping) {
+      let _ = net::poller_del(w,h.poll,fd)
+      tcp_close(w,fd)
+      let _ = h.peers.remove(fd)
+    }
+  }
+}
+
+fn reactor(w : World,s : Scope,h : Hub,listener : Int) -> Unit {
+  let poll = h.poll
+  let mut sweep_due = clock_monotonic_us()+1000000L
+  while !h.stopping {
+    if clock_monotonic_us()>=sweep_due {
+      let now = clock_monotonic_us()
+      let attached : Map[String,Bool] = Map::new()
+      for fd in h.peers.keys() { if h.peers.get(fd) is Some(p) { attached.set(p.slot,true) } }
+      for key in h.slots.keys() {
+        if h.slots.get(key) is Some(slot) && !slot.running && !slot.background && slot.session!="" &&
+        attached.get(key).is_none() && now-slot.touched>60000000L { slot.input.close() }
+      }
+      sweep_due=now+1000000L
+    }
+    if listener<0 && h.peers.length()==0 { break }
+    if listener>=0 && os::terminated_signal(w)!=0 { break }
+    let n = net::poller_wait(w,poll,200)
+    if n<0 { break }
+    for i in 0..n {
+      if h.stopping { break }
+      let fd = poll.fds[i]
+      if fd==listener {
+        if net::tcp_accept_nb_result(w,fd) is net::AcceptResult::Accepted(socket_fd) { add_peer(w,h,socket_fd) }
+      } else if fd==net::waker_fd(h.wake) {
+        let _ = net::waker_drain(w,h.wake)
+        while h.out.try_recv() is Ok(Some(item)) { deliver(w,h,item) }
+      } else if h.peers.get(fd) is Some(peer) {
+        if net::has_event(poll.events[i],net::EV_WRITE) { watch(w,h,peer,net::wq_flush_result(w,fd,peer.writes)) }
+        read_peer(w,s,h,peer)
+      }
+    }
+    if !h.stopping { sweep(w,h) }
+  }
+  h.stopping=true
+  if listener>=0 {
+    let _ = net::poller_del(w,poll,listener)
+    tcp_close(w,listener)
+    let _ = fs::remove_file(w,h.root+"/daemon.sock")
+  }
+  if h.peers.get(h.stopper) is Some(peer) && !peer.dead && !net::wq_is_empty(peer.writes) {
+    // Bound shutdown even if the requester stops reading.
+    if net::poller_new(w) is Ok(flush) {
+      let until = clock_monotonic_us()+1000000L
+      if net::poller_add(w,flush,peer.fd,net::EV_WRITE) {
+        while clock_monotonic_us()<until && net::wq_flush_result(w,peer.fd,peer.writes) is net::FlushResult::WouldBlock {
+          if net::poller_wait(w,flush,100)<0 { break }
+        }
+      }
+      net::poller_close(w,flush)
+    }
+  }
+  sweep(w,h)
+  for key in h.slots.keys() {
+    if h.slots.get(key) is Some(slot) { slot.initial.cancel(w); slot.input.close() }
+  }
+  while h.slots.length()>0 || h.listing>0 {
+    if h.out.recv() is Some(item) { deliver(w,h,item) }
+  }
+  h.alarms.close()
+  h.out.close()
+}
+
+fn serve(w : World,root : String,listener : Int,local : Int) -> Result[Unit,String] {
+  let poll = net::poller_new(w)?
+  let wake = net::poller_waker_new(w,poll)?
+  if listener>=0 && !net::poller_add(w,poll,listener,net::EV_READ) {
+    net::waker_close(w,poll,wake)
+    net::poller_close(w,poll)
+    return Err("cannot monitor listener")
+  }
+  scope(w,fn(s : Scope) -> Unit {
+    let supervisor = rt::supervisor(512)
+    let h = Hub::{root:root,supervisor:supervisor,alarms:supervisor.start_clock(w,s),poll:poll,wake:wake,
+      out:Channel::new(1024),peers:Map::new(),slots:Map::new(),start:clock_monotonic_us(),next:0,listing:0,stopping:false,stopper:-1}
+    if local>=0 { add_peer(w,h,local) }
+    reactor(w,s,h,listener)
+  })
+  net::waker_close(w,poll,wake)
+  net::poller_close(w,poll)
+  Ok(())
+}
+
+fn locked(w : World,root : String,file : fs::File) -> Result[Unit,String] {
+  if !fs::try_lock(w,file)? { return Err("daemon already running") }
+  let path = root+"/daemon.sock"
+  if fs::lstat(w,path) is Ok(meta) {
+    if !(meta.kind is fs::FileKind::Other) { return Err("refusing to replace daemon.sock") }
+    fs::remove_file(w,path)?
+  }
+  let fd = listen(w,path)?
+  let pid = root+"/daemon.pid"
+  let result = if fs::write_atomic(w,pid,os::pid(w).to_string().to_bytes()).is_err() { Err("cannot publish daemon pid") }
+  else { serve(w,root,fd,-1) }
+  if result.is_err() {
+    tcp_close(w,fd)
+    let _ = fs::remove_file(w,path)
+  }
+  let _ = fs::remove_file(w,pid)
+  result
+}
+
+pub fn daemon(w : World,root : String) -> Result[Unit,String] {
+  let file = fs::open_append(w,root+"/daemon.lock")?
+  let result = locked(w,root,file)
+  fs::close(w,file)?
+  result
+}

@@ -7,14 +7,15 @@ license = "MIT"
 agent_core = { path = "../agent_core" }
 agent_store = { path = "../agent_store" }
 agent_runtime = { path = "../agent_runtime" }
+agent_shell = { path = "../agent_shell" }
 json = { workspace = true }
 os = { std = true }
+net = { std = true }
+fs = { std = true }
 
 [test]
 build_bin = true
 
 [dev-dependencies]
 proc = { std = true }
-fs = { std = true }
-net = { std = true }
 http1 = { workspace = true }

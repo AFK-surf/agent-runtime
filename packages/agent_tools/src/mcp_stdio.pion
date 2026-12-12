@@ -1,0 +1,80 @@
+import "agent_core" as c
+import "agent_model" as m
+import "json"
+import "proc"
+
+// Each worker owns an initialized process for its operation. No pipe
+// handles escape into the serializable server descriptor or other workers.
+struct StdioSession {
+  child : proc::Child
+  stop : m::Cancellation
+  timeout_ms : Int64
+  mut pending : String
+  mut seq : Int64
+}
+
+fn exchange_line(w : World,session : StdioSession,method : String,params : json::Json) -> Result[json::Json,String] {
+  if session.stop.cancelled() { return Err("cancelled") }
+  let notify = method=="notifications/initialized"
+  session.seq+=1L
+  let base = c::obj([("jsonrpc",c::str("2.0")),("method",c::str(method)),("params",params)])
+  let raw = c::encode(if notify { base } else { c::put(base,"id",c::num(session.seq)) })+"\n"
+  if proc::child_write_stdin_str(w,session.child,raw)?!=raw.length() { return Err("MCP stdio short write") }
+  if notify { return Ok(c::obj()) }
+  let timeout = if method=="tools/call" { session.timeout_ms } else { 10000L }
+  let start = clock_monotonic_us()
+  while !session.stop.cancelled() {
+    if timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout { return Err("MCP stdio timeout") }
+    let i = session.pending.index_of("\n")
+    if i>=0 {
+      let line = session.pending.slice(0,i)
+      session.pending=session.pending.slice(i+1,session.pending.length())
+      let reply = c::decode(line)?
+      if reply.get("id").is_none() { continue }
+      if c::count(reply,"id")!=session.seq || reply.get("result").is_none() { return Err("MCP stdio RPC failed") }
+      return Ok(c::field(reply,"result"))
+    }
+    match proc::child_read_stdout_timeout(w,session.child,65536,50)? {
+      Timeout => continue
+      Eof => return Err("MCP stdio closed")
+      Data(b) => session.pending+=b.to_string()
+    }
+    if session.pending.length()>33554432 { return Err("oversized MCP stdio message") }
+  }
+  Err("cancelled")
+}
+
+fn stdio_exchange(w : World,session : StdioSession,method : String,params : json::Json) -> Result[json::Json,String] {
+  let hello = exchange_line(w,session,"initialize",init_params())?
+  if c::text(hello,"protocolVersion")!=MCP_VERSION { return Err("incompatible MCP version") }
+  let _ = exchange_line(w,session,"notifications/initialized",c::obj())?
+  if method=="tools/call" { return exchange_line(w,session,method,params) }
+  let seen : Array[String] = []
+  let tools : Array[json::Json] = []
+  let mut query = params
+  while seen.length()<1024 {
+    let page = exchange_line(w,session,method,query)?
+    for tool in c::items(page,"tools") { tools.push(tool) }
+    let next = c::text(page,"nextCursor")
+    if next=="" { return Ok(c::obj([("tools",c::arr(tools))])) }
+    if c::includes(seen,next) { return Err("repeated MCP cursor") }
+    seen.push(next)
+    query=c::obj([("cursor",c::str(next))])
+  }
+  Err("too many MCP pages")
+}
+
+fn stdio_rpc(w : World,server : json::Json,method : String,params : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
+  let argv = [c::text(server,"command")]
+  for arg in c::items(server,"args") { argv.push(arg.as_str().unwrap_or("")) }
+  let opts = proc::SpawnOptions::{..private_options(server),new_process_group:true,kill_group_on_reap:true,
+    stdin:proc::Stdio::Pipe,stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Null}
+  let child = match proc::start(w,argv,opts) { Ok(v) => v; Err(_) => return Err("cannot launch stdio MCP") }
+  if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid MCP child") }
+  let session = StdioSession::{child:child,stop:stop,timeout_ms:c::count(server,"timeout_ms"),pending:"",seq:0L}
+  let result = stdio_exchange(w,session,method,params)
+  proc::child_close_stdin(w,child)
+  if !(proc::child_wait_timeout(w,child,100) is Ok(Some(_))) { let _ = proc::child_terminate(w,child,200) }
+  proc::child_close(w,child)
+  result
+}

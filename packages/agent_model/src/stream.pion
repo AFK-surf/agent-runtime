@@ -185,10 +185,44 @@ fn ingest(s : Stream,raw : String) -> Bool {
   s.done || !s.error.is_null()
 }
 
-fn completed(s : Stream) -> json::Json {
+pub fn sensitive_header(name : String) -> Bool {
+  let key = http::ascii_lower(name)
+  key=="cookie" || key.contains("token") || key.contains("secret") || key.contains("key") ||
+  key.contains("password") || key.contains("credential") || key.contains("auth") ||
+  key=="pat" || key.starts_with("pat_") || key.starts_with("pat-") || key.ends_with("_pat") || key.ends_with("-pat")
+}
+
+pub fn auth_secrets(headers : json::Json,auth : json::Json) -> Array[String] {
+  let values : Array[String] = []
+  let raw = c::text(auth,"value")
+  if raw.length()>=8 { values.push(raw) }
+  for name in c::keys(headers) {
+    if !sensitive_header(name) && http::ascii_lower(name)!=http::ascii_lower(c::text(auth,"header")) { continue }
+    let value = c::text(headers,name)
+    if value.length()>=8 { values.push(value) }
+    if value.length()>=15 && http::ascii_lower(value).starts_with("bearer ") { values.push(value.slice(7,value.length())) }
+  }
+  values
+}
+
+pub fn forbidden_auth(value : String,headers : json::Json) -> Bool {
+  if value.contains("sk-ant-oat") { return true }
+  for name in c::keys(headers) {
+    let v = c::text(headers,name)
+    if v.contains("sk-ant-oat") || (http::ascii_lower(name)=="anthropic-beta" && http::ascii_lower(v).contains("oauth-")) { return true }
+  }
+  false
+}
+
+fn completed(s : Stream,secrets : Array[String] = []) -> json::Json {
   let calls : Array[json::Json] = []
   for part in s.calls {
-    calls.push(c::obj([("id",c::str(part.id)),("name",c::str(part.name)),("arguments",c::str(part.args.to_string()))]))
+    let raw = part.args.to_string()
+    let call = c::obj([("id",c::str(part.id)),("name",c::str(part.name))])
+    let decoded = if secrets.length()==0 { json::Json::Null } else { c::decode(raw).unwrap_or(json::Json::Null) }
+    if c::redact(raw,secrets)!=raw || !decoded.eq(c::redact_json(decoded,secrets)) {
+      calls.push(c::put(c::put(call,"arguments",c::str("{}")),"blocked",c::flag(true)))
+    } else { calls.push(c::put(call,"arguments",c::str(raw))) }
   }
   if s.protocol=="openai_chat_completions" && s.reasoning.length()>0 {
     s.context.push(block("reasoning_content",s.reasoning.to_string()))
@@ -205,22 +239,31 @@ pub fn run_request(w : World,fs : FileSystem,execution : json::Json,body : json:
     Ok(h) => h
     Err(e) => return Err(failure(0,"invalid_auth","",e,json::Json::Null))
   }
-  let s = stream(c::text(execution,"protocol"),emit)
+  let secrets : Array[String] = []
+  if c::enabled(execution,"standalone") {
+    for value in auth_secrets(headers,c::field(execution,"auth")) { secrets.push(value) }
+    for item in c::items(execution,"protected_values") {
+      if item.as_str() is Some(v) && v.length()>=8 && !c::includes(secrets,v) { secrets.push(v) }
+    }
+  }
+  let filter = Filter::{secrets:secrets,emit:emit,pending:"",thinking:false}
+  let s = stream(c::text(execution,"protocol"),fn(e : c::ModelEvent) -> Unit { filtered(filter,e) })
   let timeout = c::count(c::field(execution,"limits"),"read_timeout_ms",300000L).clamp(1L,2147483647L)
   let transport = Cancellation::{..stop,read_timeout_ms:timeout.to_int()}
   let reply = match request(w,endpoint(execution),"",headers,c::encode(body),transport,fn(raw : String) -> Bool { ingest(s,raw) }) {
     Ok(r) => r
     Err(_) => return Err(failure(0,"network","","provider connection failed",s.usage))
   }
+  flush_delta(filter,true)
   if reply.status>=300 || !s.error.is_null() {
     let data = c::decode(reply.body).unwrap_or(c::obj())
     let err = if s.error.is_null() { c::field(data,"error") } else { s.error }
     let code = c::text(err,"code",c::text(err,"type","provider_error"))
     let msg = safe_detail(c::text(err,"message"),headers,execution)
-    return Err(failure(reply.status,code,reply.request_id,msg,data.get("usage").unwrap_or(s.usage),c::text(err,"type")))
+    return Err(c::redact_json(failure(reply.status,code,reply.request_id,msg,data.get("usage").unwrap_or(s.usage),c::text(err,"type")),secrets))
   }
-  if !s.done { return Err(failure(0,"network",reply.request_id,"Response stream incomplete",s.usage)) }
-  Ok(completed(s))
+  if !s.done { return Err(failure(0,"network",c::redact(reply.request_id,secrets),"Response stream incomplete",s.usage)) }
+  Ok(c::redact_json(completed(s,secrets),secrets))
 }
 
 pub fn meter(raw : json::Json,execution : json::Json,step : json::Json,now : Int64) -> json::Json {
@@ -265,4 +308,34 @@ fn safe_detail(message : String,headers : json::Json,execution : json::Json) -> 
   }
   let result = buf.to_string().trim()
   if result=="" { "Provider request rejected" } else { result }
+}
+
+// A server can echo an auth header split across SSE events. Hold only
+// the possible prefix of a secret until the next delta disambiguates it.
+struct Filter {
+  secrets : Array[String]
+  emit : (c::ModelEvent) -> Unit
+  mut pending : String
+  mut thinking : Bool
+}
+
+fn flush_delta(f : Filter,final : Bool) -> Unit {
+  let (text,rest) = c::redact_chunk(f.pending,f.secrets,final)
+  f.pending=rest
+  if text!="" {
+    f.emit(if f.thinking { c::ModelEvent::ReasoningDelta(text) } else { c::ModelEvent::TextDelta(text) })
+  }
+}
+
+fn filtered(f : Filter,e : c::ModelEvent) -> Unit {
+  if f.secrets.length()==0 { f.emit(e); return }
+  let thinking = e is c::ModelEvent::ReasoningDelta(_)
+  if f.thinking!=thinking { flush_delta(f,true) }
+  f.thinking=thinking
+  match e {
+    TextDelta(t) => f.pending+=t
+    ReasoningDelta(t) => f.pending+=t
+    _ => { f.emit(e); return }
+  }
+  flush_delta(f,false)
 }

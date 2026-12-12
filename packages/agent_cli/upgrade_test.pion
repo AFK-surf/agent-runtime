@@ -1,0 +1,89 @@
+import "proc"
+import "agent_shell" as shell
+
+// Drive the actual client executable against a one-connection Unix peer.
+// Keep the old lock after EOF to exercise the writer teardown interval.
+fn upgrade_case(w : World) -> Result[Unit,String] {
+  let script =
+  #|import fcntl, json, os, socket, subprocess, sys, tempfile, time
+  #|binary, version, protocol = sys.argv[1:]
+  #|def check(action, info, stop=False, upgrade=False, wrong_id=False):
+  #|    with tempfile.TemporaryDirectory(prefix="mar-upgrade-") as root:
+  #|        env = dict(os.environ, MAR_HOME=root)
+  #|        path = root + "/daemon.sock"
+  #|        def command(name):
+  #|            return [binary, "daemon", name]
+  #|        def control(name):
+  #|            return subprocess.run(command(name), env=env, capture_output=True, timeout=6, check=True).stdout
+  #|        with open(root + "/daemon.lock", "a") as lock, socket.socket(socket.AF_UNIX) as server:
+  #|            fcntl.flock(lock, fcntl.LOCK_EX)
+  #|            server.bind(path)
+  #|            server.listen()
+  #|            server.settimeout(5)
+  #|            child = subprocess.Popen(command(action), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+  #|            methods = []
+  #|            try:
+  #|                conn, _ = server.accept()
+  #|                conn.settimeout(5)
+  #|                with conn, conn.makefile("rb") as stream:
+  #|                    for line in stream:
+  #|                        req = json.loads(line)
+  #|                        method = req["method"]
+  #|                        methods.append(method)
+  #|                        assert method in ("daemon_ping", "daemon_stop")
+  #|                        reply = dict(id=99 if wrong_id else req["id"], result=info if method=="daemon_ping" else {})
+  #|                        conn.sendall(json.dumps(reply).encode() + b"\n")
+  #|                        if method=="daemon_stop":
+  #|                            break
+  #|                server.close()
+  #|                os.unlink(path)
+  #|                if upgrade:
+  #|                    time.sleep(0.15)
+  #|                lock.close()
+  #|                out, err = child.communicate(timeout=8)
+  #|                assert methods[0]=="daemon_ping" and methods.count("daemon_stop")==int(stop), methods
+  #|                if upgrade:
+  #|                    assert child.returncode==0, err
+  #|                    live = json.loads(control("status"))
+  #|                    assert live["pid"]==json.loads(out)["pid"]
+  #|                    assert live["version"]==version and live["protocol"]==protocol
+  #|                    assert live["active_turns"]==live["attached_peers"]==0
+  #|                elif action=="start":
+  #|                    assert child.returncode!=0
+  #|                    if not wrong_id and "protocol" in info:
+  #|                        assert all(v.encode() in err for v in (info["version"], version, "mar daemon stop")), err
+  #|                else:
+  #|                    assert child.returncode==0, err
+  #|                    if action=="status":
+  #|                        assert json.loads(out)==info
+  #|            finally:
+  #|                if child.poll() is None:
+  #|                    child.terminate()
+  #|                    child.wait(timeout=5)
+  #|                if upgrade and os.path.exists(root + "/daemon.pid"):
+  #|                    control("stop")
+  #|legacy = dict(version="0.0.1", protocol=protocol, active_sessions=1)
+  #|modern = dict(legacy, active_turns=0, attached_peers=0)
+  #|check("status", legacy)
+  #|check("stop", dict(legacy, protocol="old"), stop=True)
+  #|for busy in (legacy, dict(modern, active_turns=1), dict(modern, attached_peers=1),
+  #|             dict(legacy, active_sessions=0, active_turns=0), dict(modern, active_turns="0")):
+  #|    check("start", busy)
+  #|check("start", modern, wrong_id=True)
+  #|check("start", dict(version="0.0.1", active_sessions=0))
+  #|check("start", modern, stop=True, upgrade=True)
+  #|check("start", dict(legacy, active_sessions=0), stop=True, upgrade=True)
+  #|check("start", dict(modern, version=version, protocol="old"), stop=True, upgrade=True)
+  let opts = proc::SpawnOptions::{..proc::spawn_options(),stdin:proc::Stdio::Null,stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Pipe}
+  let child = proc::start(w,["python3","-c",script,env_get(w,"PION_TEST_BIN").unwrap_or(""),shell::VERSION,shell::PROTOCOL],opts)?
+  let output = proc::child_communicate(w,child,Bytes::new(0),30000)
+  let status = proc::child_wait_timeout(w,child,1000)
+  proc::child_close(w,child)
+  let result = output?
+  if result.timed_out || !(status? is Some(code) && code.success()) { return Err("upgrade test failed "+result.stderr.to_string()) }
+  Ok(())
+}
+
+test "standalone_cross_version_daemon_control_and_idle_upgrade" (w : World) {
+  if upgrade_case(w) is Err(e) { debug_assert(false,e) }
+}

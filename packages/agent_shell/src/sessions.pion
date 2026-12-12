@@ -1,0 +1,61 @@
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+import "fs"
+
+fn describe(w : World,root : String,id : String,updated : Int64,running : Bool) -> Result[json::Json,String] {
+  let query = store::query(store::disk(w),root,id)?
+  let state = query.state()?
+  let mut created = 0L
+  let mut first = ""
+  let mut cursor = ""
+  while first=="" {
+    let rows = query.after(cursor,8)?
+    for event in rows {
+      cursor=c::text(event,"event_id")
+      if c::text(event,"type")=="SessionCreated" { created=c::count(event,"created_at_ms") }
+      if c::text(event,"type")=="InputAppended" { first=c::prefix(c::text(c::field(event,"input"),"content"),160); break }
+    }
+    if rows.length()<8 { break }
+  }
+  Ok(c::obj([("id",c::str(id)),("cwd",c::str(state.workspace)),("model",c::field(state.selection,"model")),
+    ("provider",c::field(state.selection,"profile_id")),("created_at",c::num(created)),("updated_at",c::num(updated)),
+    ("title",c::str(first)),("first_prompt",c::str(first)),("running",c::flag(running))]))
+}
+
+fn latest_time(w : World,dir : String) -> Result[Int64,String] {
+  let mut latest = ""
+  for file in fs::read_dir(w,dir)? {
+    if file.kind is fs::FileKind::File && (file.name.ends_with(".jsonl") || file.name.ends_with(".jsonl.zst")) && file.name>latest {
+      latest=file.name
+    }
+  }
+  if latest=="" { return Err("no session segments") }
+  Ok(fs::stat(w,dir+"/"+latest)?.mtime_ms.max(0L))
+}
+
+pub fn list_sessions(w : World,root : String,running : Array[String],limit : Int64) -> Result[json::Json,String] {
+  let dir = root+"/sessions"
+  let keys : Array[String] = []
+  if limit>0L && fs::try_exists(w,dir)? {
+    for entry in fs::read_dir(w,dir)? {
+      if !(entry.kind is fs::FileKind::Dir) || !c::valid_session(entry.name) { continue }
+      if latest_time(w,dir+"/"+entry.name+"/segments") is Ok(ms) {
+        let stamp = ms.to_string()
+        keys.push("0000000000000000000".slice(stamp.length(),19)+stamp+entry.name)
+      }
+    }
+  }
+  keys.sort()
+  keys.reverse()
+  let items : Array[json::Json] = []
+  for i in 0..keys.length() {
+    if items.length().to_int64()>=limit { break }
+    let key = keys[i]
+    let id = key.slice(19,key.length())
+    let mut ms = 0L
+    for j in 0..19 { ms=ms*10L+(key.code_unit_at(j)-48).to_int64() }
+    if describe(w,dir,id,ms,c::includes(running,id)) is Ok(row) { items.push(row) }
+  }
+  Ok(c::obj([("sessions",c::arr(items))]))
+}

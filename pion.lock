@@ -58,6 +58,13 @@ rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/sse"
 
 [[package]]
+name = "toml"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
+rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
+subdir = "packages/toml"
+
+[[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"

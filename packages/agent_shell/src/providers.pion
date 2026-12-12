@@ -1,0 +1,208 @@
+import "agent_core" as c
+import "agent_model" as model_api
+import "agent_store" as store
+import "agent_tools" as tools
+import "fs"
+import "os"
+import "json"
+
+fn preset(name : String) -> json::Json {
+  let (protocol,url,key,model,window,output) = match name {
+    "openai" => ("openai_responses","https://api.openai.com/v1","OPENAI_API_KEY","gpt-4.1",128000L,8192L)
+    "anthropic" => ("anthropic_messages","https://api.anthropic.com","ANTHROPIC_API_KEY","claude-sonnet-4-5",200000L,8192L)
+    "deepseek" => ("openai_chat","https://api.deepseek.com","DEEPSEEK_API_KEY","deepseek-chat",64000L,4096L)
+    "openrouter" => ("openai_chat","https://openrouter.ai/api/v1","OPENROUTER_API_KEY","openai/gpt-4.1",128000L,8192L)
+    "gemini" => ("openai_chat","https://generativelanguage.googleapis.com/v1beta/openai","GEMINI_API_KEY","gemini-2.5-flash",128000L,8192L)
+    "kimi" => ("openai_chat","https://api.moonshot.ai/v1","MOONSHOT_API_KEY","kimi-k2-0711-preview",128000L,4096L)
+    "ollama" => ("openai_chat","http://127.0.0.1:11434/v1","","llama3.2",8192L,2048L)
+    "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
+    _ => return c::obj()
+  }
+  c::obj([("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
+    ("default_model",c::str(model)),("context_window",c::num(window)),("max_output_tokens",c::num(output))])
+}
+
+fn env_value(w : World,key : String) -> String {
+  if key=="" { return "" }
+  env_get(w,key).unwrap_or("").trim()
+}
+
+pub fn provider(w : World,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
+  let p = preset(name).merge_object(c::field(config,"providers").get(name).unwrap_or(c::obj()))?
+  let protocol = match c::text(p,"protocol") {
+    "openai_chat" => "openai_chat_completions"
+    "codex_responses" => "openai_codex_responses"
+    "anthropic_messages" => "anthropic_messages"
+    "openai_responses" => "openai_responses"
+    _ => return Err("unknown provider or protocol (configure providers in config.toml)")
+  }
+  let headers = p.get("headers").unwrap_or(c::obj())
+  if headers.as_obj().is_none() { return Err("invalid headers") }
+  for key in c::keys(headers) {
+    if headers.get_str(key).is_none() || c::text(headers,key).contains("sk-ant-oat") { return Err("invalid header") }
+  }
+  let limits = c::obj([("context_window",c::num(c::count(config,"context_window",c::count(p,"context_window")))),
+    ("max_output_tokens",c::num(c::count(config,"max_output_tokens",c::count(p,"max_output_tokens"))))])
+  let selected = if model!="" { model } else { c::text(p,"default_model") }
+  let mut exec = c::obj([("profile_id",c::str(name)),("protocol",c::str(protocol)),("model",c::str(selected)),
+    ("base_url",c::field(p,"base_url")),("limits",limits),("execution_revision",c::str("1")),("headers",headers)])
+  let _ = c::selection(exec)?
+  let entry = c::field(auth,name)
+  let file = c::text(entry,"key_file")
+  let mut key = env_value(w,c::text(p,"api_key_env"))
+  if key=="" && name=="kimi" { key=env_value(w,"KIMI_API_KEY") }
+  if key=="" { key=c::text(entry,"api_key") }
+  if protocol=="openai_codex_responses" {
+    if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires a 0600 access token file (mar auth set codex --key-file PATH)") }
+    exec=c::put(exec,"auth",c::obj([("kind",c::str("key_file")),("path",c::str(file))]))
+  } else {
+    if file!="" || key.starts_with("sk-ant-oat") || key.starts_with("Bearer ") || key.contains("\r") || key.contains("\n") {
+      return Err("only API keys are supported for this provider")
+    }
+    if key=="" && (name!="ollama" && !c::enabled(p,"anonymous")) { return Err("missing API key (use mar auth set PROVIDER --stdin)") }
+    exec=c::put(exec,"auth",if key=="" { c::obj([("kind",c::str("none"))]) } else {
+      c::obj([("kind",c::str("api_key")),("value",c::str(key))])
+    })
+  }
+  Ok(exec)
+}
+
+pub fn mcp_servers(w : World,config : json::Json) -> Result[json::Json,String] {
+  let servers : Array[json::Json] = []
+  let entries = c::field(config,"mcp")
+  for name in c::keys(entries) {
+    let entry = c::field(entries,name)
+    let mut server = c::obj([("name",c::str(name)),("standalone",c::flag(true))])
+    let token = env_value(w,c::text(entry,"bearer_env"))
+    if c::text(entry,"bearer_env")!="" && token=="" { return Err("missing MCP bearer environment variable") }
+    if token!="" { server=c::put(server,"token",c::str(token)) }
+    match c::text(entry,"transport") {
+      "stdio" => {
+        if c::text(entry,"command")=="" { return Err("missing MCP command") }
+        let mut env = entry.get("env").unwrap_or(c::obj())
+        if env.as_obj().is_none() || (entry.get("env_passthrough").is_some() && entry.get_array("env_passthrough").is_none()) {
+          return Err("invalid MCP environment")
+        }
+        for key in c::keys(env) {
+          if !valid_name(key) || env.get_str(key).is_none() { return Err("invalid MCP environment entry") }
+        }
+        for item in c::items(entry,"env_passthrough") {
+          let key = item.as_str().unwrap_or("")
+          if !valid_name(key) { return Err("invalid MCP passthrough name") }
+          if env.get(key).is_none() && env_get(w,key) is Some(v) { env=c::put(env,key,c::str(v)) }
+        }
+        server=c::put(server,"env",env)
+        if entry.get("timeout_ms").is_some() {
+          if c::count(entry,"timeout_ms")<=0L { return Err("invalid MCP timeout") }
+          server=c::put(server,"timeout_ms",c::field(entry,"timeout_ms"))
+        }
+        let args = c::items(entry,"args")
+        for arg in args { if arg.as_str().is_none() { return Err("invalid MCP argument") } }
+        server=c::put(c::put(server,"command",c::field(entry,"command")),"args",c::arr(args))
+      }
+      "unix_http" => {
+        server=c::put(server,"unix_sock",c::field(entry,"socket_path"))
+        if entry.get("url").is_some() { server=c::put(server,"url",c::field(entry,"url")) }
+      }
+      "http" => server=c::put(server,"url",c::field(entry,"url"))
+      _ => return Err("invalid MCP transport")
+    }
+    servers.push(server)
+  }
+  Ok(c::arr(servers))
+}
+
+// Build in the initiating client so changes to its environment take effect
+// even when the daemon predates the login. This value must never be logged.
+pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,String] {
+  let cfg = config(w,root)?
+  let auth = credentials(w,root)?
+  let id = c::text(args,"session_id")
+  let sessions = root+"/sessions"
+  let mut workspace = os::cwd(w)?
+  let mut name = c::text(cfg,"default_provider","openai")
+  let mut model = c::text(cfg,"default_model")
+  if id!="" {
+    let state = store::query(store::disk(w),sessions,id)?.state()?
+    workspace=state.workspace
+    name=c::text(state.selection,"profile_id",name)
+    model=c::text(state.selection,"model",model)
+  }
+  if c::text(args,"provider",name)!=name { model="" }
+  name=c::text(args,"provider",name)
+  model=c::text(args,"model",model)
+  let cwd = fs::canonicalize(w,c::text(args,"cwd",workspace))?
+  if !(fs::stat(w,cwd)?.kind is fs::FileKind::Dir) || (id!="" && workspace!=cwd) { return Err("invalid or changed session workspace") }
+  let approval = c::text(args,"approval",c::text(cfg,"approval_policy","ask"))
+  check_policy(approval)?
+  let prompt = "You are a coding assistant. Use call for tools, and tool.help to inspect arguments."+
+  if c::enabled(args,"no_agents_md") { "" } else { instructions(w,cwd)? }
+  let exec = provider(w,cfg,name,model,auth)?
+  let servers = mcp_servers(w,cfg)?
+  let mut opts = c::obj([("standalone",c::flag(true)),("data_dir",c::str(sessions)),("workspace",c::str(cwd)),("cwd",c::str(cwd)),
+    ("execution",exec),("system_prompt",c::str(prompt)),("approval_policy",c::str(approval)),("mcp_servers",servers)])
+  if id!="" { opts=c::put(opts,"session_id",c::str(id)) }
+  Ok(opts)
+}
+
+pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {
+  let policy = c::text(params,"approval_policy","ask")
+  check_policy(policy)?
+  let execution = c::field(params,"execution")
+  let auth = c::field(execution,"auth")
+  let value = c::text(auth,"value")
+  if c::text(auth,"kind")=="key_file" && c::text(execution,"protocol")!="openai_codex_responses" {
+    return Err("key_file is only supported with Codex")
+  }
+  if c::text(execution,"protocol")=="anthropic_messages" && (c::text(auth,"kind")!="api_key" || value.starts_with("sk-ant-oat")) {
+    return Err("Anthropic requires an API key")
+  }
+  let files = [c::str(root+"/credentials.json"),c::str(root+"/config.toml")]
+  let headers = c::field(execution,"headers")
+  if model_api::forbidden_auth(value,headers) { return Err("unsupported authentication") }
+  let secrets : Array[json::Json] = []
+  for v in model_api::auth_secrets(headers,auth) { secrets.push(c::str(v)) }
+  let saved = credentials(w,root)?
+  for name in c::keys(saved) {
+    let entry = c::field(saved,name)
+    if entry.get_str("api_key") is Some(key) { secrets.push(c::str(key)) }
+    if entry.get_str("key_file") is Some(file) {
+      files.push(c::str(file))
+      if tools::files(w).open_read_nofollow(file) is Ok(token) { secrets.push(c::str(token.trim())) }
+    }
+  }
+  let path = c::text(auth,"path")
+  if path!="" {
+    files.push(c::str(path))
+    let token = tools::files(w).open_read_nofollow(path)?.trim()
+    if model_api::forbidden_auth(token,headers) { return Err("unsupported authentication") }
+    secrets.push(c::str(token))
+  }
+  let cfg = config(w,root)?
+  let unset : Array[json::Json] = []
+  for group in ["providers","mcp"] {
+    let entries = c::field(cfg,group)
+    for name in c::keys(entries) {
+      let key = c::text(c::field(entries,name),if group=="providers" { "api_key_env" } else { "bearer_env" })
+      if key!="" { unset.push(c::str(key)) }
+    }
+  }
+  let servers : Array[json::Json] = []
+  for server in c::items(params,"mcp_servers") {
+    secrets.push(c::field(server,"token"))
+    let env = c::field(server,"env")
+    for key in c::keys(env) { if model_api::sensitive_header(key) { secrets.push(c::field(env,key)) } }
+    servers.push(c::put(server,"env_unset",c::arr(unset)))
+  }
+  let filtered : Array[json::Json] = []
+  let values : Array[String] = []
+  for secret in secrets { if secret.as_str() is Some(v) && v.length()>=8 && !c::includes(values,v) { values.push(v); filtered.push(secret) } }
+  let protection = c::obj([("files",c::arr(files)),("env_unset",c::arr(unset)),("secrets",c::arr(filtered))])
+  let opts = c::put(c::put(c::remove_keys(params,["tmp_dir"]),"data_dir",c::str(root+"/sessions")),"standalone",c::flag(true))
+  let configured = if params.get("mcp_servers").is_some() { c::put(opts,"mcp_servers",c::arr(servers)) } else { opts }
+  let local = c::put(configured,"execution",c::put(c::put(execution,"standalone",c::flag(true)),"protected_values",c::arr(filtered)))
+  let safe = if params.get_str("system_prompt") is Some(prompt) {
+    c::put(local,"system_prompt",c::str(c::redact(prompt,values)))
+  } else { local }
+  Ok(c::put(c::put(safe,"protection",protection),"approval_policy",c::str(policy)))
+}

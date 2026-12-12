@@ -17,7 +17,7 @@ pub struct StoreIo {
 
 struct Lease { mut file : Option[fs::File] }
 
-fn acquire(w : World,lease : Lease,dir : String) -> Result[Unit,String] {
+fn acquire(w : World,lease : Lease,dir : String,sync_entry : (String) -> Result[Unit,String]) -> Result[Unit,String] {
   if lease.file.is_some() { return Err("Store already in use") }
   fs::create_dir_all(w,dir)?
   let f = fs::open_append(w,dir+"/.session.lock")?
@@ -29,14 +29,21 @@ fn acquire(w : World,lease : Lease,dir : String) -> Result[Unit,String] {
       return Err("SessionLocked")
     }
   }
-  for subdir in ["/segments","/artifacts"] {
-    if fs::create_dir_all(w,dir+subdir) is Err(e) {
-      lease.file=None
-      let _ = fs::close(w,f)
-      return Err(e.to_string())
-    }
+  if prepare_session(w,dir,sync_entry) is Err(e) {
+    lease.file=None
+    let _ = fs::close(w,f)
+    return Err(e)
   }
   Ok(())
+}
+
+fn prepare_session(w : World,dir : String,sync_entry : (String) -> Result[Unit,String]) -> Result[Unit,String] {
+  fs::create_dir_all(w,dir+"/segments")?
+  fs::create_dir_all(w,dir+"/artifacts")?
+  // Persist both children before publishing the session itself. Repeat on
+  // acquire so an interrupted or failed first sync is safe to retry.
+  sync_entry(dir+"/segments")?
+  sync_entry(dir)
 }
 
 fn finish(w : World,f : fs::File,result : Result[Unit,String]) -> Result[Unit,String] {
@@ -85,7 +92,7 @@ fn sync_parent(w : World,path : String) -> Result[Unit,String] {
 pub fn disk(w : World) -> StoreIo {
   let lease = Lease::{file:None}
   StoreIo::{
-    acquire:fn(dir : String) -> Result[Unit,String] { acquire(w,lease,dir) },
+    acquire:fn(dir : String) -> Result[Unit,String] { acquire(w,lease,dir,fn(path : String) -> Result[Unit,String] { sync_parent(w,path) }) },
     release:fn() -> Unit {
       if lease.file is Some(f) { let _ = fs::close(w,f); lease.file=None }
     },

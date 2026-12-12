@@ -45,7 +45,7 @@ pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegi
   let log = store::open_store(ports.io,root,id)?
   if resume==(log.seq==0L) { log.close(); return Err("session identity mismatch") }
   let runner = Runner::{ports:ports,log:log,root:root,artifacts:c::text(params,"tmp_dir",root+"/"+id+"/artifacts"),
-    registry:registry,catalog_revision:0L,summary_range:None,execution:execution,options:if cold { c::remove_keys(params,["execution"]) } else { params },compact:"",background:false,seq:0L,recovered:json::Json::Null,
+    registry:registry,catalog_revision:0L,cold_catalog_due:None,summary_range:None,execution:execution,options:if cold { c::remove_keys(params,["execution"]) } else { params },compact:"",background:false,seq:0L,recovered:json::Json::Null,
     due:None,closing:false,shutdown_at:None,live:[],block_id:"",block_kind:"",step_execution:json::Json::Null,active_usage:c::obj(),waiting:c::obj(),cancelling:c::obj()}
   if resume {
     match cold_recovery(runner) {

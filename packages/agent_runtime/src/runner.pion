@@ -35,6 +35,7 @@ pub struct Runner {
   mut block_id : String
   mut block_kind : String
   mut catalog_revision : Int64
+  mut cold_catalog_due : Option[Int64]
   mut summary_range : Option[(Int,Int)]
   mut step_execution : json::Json
   mut active_usage : json::Json
@@ -217,6 +218,9 @@ pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
     let s = self.log.state
     if !s.active_step.is_null() || s.active_turn.is_null() { return Ok(()) }
     if c::enabled(s.active_turn,"cancel_requested") && self.live.length()>0 { return Ok(()) }
+    // The recovered catalog is still provisional. Accept inputs but never
+    // consume them or announce removals before discovery has settled.
+    if self.cold_catalog_due.is_some() && !c::enabled(s.active_turn,"cancel_requested") { return Ok(()) }
     let w = c::DecisionWorld::{..c::facts(s,now,self.live),compact:self.compact,background:self.background,
       tool_changes:c::tool_changes(s.announced_tools,c::field(self.registry.catalog(),"versions"))}
     match c::decide(s,w) {

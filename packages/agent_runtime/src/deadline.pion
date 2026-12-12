@@ -47,6 +47,7 @@ pub fn Scheduler::pop_due(self : Scheduler,now : Int64) -> Option[Deadline] {
 pub fn Runner::timers(self : Runner) -> Scheduler {
   let heap = scheduler()
   let slot = self.log.state.session_id
+  if self.cold_catalog_due is Some(at) { heap.schedule(Deadline::{at:at,slot:slot,key:"catalog"}) }
   if self.shutdown_at is Some(at) { heap.schedule(Deadline::{at:at,slot:slot,key:"shutdown"}) }
   if self.due is Some(at) { heap.schedule(Deadline::{at:at,slot:slot,key:"decision"}) }
   for key in c::keys(self.waiting) { heap.schedule(Deadline::{at:c::count(self.waiting,key),slot:slot,key:key}) }

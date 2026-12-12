@@ -64,3 +64,30 @@ test "storage_disk_lock_multiframe_recovery" (w : World) {
   if root!="" { let _ = fs::remove_all(w,root) }
   if result is Err(e) { debug_assert(false,e) }
 }
+
+fn directory_durability(w : World,dir : String) -> Result[Unit,String] {
+  for fail_at in [dir+"/segments",dir] {
+    let lease = Lease::{file:None}
+    let visited : Array[String] = []
+    let result = acquire(w,lease,dir,fn(path : String) -> Result[Unit,String] {
+      visited.push(path)
+      if path==fail_at { return Err("injected directory sync failure") }
+      sync_parent(w,path)
+    })
+    if lease.file is Some(f) { let _ = fs::close(w,f); return Err("session published without durable directories") }
+    if !(result is Err("injected directory sync failure")) { return Err("sync error lost") }
+    if visited[0]!=dir+"/segments" || visited[visited.length()-1]!=fail_at { return Err("expected child before parent") }
+  }
+  let io = disk(w)
+  io.acquire(dir)?
+  io.release()
+  Ok(())
+}
+
+test "hardening_directory_sync" (w : World) {
+  let root = fs::create_temp_dir(w,fs::temp_dir(w),"agent-dirs-*").unwrap_or("")
+  debug_assert(root!="","tempdir")
+  let result = directory_durability(w,root+"/session")
+  let _ = fs::remove_all(w,root)
+  if result is Err(e) { debug_assert(false,e) }
+}

@@ -1,0 +1,197 @@
+import "agent_core" as c
+
+/// Segment names sort exactly as sequence numbers. During publication the two
+/// names can coexist. The compressed one is already durable at that point.
+fn segments(q : SessionQuery) -> Result[Array[String],String] {
+  let names = q.io.list(q.directory)?
+  names.sort()
+  let out : Array[String] = []
+  for name in names {
+    if !name.ends_with(".jsonl") && !name.ends_with(".jsonl.zst") { continue }
+    if name.length()!=22 && name.length()!=26 { return Err("invalid segment name") }
+    let _ = c::sequence(q.session,name.slice(0,16))?
+    let path = q.directory+"/"+name
+    if out.length()>0 && path==out[out.length()-1]+".zst" {
+      out[out.length()-1]=path
+    } else { out.push(path) }
+  }
+  Ok(out)
+}
+
+struct Reverse {
+  io : StoreIo
+  path : String
+  mut pos : Int64
+  mut start : Int64
+  mut block : Bytes
+}
+
+fn previous(r : Reverse) -> Result[Int64,String] {
+  while r.pos>0L {
+    if r.pos<=r.start {
+      let n = if r.pos>65536L { 65536 } else { r.pos.to_int() }
+      r.start = r.pos-n.to_int64()
+      r.block = r.io.read(r.path,r.start,n)?
+    }
+    let mut i = (r.pos-r.start).to_int()
+    while i>0 {
+      i-=1
+      if r.block[i].to_int()==10 {
+        r.pos = r.start+i.to_int64()
+        return Ok(r.pos)
+      }
+    }
+    r.pos = r.start
+  }
+  Ok(-1L)
+}
+
+struct Header {
+  seq : Int64
+  batch_index : Int64
+  batch_count : Int64
+}
+
+fn batch_header(session : String,raw : String) -> Result[Header,String] {
+  let boundary = raw.index_of(",\"event\":")
+  if boundary<0 { return Err("missing event header") }
+  let meta = c::decode(raw.slice(0,boundary)+"}")?
+  let id = c::text(meta,"event_id")
+  let index = c::count(meta,"batch_index",-1L)
+  let size = c::count(meta,"batch_count")
+  if index<0L || index>=size || c::count(meta,"schema_version")!=1L { return Err("invalid commit header") }
+  Ok(Header::{seq:c::sequence(session,id)?,batch_index:index,batch_count:size})
+}
+
+struct Tail {
+  bytes : Int64
+  seq : Int64
+  state : c::SessionState
+}
+
+/// Scan whole commits backward. Only an incomplete final batch and bytes after
+/// the last newline can be discarded. Corruption in a committed prefix fails.
+fn tail(io : StoreIo,path : String,session : String,size : Int64,restore : Bool) -> Result[Tail,String] {
+  let r = Reverse::{io:io,path:path,pos:size,start:size,block:Bytes::new(0)}
+  let mut end = previous(r)?
+  let mut valid = end+1L
+  let mut seq = 0L
+  let mut expected = -1L
+  let mut batch = 0L
+  let mut prev = 0L
+  let mut dropping = false
+  let mut state = c::initial_state()
+  let suffix : Array[c::SessionEvent] = []
+  while end>=0L {
+    let start = previous(r)?+1L
+    let length = end-start
+    if length<=0L || length>134217728L { return Err("invalid segment line") }
+    // Compression and read-only queries only need the outer commit header.
+    // Never allocate a potentially 20 MiB image to check a batch boundary.
+    let n = if restore { length.to_int() } else { length.to_int().min(256) }
+    let raw = if start>=r.start && start+n.to_int64()<=r.start+r.block.length().to_int64() {
+      r.block.slice((start-r.start).to_int(),(start-r.start).to_int()+n)
+    } else { io.read(path,start,n)? }
+    let row = batch_header(session,raw.to_string())?
+    if prev!=0L && row.seq+1L!=prev { return Err("event sequence gap") }
+    prev = row.seq
+    if expected<0L {
+      batch = row.batch_count
+      expected = batch-1L
+      if row.batch_index!=expected {
+        if seq!=0L || dropping { return Err("interior partial batch") }
+        dropping = true
+        expected = row.batch_index
+      } else {
+        dropping = false
+        if seq==0L { seq=row.seq }
+      }
+    }
+    if row.batch_index!=expected || batch!=row.batch_count { return Err("batch discontinuity") }
+    expected-=1L
+    end=start-1L
+    if dropping { valid=start; continue }
+    if !restore { if expected<0L { break }; continue }
+    let parsed = c::parse_line(session,raw.to_string())?
+    if parsed.event is c::SessionEvent::Snapshot(data) {
+      if c::migrate_snapshot(data) is Ok(snapshot) && snapshot.session_id==session {
+        state = snapshot
+        // The checkpoint includes any prior events of its own commit.
+        if expected<0L { break }
+      }
+    } else if state.session_id=="" { suffix.push(parsed.event) }
+    if state.session_id!="" && expected<0L { break }
+  }
+  if expected>=0L { return Err("missing batch prefix") }
+  let mut i = suffix.length()
+  while i>0 {
+    i-=1
+    state = c::fold(state,suffix[i])
+  }
+  Ok(Tail::{bytes:valid,seq:seq,state:state})
+}
+
+struct Replay {
+  mut state : c::SessionState
+  mut seq : Int64
+}
+
+/// An obsolete snapshot is a cache miss. Fall back to the authoritative
+/// events across the segment boundary without modifying the archive.
+fn replay_all(q : SessionQuery,paths : Array[String],last : Int) -> Result[c::SessionState,String] {
+  let replay = Replay::{state:c::initial_state(),seq:0L}
+  for i in 0..=last {
+    scan_lines(q,paths[i],fn(line : String) -> Result[Bool,String] {
+      let row = c::parse_line(q.session,line)?
+      if row.seq!=replay.seq+1L { return Err("history gap") }
+      replay.state=c::fold(replay.state,row.event)
+      replay.seq=row.seq
+      Ok(false)
+    })?
+  }
+  if replay.state.session_id!=q.session { return Err("missing session genesis") }
+  Ok(replay.state)
+}
+
+fn recover(q : SessionQuery) -> Result[Store,String] {
+  let names = segments(q)?
+  let first = q.directory+"/"+c::event_id(q.session,1L)?+".jsonl"
+  let store = Store::{reader:q,path:first,bytes:0L,seq:0L,state:c::initial_state(),
+    poisoned:false,sealed:[],threshold:33554432L}
+  let mut i = names.length()
+  while i>0 {
+    i-=1
+    let path = names[i]
+    if path.ends_with(".zst") { return Err("missing active segment") }
+    let size = q.io.size(path)?
+    let result = tail(q.io,path,q.session,size,true)?
+    if result.bytes==0L {
+      q.io.remove(path)?
+      continue
+    }
+    let state = if result.state.session_id==q.session { result.state } else { replay_all(q,names,i)? }
+    if size!=result.bytes { q.io.truncate(path,result.bytes)? }
+    store.bytes=result.bytes
+    store.seq=result.seq
+    store.state=state
+    store.path=path
+    for j in 0..i { if names[j].ends_with(".jsonl") { store.sealed.push(names[j]) } }
+    break
+  }
+  Ok(store)
+}
+
+pub fn SessionQuery::state(self : SessionQuery) -> Result[c::SessionState,String] {
+  let paths = segments(self)?
+  let mut i = paths.length()
+  while i>0 {
+    i-=1
+    let path = paths[i]
+    if path.ends_with(".zst") { break }
+    let size = self.io.size(path)?
+    let found = tail(self.io,path,self.session,size,true)?
+    if found.state.session_id==self.session { return Ok(found.state) }
+    if found.bytes>0L { return replay_all(self,paths,i) }
+  }
+  Err("missing active session")
+}

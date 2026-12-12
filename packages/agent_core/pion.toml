@@ -1,0 +1,9 @@
+[package]
+name = "agent_core"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+json = { workspace = true }
+uuid = { workspace = true }
+crypto = { workspace = true }

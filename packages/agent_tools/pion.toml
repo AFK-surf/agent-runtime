@@ -1,0 +1,19 @@
+[package]
+name = "agent_tools"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+agent_store = { path = "../agent_store" }
+agent_model = { path = "../agent_model" }
+json = { workspace = true }
+fs = { std = true }
+proc = { std = true }
+glob = { workspace = true }
+regex = { workspace = true }
+base64 = { workspace = true }
+crypto = { workspace = true }
+websocket = { workspace = true }
+url = { workspace = true }
+rand = { std = true }

@@ -1,0 +1,14 @@
+[package]
+name = "agent_runtime"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+agent_store = { path = "../agent_store" }
+agent_model = { path = "../agent_model" }
+agent_tools = { path = "../agent_tools" }
+json = { workspace = true }
+uuid = { workspace = true }
+rand = { std = true }
+os = { std = true }

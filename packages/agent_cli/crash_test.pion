@@ -1,0 +1,105 @@
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+import "fs"
+import "proc"
+
+fn cold_case(w : World,f : Fixture,window : String) -> Result[Unit,String] {
+  let options = config(f,"openai_responses")
+  rpc_send(w,f,1L,"open",options)?
+  let opened = until(w,f,1L,"")?
+  let session = c::text(opened,"session_id")
+  let resume = c::put(c::put(options,"session_id",c::str(session)),"recover_only",c::flag(true))
+  let sibling = Fixture::{..f,child:start(w,f.bin,"monoid-rpc")?,pending:""}
+  rpc_send(w,sibling,1L,"open",resume)?
+  let denied = next(w,sibling)?
+  rpc_send(w,sibling,2L,"open",options)?
+  let other = next(w,sibling)?
+  proc::child_close_stdin(w,sibling.child)
+  let _ = proc::child_wait(w,sibling.child)?
+  proc::child_close(w,sibling.child)
+  if c::text(c::field(denied,"error"),"message")!="SessionLocked" || c::text(c::field(other,"result"),"session_id")=="" ||
+  c::text(c::field(other,"result"),"session_id")==session { return Err("cross-process lock scope") }
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (fd,_,_) = take_request(w,f)?
+  let command = if window=="invocation" {
+    // A private loopback barrier keeps the tool alive only until its peer
+    // closes. It carries the shell's PID and follows the single file append.
+    "exec /bin/bash -c 'printf x >> count; exec 3<>/dev/tcp/127.0.0.1/"+tcp_local_port(w,f.listener).to_string()+
+    "; echo $$ >&3; read -t 3 x <&3'"
+  } else { "printf x >> count" }
+  respond(w,fd,"text/event-stream",invoke("shell.run",c::obj([("command",c::str(command))]),60L))
+  let mut held = -1
+  if window=="invocation" {
+    readable(w,f.listener)?
+    held=tcp_accept(w,f.listener)
+    readable(w,held)?
+    let shell_pid = tcp_read(w,held,64).trim()
+    if shell_pid=="" || shell_pid=="0" || shell_pid.starts_with("-") { return Err("invalid shell identity") }
+    io_println(w,"shell pid="+shell_pid)
+  } else {
+    let (waiting,_,body) = take_request(w,f)?
+    held=waiting
+    if !c::encode(body).contains("exit_code") { return Err("shell result missing") }
+  }
+  let query = store::query(store::disk(w),f.dir,session)?
+  let last = query.before("",1)?
+  if last.length()!=1 { return Err("missing committed tail") }
+  let last_id = c::text(last[0],"event_id")
+  if window=="torn" || window=="half" {
+    // Fixture writes only the damaged tail while the writer is blocked in
+    // the next independent model request. There is no production test hook.
+    let dir = f.dir+"/"+session+"/segments"
+    let paths = fs::read_dir(w,dir)?
+    let path = dir+"/"+paths[0].name
+    let seq = c::sequence(session,last_id)?
+    let update = c::SessionEvent::ConfigUpdated(c::obj([("updated_at_ms",c::num(10000L))]))
+    let row = c::make_line(session,seq+1L,0L,2L,update)?
+    let bytes = if window=="torn" { row.slice(0,row.length()/2) } else { row }
+    store::disk(w).append(path,bytes.to_bytes(),true)?
+  }
+  let pid = proc::child_pid(f.child)
+  if pid<=0 { return Err("invalid runtime pid") }
+  io_println(w,"SIGKILL window="+window+" child="+pid.to_string())
+  proc::child_signal_tree(w,f.child,proc::SIGKILL)?
+  let terminated = proc::child_wait(w,f.child)?
+  tcp_close(w,held)
+  if terminated.success() { return Err("child was not killed") }
+  proc::child_close(w,f.child)
+  f.child=start(w,f.bin,"monoid-rpc")?
+  f.pending=""
+  rpc_send(w,f,3L,"open",resume)?
+  let snapshot = until(w,f,3L,"")?
+  let summary = c::field(snapshot,"recovered")
+  if c::text(summary,"interrupted_turn")!="turn" || c::count(snapshot,"config_revision")!=1L ||
+  c::text(c::field(snapshot,"last_turn_outcome"),"outcome")!="Interrupted" { return Err(c::encode(snapshot)) }
+  if window=="invocation" && c::items(summary,"interrupted_tools").length()!=1 { return Err("missing unknown tool outcome") }
+  let suffix = query.after(last_id,4)?
+  let expected = if window=="invocation" { "ToolResult" } else { "StepInterrupted" }
+  if suffix.length()!=2 || c::text(suffix[0],"type")!=expected || c::text(suffix[1],"type")!="TurnFinished" {
+    return Err("incorrect settlement "+c::encode(c::arr(suffix)))
+  }
+  rpc_send(w,f,8L,"retune",c::put(options,"reason",c::str("credential_refresh")))?
+  let _ = until(w,f,8L,"")?
+  rpc_send(w,f,4L,"prompt",input(1L))?
+  let retry = until(w,f,4L,"")?
+  if !c::enabled(retry,"duplicate") { return Err("replayed prompt") }
+  rpc_send(w,f,5L,"status",c::obj())?
+  let status = until(w,f,5L,"")?
+  if !c::field(status,"active_turn").is_null() || c::count(status,"last_event_seq")!=0L { return Err("unexpected restart") }
+  if fs::read_to_string(w,f.dir+"/count")? != "x" { return Err("side effect count must equal one") }
+  Ok(())
+}
+
+test "crash_sigkill_four_windows" (w : World) {
+  for window in ["step","invocation","torn","half"] {
+    match fixture(w,"monoid-rpc") {
+      Ok(f) => {
+        let result = cold_case(w,f,window)
+        cleanup(w,f)
+        if result is Err(e) { debug_assert(false,window+" "+e) }
+      }
+      Err(e) => debug_assert(false,e)
+    }
+  }
+}

@@ -1,0 +1,77 @@
+import "json"
+
+pub struct ToolVersion {
+  pub name : String
+  pub version : String
+}
+
+pub struct Call {
+  pub tool : String
+  pub action : String
+  pub arguments : json::Json
+  pub wait_ms : Option[Int64]
+}
+
+pub fn parse_call(value : json::Json) -> Result[Call,String] {
+  let name = text(value,"tool")
+  let action = text(value,"action").trim()
+  let args = field(value,"arguments")
+  let mut chars = 0
+  for i in 0..action.length() {
+    if (action.code_unit_at(i) & 192) != 128 { chars += 1 }
+  }
+  if name == "" || chars == 0 || chars > 80 || args.as_obj().is_none() {
+    return Err("call requires tool, action (1–80 characters) and arguments object")
+  }
+  let mut wait_ms : Option[Int64] = None
+  if value.get("wait").is_some() {
+    let seconds = count(value,"wait",-1L)
+    if seconds < 0L || seconds > 9223372036854775L { return Err("invalid wait") }
+    wait_ms = Some(seconds * 1000L)
+  }
+  Ok(Call::{tool:name,action:action,arguments:args,wait_ms:wait_ms})
+}
+
+pub fn auto_deadline(invocations : Array[json::Json],now_ms : Int64) -> Int64 {
+  let mut best = -1L
+  for inv in invocations {
+    let seconds = if text(inv,"tool") == "wait" { count(field(inv,"arguments"),"seconds",-1L) } else { -1L }
+    for n in [count(inv,"wait",-1L),seconds] {
+      if n >= 0L && (best < 0L || n < best) { best = n }
+    }
+  }
+  if best < 0L { best = 60L }
+  if best > (9223372036854775807L-now_ms)/1000L { return 9223372036854775807L }
+  now_ms + best*1000L
+}
+
+pub fn compatible(known : json::Json,current : ToolVersion) -> Bool {
+  current.version != "" && text(known,current.name) == current.version
+}
+
+pub fn keys(value : json::Json) -> Array[String] {
+  value.as_obj().unwrap_or(json::JsonObject::empty()).keys()
+}
+
+pub fn tool_changes(known : json::Json,versions : json::Json) -> Array[json::Json] {
+  let changes : Array[json::Json] = []
+  for name in keys(known) {
+    if versions.get(name).is_none() { changes.push(obj([("removed",str(name))])) }
+  }
+  for name in keys(versions) {
+    if text(known,name) != text(versions,name) {
+      changes.push(obj([("tool",str(name)),("version",field(versions,name)),("notice",str("Use tool.help before calling this version"))]))
+    }
+  }
+  changes
+}
+
+/// Stateful tools explicitly opt into folding through their versioned contract.
+pub fn tool_fold(states : json::Json,result : json::Json,enabled_tools : json::Json) -> json::Json {
+  let name = text(result,"tool")
+  let data = field(result,"data")
+  if enabled(enabled_tools,name) && text(result,"outcome") == "Succeeded" && data.get("state").is_some() {
+    return put(states,name,field(data,"state"))
+  }
+  states
+}

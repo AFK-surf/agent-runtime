@@ -1,0 +1,91 @@
+import "json"
+
+fn initial_entries(prompt : String,tools : json::Json) -> Array[json::Json] {
+  [obj([("role",str("system")),("content",str(prompt)),("tools",field(tools,"descriptions"))])]
+}
+
+fn notice(entries : Array[json::Json],id : String,data : json::Json) -> Unit {
+  let call = obj([("invocation_id",str(id)),("tool",str("runtime.notice")),("runtime_generated",flag(true)),
+    ("action",str("Runtime update")),("arguments",obj())])
+  entries.push(obj([("role",str("assistant")),("assistant_text",str("")),("runtime_generated",flag(true)),
+    ("invocations",arr([call]))]))
+  entries.push(obj([("role",str("tool")),("invocation_id",str(id)),("tool",str("runtime.notice")),
+    ("runtime_generated",flag(true)),("images",arr(items(data,"images"))),("data",remove_keys(data,["images"]))]))
+}
+
+fn result_entry(inv : json::Json) -> json::Json {
+  let result = field(inv,"result")
+  if !result.is_null() { return put(put(result,"role",str("tool")),"provider_id",field(inv,"provider_id")) }
+  obj([("role",str("tool")),("tool",field(inv,"tool")),("invocation_id",field(inv,"invocation_id")),
+    ("provider_id",field(inv,"provider_id")),("data",obj([("pending",flag(true)),("invocation_id",field(inv,"invocation_id")),("message",str("Still running. A notification will follow."))]))])
+}
+
+fn begin_step(s : SessionState,e : json::Json) -> SessionState {
+  let next = SessionState::{..s,active_step:e,overview:put(s.overview,"steps",num(count(s.overview,"steps")+1L))}
+  if text(e,"purpose") != "Conversation" { return next }
+  let entries = s.entries.copy()
+  let pending : Array[json::Json] = []
+  let mut versions = s.known_tools
+  let notices : Array[json::Json] = []
+  // Complete the newest assistant's entire tool block first. An older
+  // placeholder may have settled while the model was producing that block.
+  for inv in s.pending_tools {
+    if !enabled(inv,"delivered") { entries.push(result_entry(inv)) }
+  }
+  for inv in s.pending_tools {
+    let result = field(inv,"result")
+    if enabled(inv,"delivered") && !result.is_null() {
+      notice(entries,"late-"+text(inv,"invocation_id"),result)
+    }
+    if result.is_null() {
+      pending.push(put(inv,"delivered",flag(true)))
+    } else if text(inv,"tool")=="tool.help" && text(result,"outcome")=="Succeeded" {
+      let help = field(result,"data")
+      if text(help,"version")!="" { versions = put(versions,text(help,"tool"),field(help,"version")) }
+    }
+  }
+  let mut announced = s.announced_tools
+  for change in items(e,"tool_changes") {
+    let removed = text(change,"removed")
+    if removed!="" {
+      versions=remove_keys(versions,[removed])
+      announced=remove_keys(announced,[removed])
+    } else { announced=put(announced,text(change,"tool"),field(change,"version")) }
+    notices.push(change)
+  }
+  for item in items(e,"notices") { notices.push(item) }
+  if notices.length()>0 { notice(entries,"notice-"+text(e,"step_id"),arr(notices)) }
+  let remaining : Array[json::Json] = []
+  let mut overview = next.overview
+  for input in s.unconsumed_inputs {
+    let mut consumed = false
+    for id in items(e,"input_ids") {
+      if input_number(id)==input_number(field(input,"input_id")) { consumed = true }
+    }
+    if consumed {
+      overview=put(overview,"last_consumed_input_id",str(input_number(field(input,"input_id")).to_string()))
+      entries.push(obj([("role",str("user")),("content",field(input,"content"))]))
+    } else { remaining.push(input) }
+  }
+  let attempts = if enabled(e,"confirmation") { s.confirmation_attempts+1L } else { s.confirmation_attempts }
+  SessionState::{..next,overview:overview,entries:entries,pending_tools:pending,unconsumed_inputs:remaining,pending_notices:[],
+    confirmation_attempts:attempts,known_tools:versions,announced_tools:announced,answered:false}
+}
+
+pub fn project(s : SessionState,images : Bool) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for entry in s.entries {
+    if !images && items(entry,"images").length()>0 {
+      let body = obj([("result",field(entry,"data")),("notice",str("Image omitted. This model accepts text only."))])
+      out.push(put(remove_keys(entry,["images"]),"data",body))
+    } else { out.push(entry) }
+  }
+  out
+}
+
+pub fn handoff_request(s : SessionState,step_id : String) -> Array[json::Json] {
+  let preview = begin_step(s,obj([("purpose",str("Conversation"))]))
+  let entries = project(preview,enabled(field(s.selection,"capabilities"),"image"))
+  notice(entries,"handoff-"+step_id,str("Submit exactly one call: {\"tool\":\"handoff\",\"action\":\"submit handoff\",\"arguments\":{\"document\":\"...\"}}. Include the task, progress, constraints and next steps."))
+  entries
+}

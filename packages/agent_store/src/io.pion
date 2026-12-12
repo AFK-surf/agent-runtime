@@ -1,0 +1,130 @@
+import "fs"
+import "ioerr"
+
+/// Each instance owns one optional session lock. Reads never acquire it.
+/// append is the only writer. Its success includes sync when requested.
+pub struct StoreIo {
+  pub acquire : (String) -> Result[Unit,String]
+  pub release : () -> Unit
+  pub list : (String) -> Result[Array[String],String]
+  pub size : (String) -> Result[Int64,String]
+  pub read : (String,Int64,Int) -> Result[Bytes,String]
+  pub append : (String,Bytes,Bool) -> Result[Unit,String]
+  pub truncate : (String,Int64) -> Result[Unit,String]
+  pub rename : (String,String) -> Result[Unit,String]
+  pub remove : (String) -> Result[Unit,String]
+}
+
+struct Lease { mut file : Option[fs::File] }
+
+fn acquire(w : World,lease : Lease,dir : String) -> Result[Unit,String] {
+  if lease.file.is_some() { return Err("Store already in use") }
+  fs::create_dir_all(w,dir)?
+  let f = fs::open_append(w,dir+"/.session.lock")?
+  match fs::try_lock(w,f) {
+    Ok(true) => lease.file=Some(f)
+    other => {
+      let _ = fs::close(w,f)
+      if other is Err(err) { return Err(err.to_string()) }
+      return Err("SessionLocked")
+    }
+  }
+  for subdir in ["/segments","/artifacts"] {
+    if fs::create_dir_all(w,dir+subdir) is Err(e) {
+      lease.file=None
+      let _ = fs::close(w,f)
+      return Err(e.to_string())
+    }
+  }
+  Ok(())
+}
+
+fn finish(w : World,f : fs::File,result : Result[Unit,String]) -> Result[Unit,String] {
+  let closed = fs::close(w,f)
+  result?
+  closed?
+  Ok(())
+}
+
+fn write(w : World,f : fs::File,data : Bytes,sync : Bool) -> Result[Unit,String] {
+  fs::write_all(w,f,data)?
+  if sync { fs::sync(w,f)? }
+  Ok(())
+}
+
+fn read_at(w : World,f : fs::File,pos : Int64,n : Int) -> Result[Bytes,String] {
+  let _ = fs::seek(w,f,pos,fs::Whence::Start)?
+  let out = Bytes::new(n)
+  let mut off = 0
+  while off<n {
+    match fs::read(w,f,n-off)? {
+      Data(b) => { b.blit_to(out,0,off,b.length()); off += b.length() }
+      Eof => return Err("Unexpected EOF")
+    }
+  }
+  Ok(out)
+}
+
+/// Sync directory entries only when their names are created or changed.
+/// A successful data sync alone cannot make a new filename durable.
+fn sync_parent(w : World,path : String) -> Result[Unit,String] {
+  if fs::is_windows() { return Ok(()) }
+  let mut i = path.length()
+  while i>0 && path.code_unit_at(i-1)!=47 { i-=1 }
+  let parent = if i==0 { "." } else { path.slice(0,i) }
+  let dir = match fs::open_read(w,parent) {
+    Ok(f) => f
+    Err(e) => { if e.kind is ioerr::ErrorKind::Unsupported { return Ok(()) }; return Err(e.to_string()) }
+  }
+  let result = fs::sync(w,dir)
+  fs::close(w,dir)?
+  if result is Err(e) && !(e.kind is ioerr::ErrorKind::Unsupported) { return Err(e.to_string()) }
+  Ok(())
+}
+
+pub fn disk(w : World) -> StoreIo {
+  let lease = Lease::{file:None}
+  StoreIo::{
+    acquire:fn(dir : String) -> Result[Unit,String] { acquire(w,lease,dir) },
+    release:fn() -> Unit {
+      if lease.file is Some(f) { let _ = fs::close(w,f); lease.file=None }
+    },
+    list:fn(dir : String) -> Result[Array[String],String] {
+      let names : Array[String] = []
+      let files = fs::read_dir(w,dir)?
+      for entry in files { names.push(entry.name) }
+      Ok(names)
+    },
+    size:fn(path : String) -> Result[Int64,String] {
+      let meta = fs::stat(w,path)?
+      Ok(meta.size)
+    },
+    read:fn(path : String,pos : Int64,n : Int) -> Result[Bytes,String] {
+      let f = fs::open_read(w,path)?
+      let r = read_at(w,f,pos,n)
+      fs::close(w,f)?
+      r
+    },
+    append:fn(path : String,data : Bytes,sync : Bool) -> Result[Unit,String] {
+      let opts = fs::OpenOptions::{..fs::open_options(),read:false,append:true}
+      let f = match fs::open(w,path,opts) {
+        Ok(file) => file
+        Err(e) => {
+          if !(e.kind is ioerr::ErrorKind::NotFound) { return Err(e.to_string()) }
+          let created = fs::create_new(w,path)?
+          finish(w,created,write(w,created,data,sync))?
+          return sync_parent(w,path)
+        }
+      }
+      finish(w,f,write(w,f,data,sync))
+    },
+    truncate:fn(path : String,n : Int64) -> Result[Unit,String] {
+      let f = fs::open_append(w,path)?
+      let result = fs::set_len(w,f,n)
+      if result is Err(e) { return finish(w,f,Err(e.to_string())) }
+      finish(w,f,write(w,f,Bytes::new(0),true))
+    },
+    rename:fn(src : String,dst : String) -> Result[Unit,String] { fs::rename(w,src,dst)?; sync_parent(w,dst) },
+    remove:fn(path : String) -> Result[Unit,String] { fs::remove_file(w,path)?; Ok(()) },
+  }
+}

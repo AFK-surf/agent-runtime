@@ -1,0 +1,13 @@
+[package]
+name = "agent_testkit"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+agent_store = { path = "../agent_store" }
+agent_model = { path = "../agent_model" }
+agent_tools = { path = "../agent_tools" }
+agent_runtime = { path = "../agent_runtime" }
+json = { workspace = true }
+crypto = { workspace = true }

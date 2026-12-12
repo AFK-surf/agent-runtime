@@ -1,0 +1,25 @@
+[package]
+name = "agent_model"
+version = "0.1.0"
+license = "MIT"
+
+[dependencies]
+agent_core = { path = "../agent_core" }
+json = { workspace = true }
+http = { std = true }
+http1 = { workspace = true }
+sse = { workspace = true }
+websocket = { workspace = true }
+url = { workspace = true }
+base64 = { workspace = true }
+crypto = { workspace = true }
+flate = { workspace = true }
+dial = { std = true }
+tls = { std = true }
+net = { std = true }
+os = { std = true }
+fs = { std = true }
+rand = { std = true }
+
+[dev-dependencies]
+proc = { std = true }

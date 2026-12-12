@@ -1,0 +1,205 @@
+import "agent_core" as c
+import "json"
+import "proc"
+import "agent_store" as store
+
+fn failed_stream(w : World,f : Fixture,protocol : String) -> Result[Unit,String] {
+  let opts = c::put(config(f,protocol),"context",c::obj([("provider_retry_limit",c::num(1L))]))
+  rpc_send(w,f,1L,"open",opts)?
+  let opened = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (fd,_,_) = take_request(w,f)?
+  let anth = protocol=="anthropic_messages"
+  let code = if anth { "overloaded_error" } else { "rate_limit_exceeded" }
+  let error = c::obj([(if anth { "type" } else { "code" },c::str(code)),("message",c::str("provider busy"))])
+  let frame = if anth { c::obj([("type",c::str("error")),("error",error)]) }
+  else { c::obj([("type",c::str("response.failed")),("response",c::obj([("error",error)]))]) }
+  respond(w,fd,"text/event-stream",sse(frame))
+  let ended = until(w,f,0L,"turn_ended")?
+  let reader = store::query(store::disk(w),f.dir,c::text(opened,"session_id"))?
+  let err = c::field(reader.state()?.last_step_failure,"error")
+  if !c::enabled(err,"retryable") || c::text(ended,"message")!="provider busy" ||
+  c::text(ended,"failure_reason")!=(if anth { "overloaded" } else { "rate_limit" }) { return Err(c::encode(ended)) }
+  Ok(())
+}
+
+test "review_stream_errors" (w : World) {
+  for protocol in ["anthropic_messages","openai_responses"] {
+    if fixture(w,"monoid-rpc") is Ok(f) {
+      let result = failed_stream(w,f,protocol)
+      cleanup(w,f)
+      if result is Err(e) { debug_assert(false,e) }
+    } else { debug_assert(false,"fixture") }
+  }
+}
+
+fn server_options(f : Fixture) -> json::Json {
+  let server = c::obj([("name",c::str("stillfail")),("url",c::str(f.origin+"/mcp")),("token",c::str("loopback-fixture"))])
+  c::put(config(f,"openai_responses"),"mcp_servers",c::arr([server]))
+}
+
+fn cold(w : World,f : Fixture) -> Result[Unit,String] {
+  rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
+  let opened = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"shutdown",c::obj())?
+  let _ = until(w,f,2L,"")?
+  let _ = proc::child_wait(w,f.child)?
+  proc::child_close(w,f.child)
+  f.child=start(w,f.bin,"monoid-rpc")?
+  f.pending=""
+  let opts = c::put(c::put(c::remove_keys(server_options(f),["execution"]),"recover_only",c::flag(true)),"session_id",c::field(opened,"session_id"))
+  rpc_send(w,f,3L,"open",opts)?
+  let status = until(w,f,3L,"")?
+  if c::count(status,"config_revision")!=1L { return Err("cold config") }
+  rpc_send(w,f,4L,"prompt",input(1L))?
+  if next(w,f)?.get("error").is_none() { return Err("prompt admitted before retune") }
+  rpc_send(w,f,5L,"retune",c::put(c::put(config(f,"openai_responses"),"mcp_servers",c::arr([])),"reason",c::str("credential_refresh")))?
+  let _ = until(w,f,5L,"")?
+  rpc_send(w,f,6L,"prompt",input(1L))?
+  let (fd,head,_) = take_request(w,f)?
+  if !head.starts_with("POST /responses ") { return Err("unexpected cold discovery") }
+  respond(w,fd,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  Ok(())
+}
+
+test "review_cold_no_discovery" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => { let result = cold(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
+    Err(e) => debug_assert(false,e)
+  }
+}
+
+fn mcp_start(w : World,f : Fixture) -> Result[json::Json,String] {
+  rpc_send(w,f,1L,"open",server_options(f))?
+  let _ = mcp_reply(w,f,"initialize",c::obj([("protocolVersion",c::str("2025-11-25"))]),false)?
+  let _ = mcp_reply(w,f,"notifications/initialized",c::obj(),false)?
+  let echo = c::obj([("name",c::str("echo")),("description",c::str("echo")),("inputSchema",c::obj())])
+  let _ = mcp_reply(w,f,"tools/list",c::obj([("tools",c::arr([echo]))]),false)?
+  until(w,f,1L,"")
+}
+
+fn error_body(w : World,f : Fixture) -> Result[Unit,String] {
+  let _ = mcp_start(w,f)?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (fd,_,_) = take_request(w,f)?
+  respond(w,fd,"text/event-stream",invoke("stillfail.echo",c::obj(),60L))
+  let part = c::obj([("type",c::str("text")),("text",c::str("missing required identifier loopback-fixture"))])
+  let _ = mcp_reply(w,f,"tools/call",c::obj([("isError",c::flag(true)),("content",c::arr([part]))]),true)?
+  let (last,_,body) = take_request(w,f)?
+  respond(w,last,"text/event-stream",transcript("openai_responses"))
+  if !c::encode(body).contains("missing required identifier [redacted]") || c::encode(body).contains("loopback-fixture") { return Err("lost tool diagnostic") }
+  Ok(())
+}
+
+test "review_mcp_error_body" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => { let result = error_body(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
+    Err(e) => debug_assert(false,e)
+  }
+}
+
+fn initialize_peer(w : World,f : Fixture,session : String) -> Result[Unit,String] {
+  let (fd,head,req) = take_request(w,f)?
+  if !head.starts_with("POST /mcp/x/ext-demo ") || !head.contains("Authorization: Bearer loopback-fixture") ||
+  head.contains("Mcp-Session-Id") || c::text(req,"method")!="initialize" { return Err("unexpected initialize") }
+  let body = c::encode(c::obj([("jsonrpc",c::str("2.0")),("id",c::field(req,"id")),("result",c::obj([("protocolVersion",c::str("2025-11-25"))]))]))
+  let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nMcp-Session-Id: "+session+"\r\nContent-Length: "+body.length().to_string()+"\r\n\r\n"+body)
+  tcp_close(w,fd)
+  let (notice,h,n) = take_request(w,f)?
+  respond(w,notice,"application/json","")
+  if !h.contains("Mcp-Session-Id: "+session) || c::text(n,"method")!="notifications/initialized" { return Err("missing session notice") }
+  Ok(())
+}
+
+fn renew_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let opts = server_options(f)
+  let server = c::put(c::items(opts,"mcp_servers")[0],"url",c::str(f.origin+"/mcp/x/ext-demo"))
+  rpc_send(w,f,1L,"open",c::put(opts,"mcp_servers",c::arr([server])))?
+  initialize_peer(w,f,"first")?
+  let (list,_,req) = take_request(w,f)?
+  let tools = c::arr([c::obj([("name",c::str("echo")),("description",c::str("echo")),("inputSchema",c::obj())])])
+  respond(w,list,"application/json",c::encode(c::obj([("id",c::field(req,"id")),("result",c::obj([("tools",tools)]))])))
+  let _ = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  for step in 0..2 {
+    let (model,_,_) = take_request(w,f)?
+    respond(w,model,"text/event-stream",invoke("stillfail.echo",c::obj(),60L))
+    if step==0 {
+      let (expired,h,_) = take_request(w,f)?
+      let _ = tcp_write(w,expired,"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+      tcp_close(w,expired)
+      if !h.contains("Mcp-Session-Id: first") { return Err("missing old id") }
+      initialize_peer(w,f,"second")?
+    }
+    let (active,head,call) = take_request(w,f)?
+    respond(w,active,"application/json",c::encode(c::obj([("id",c::field(call,"id")),("result",c::obj())])))
+    if !head.contains("Mcp-Session-Id: second") || c::text(call,"method")!="tools/call" { return Err("did not adopt fresh session") }
+  }
+  let (final,_,_) = take_request(w,f)?
+  respond(w,final,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  Ok(())
+}
+
+test "runtime_mcp_reinitialize_404" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => { let result = renew_case(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
+    Err(e) => debug_assert(false,e)
+  }
+}
+
+fn timeout_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let opts = server_options(f)
+  let config = c::field(opts,"execution")
+  let limits = c::put(c::field(config,"limits"),"read_timeout_ms",c::num(75L))
+  let params = c::put(c::remove_keys(opts,["mcp_servers"]),"execution",c::put(config,"limits",limits))
+  rpc_send(w,f,1L,"open",c::put(params,"context",c::obj([("provider_retry_limit",c::num(1L))])))?
+  let _ = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (fd,_,_) = take_request(w,f)?
+  let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+  let start = clock_monotonic_us()
+  let result = until(w,f,0L,"turn_ended")
+  tcp_close(w,fd)
+  if c::text(result?,"failure_reason")!="network" || clock_monotonic_us()-start>1500000L { return Err("read timeout not applied") }
+  Ok(())
+}
+
+test "runtime_configurable_read_timeout" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => { let result = timeout_case(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
+    Err(e) => debug_assert(false,e)
+  }
+}
+
+fn during_refresh(w : World,f : Fixture) -> Result[Unit,String] {
+  let _ = mcp_start(w,f)?
+  let params = c::put(c::put(server_options(f),"no_local_tools",c::flag(true)),"reason",c::str("credential_refresh"))
+  rpc_send(w,f,2L,"retune",params)?
+  let _ = until(w,f,2L,"")?
+  let (held,_,req) = take_request(w,f)?
+  if c::text(req,"method")!="initialize" { return Err("expected background discovery") }
+  // A provider-only rotation must not invalidate the pending directory.
+  rpc_send(w,f,4L,"retune",c::put(params,"execution",c::put(c::field(params,"execution"),"execution_revision",c::str("2"))))?
+  let _ = until(w,f,4L,"")?
+  rpc_send(w,f,3L,"prompt",input(1L))?
+  let (model,_,body) = take_request(w,f)?
+  if c::encode(body).contains("removed\\\":\\\"stillfail.echo") { return Err("spurious removal") }
+  respond(w,model,"text/event-stream",invoke("stillfail.echo",c::obj(),60L))
+  let call = mcp_reply(w,f,"tools/call",c::obj(),false)
+  tcp_close(w,held)
+  if c::text(call?,"name")!="echo" { return Err("registry gap") }
+  let _ = until(w,f,0L,"tools_lost")?
+  let (last,_,_) = take_request(w,f)?
+  respond(w,last,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  Ok(())
+}
+
+test "runtime_retune_during_discovery" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => { let result = during_refresh(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
+    Err(e) => debug_assert(false,e)
+  }
+}

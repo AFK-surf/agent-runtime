@@ -1,0 +1,259 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_store" as store
+import "agent_tools" as tools
+import "json"
+import "uuid"
+import "rand"
+
+pub enum Mail {
+  Host(String)
+  Model(String,Bool,String)
+  Delta(String,String,String)
+  Tool(String,String)
+  Renew(String,String)
+  Compression(String)
+  Catalog(Int64,String,String,String)
+  Tick(Int64)
+  End
+}
+
+pub struct Supervisor {
+  slots : Map[String,Channel[Mail]]
+  capacity : Int
+}
+
+pub fn supervisor(capacity : Int) -> Supervisor {
+  Supervisor::{slots:Map::new(),capacity:capacity.clamp(1,65536)}
+}
+
+pub fn Supervisor::reserve(self : Supervisor,id : String) -> Result[Channel[Mail],String] {
+  if self.slots.get(id).is_some() { return Err("slot occupied") }
+  let mailbox : Channel[Mail] = Channel::new(self.capacity)
+  self.slots.set(id,mailbox)
+  Ok(mailbox)
+}
+
+pub fn Supervisor::release(self : Supervisor,id : String) -> Unit {
+  if self.slots.get(id) is Some(mailbox) { mailbox.close() }
+  let _ = self.slots.remove(id)
+}
+
+fn new_id(w : World) -> String {
+  let r = rand::random_bytes(w,10).unwrap_or(Bytes::new(0))
+  if r.length()!=10 { return "" }
+  let u = uuid::Ulid::from_parts(clock_now_ms(w),r.read_u16_be(0).to_int64(),r.read_i64_be(2))
+  match u { Ok(id) => id.to_string(); Err(_) => "" }
+}
+
+fn model_worker(w : World,mailbox : Channel[Mail],id : String,raw : String,stop : m::Cancellation) -> Unit {
+  let job = c::decode(raw).unwrap_or(c::obj())
+  let result = m::run_request(w,tools::files(w),c::field(job,"execution"),c::field(job,"body"),stop,fn(event : c::ModelEvent) -> Unit {
+    if c::text(job,"purpose")=="Conversation" && !stop.cancelled() {
+      match event {
+        TextDelta(t) => { let _ = mailbox.send(Mail::Delta(id,"text",t)) }
+        ReasoningDelta(t) => { let _ = mailbox.send(Mail::Delta(id,"thinking",t)) }
+        _ => ()
+      }
+    }
+  })
+  match result {
+    Ok(value) => { let _ = mailbox.send(Mail::Model(id,true,c::encode(value))) }
+    Err(e) => { let _ = mailbox.send(Mail::Model(id,false,c::encode(e))) }
+  }
+}
+
+fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[String,m::Cancellation],send : (json::Json) -> Unit) -> Ports {
+  let cancel = fn(id : String) -> Unit { if active.get(id) is Some(stop) { stop.cancel(w) } }
+  let model = m::ModelPort::{cancel:cancel,start:fn(job : json::Json) -> Unit {
+    let stop = m::cancellation()
+    let raw = c::encode(job)
+    let id = c::text(job,"id")
+    active.set(id,stop)
+    spawn(scope_id,fn() -> Unit { model_worker(w,mailbox,id,raw,stop) })
+  }}
+  let executor = tools::ToolExecutor::{cancel:cancel,start:fn(job : json::Json) -> Unit {
+    let stop = m::cancellation()
+    let id = c::text(c::field(job,"inv"),"invocation_id")
+    let raw = c::encode(job)
+    active.set(id,stop)
+    spawn(scope_id,fn() -> Unit {
+      let task = c::decode(raw).unwrap_or(c::obj())
+      let health = tools::health()
+      let result = tools::execute(w,task,stop,health)
+      if health.renewed is Some(session) {
+        let binding = c::remove_keys(c::field(task,"server"),["remote_name"])
+        let _ = mailbox.send(Mail::Renew(c::hash(binding),session))
+      }
+      let _ = mailbox.send(Mail::Tool(id,c::encode(result)))
+    })
+  }}
+  Ports::{clock:Clock::{now:fn() -> Int64 { clock_now_ms(w) }},ids:IdGen::{next:fn() -> String { new_id(w) }},
+    model:model,executor:executor,io:store::disk(w),send:send}
+}
+
+fn load_registry(w : World,options : json::Json) -> (tools::ToolRegistry,Array[String]) {
+  let r = tools::registry(policy(options))
+  let errors : Array[String] = []
+  if c::enabled(r.policy,"text_only") { return (r,errors) }
+  for server in c::items(options,"mcp_servers") {
+    match tools::discover(w,server,m::cancellation()) {
+      Ok((active,tools_list)) => tools::mount(r,active,tools_list)
+      Err(e) => errors.push(e)
+    }
+  }
+  (r,errors)
+}
+
+fn report_lost(r : Runner,errors : Array[String]) -> Unit {
+  for e in errors { r.emit("tools_lost",c::obj([("why",c::str(e))])) }
+}
+
+fn launch_compression(w : World,s : Scope,r : Runner,mailbox : Channel[Mail]) -> Unit {
+  let session = r.log.state.session_id
+  for path in r.log.sealed {
+    spawn(s,fn() -> Unit {
+      if store::compress_segment(store::disk(w),path,session) is Err(e) { let _ = mailbox.send(Mail::Compression(e)) }
+    })
+  }
+  r.log.sealed=[]
+}
+
+fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mail,active : Map[String,m::Cancellation]) -> Result[Unit,String] {
+  match mail {
+    Host(line) => {
+      let req = match c::parse_request(line) {
+        Ok(req) => req
+        Err(e) => { r.ports.send(c::response(c::field(c::decode(line).unwrap_or(c::obj()),"id"),Err(e))); return Ok(()) }
+      }
+      if req.method=="retune" {
+        let merged = r.options.merge_object(req.params)?
+        let change = r.execution.is_null() || !c::field(merged,"mcp_servers").eq(c::field(r.options,"mcp_servers")) || !policy(merged).eq(r.registry.policy)
+        let registry = if change { tools::retained(r.registry,policy(merged),c::items(merged,"mcp_servers")) } else { r.registry }
+        let reply = r.retune(req.params,registry)
+        r.ports.send(c::response(req.id,reply))
+        // Remove obsolete capabilities immediately. Discovery must never
+        // stall status or the cancellation of an already streaming step.
+        // Model credential updates do not supersede an in-flight discovery.
+        if change && reply.is_ok() { r.catalog_revision=r.log.state.config_revision }
+        if change && reply.is_ok() && c::items(merged,"mcp_servers").length()>0 {
+          let options = c::encode(merged)
+          let rev = r.catalog_revision
+          spawn(s,fn() -> Unit {
+            let (catalog,errors) = load_registry(w,c::decode(options).unwrap_or(c::obj()))
+            let _ = mailbox.send(Mail::Catalog(rev,c::encode(catalog.definitions),c::encode(catalog.servers),errors.join("; ")))
+          })
+        }
+        return Ok(())
+      }
+      return r.handle(req)
+    }
+    Delta(id,kind,delta) => {
+      if c::text(r.log.state.active_step,"step_id")==id && !c::enabled(r.log.state.active_turn,"cancel_requested") {
+        stream_delta(r,id,kind,delta)
+      }
+      return Ok(())
+    }
+    Model(id,ok,raw) => {
+      let value = c::decode(raw)?
+      r.model_done(id,if ok { Ok(value) } else { Err(value) })?
+      let _ = active.remove(id)
+    }
+    Renew(binding,session) => {
+      // A retune or another worker may have replaced this session already.
+      for key in c::keys(r.registry.servers) {
+        let old = c::field(r.registry.servers,key)
+        if c::hash(c::remove_keys(old,["remote_name"]))!=binding { continue }
+        let fresh = if session=="" { c::remove_keys(old,["session_id"]) } else { c::put(old,"session_id",c::str(session)) }
+        r.registry.servers=c::put(r.registry.servers,key,fresh)
+      }
+      return Ok(())
+    }
+    Tool(id,raw) => {
+      r.tool_done(c::decode(raw)?)?
+      let _ = active.remove(id)
+    }
+    Catalog(rev,definitions,servers,error) => {
+      if rev==r.catalog_revision {
+        r.registry.definitions=c::decode(definitions)?
+        r.registry.servers=c::decode(servers)?
+        if error!="" { report_lost(r,[error]) }
+      }
+      return Ok(())
+    }
+    Compression(msg) => r.emit("fault",c::obj([("fatal",c::flag(false)),("message",c::str(msg))]))
+    Tick(_) => ()
+    End => {
+      r.closing=true
+      r.cancel("eof")?
+      for id in r.live { request_stop(r,id)? }
+    }
+  }
+  r.drive()
+}
+
+pub fn Runner::fault(self : Runner,stage : String,message : String) -> Result[Bool,String] {
+  let data = c::obj([("fingerprint",c::str(c::hash(c::arr([c::str(stage),c::str(message)])))),("stage",c::str(stage)),
+    ("message",c::str(message)),("occurred_at_ms",c::num(self.ports.clock.now()))])
+  self.log.commit([c::SessionEvent::RuntimeFault(data)])?
+  let fatal = self.log.state.consecutive_faults>=3L
+  self.emit("fault",c::obj([("fatal",c::flag(fatal)),("message",c::str(message))]))
+  Ok(fatal)
+}
+
+/// All external producers enqueue messages. Only this loop touches the log.
+pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Mail],send : (json::Json) -> Unit,once : Bool) -> Unit {
+  let active : Map[String,m::Cancellation] = Map::new()
+  let ports = real_ports(w,s,mailbox,active,send)
+  let mut opened : Option[Runner] = None
+  while opened.is_none() {
+    let line = match mailbox.recv() { Some(Mail::Host(line)) => line; _ => return }
+    let req = match c::parse_request(line) {
+      Ok(q) => q
+      Err(e) => { send(c::response(json::Json::Null,Err(e))); if once { return }; continue }
+    }
+    if req.method!="open" { send(c::response(req.id,Err("open a session first"))); if once || req.method=="shutdown" { return }; continue }
+    let (registry,errors) = if c::enabled(req.params,"recover_only") {
+      (tools::registry(policy(req.params)),[])
+    } else { load_registry(w,req.params) }
+    match open_session(ports,req.params,registry) {
+      Err(e) => { send(c::response(req.id,Err(e))); if once { return } }
+      Ok(r) => {
+        opened=Some(r)
+        send(c::response(req.id,Ok(r.status())))
+        report_lost(r,errors)
+      }
+    }
+  }
+  let r = match opened { Some(value) => value; None => return }
+  launch_compression(w,s,r,mailbox)
+  let slot = r.root+"/"+r.log.state.session_id
+  let mut armed = -1L
+  while true {
+    let at = match r.timers().next() { None => -1L; Some(d) => d.at }
+    if armed!=at {
+      if !alarms.send(Alarm::{slot:slot,at:at,mailbox:mailbox}) { break }
+      armed=at
+    }
+    let mail = mailbox.recv().unwrap_or(Mail::End)
+    if mail is Mail::Tick(fired) {
+      if fired!=armed { continue }
+      armed=-1L
+    }
+    let result = handle_mail(w,s,mailbox,r,mail,active)
+    if result is Err(e) {
+      match r.fault("runner",e) {
+        Ok(false) => { r.due=Some(clock_now_ms(w)); continue }
+        Ok(true) => break
+        Err(_) => { r.emit("fault",c::obj([("fatal",c::flag(true)),("message",c::str(e))])); break }
+      }
+    }
+    launch_compression(w,s,r,mailbox)
+    if (r.closing || once) && r.log.state.active_turn.is_null() && r.live.length()==0 { break }
+  }
+  if armed>=0L { let _ = alarms.send(Alarm::{slot:slot,at:-1L,mailbox:mailbox}) }
+  for id in r.live { ports.executor.cancel(id) }
+  ports.model.cancel(c::text(r.log.state.active_step,"step_id"))
+  r.log.close()
+  mailbox.close()
+}

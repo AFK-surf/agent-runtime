@@ -1,0 +1,237 @@
+import "agent_core" as c
+import "json"
+import "fs"
+import "proc"
+import "net"
+import "http1"
+
+struct Fixture {
+  dir : String
+  listener : Int
+  origin : String
+  bin : String
+  mut child : proc::Child
+  mut pending : String
+}
+
+fn start(w : World,bin : String,mode : String) -> Result[proc::Child,String] {
+  let opts = proc::SpawnOptions::{..proc::spawn_options(),new_process_group:true,kill_group_on_reap:true,
+    stdin:proc::Stdio::Pipe,stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Inherit}
+  let child = proc::start(w,[bin,mode],opts)?
+  debug_assert(proc::child_pid(child)>0,"positive supervised child")
+  Ok(child)
+}
+
+fn fixture(w : World,mode : String) -> Result[Fixture,String] {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"runtime-test-*")?
+  let fd = tcp_listen(w,"127.0.0.1",0)
+  if fd<0 { return Err("loopback unavailable") }
+  let bin = env_get(w,"PION_TEST_BIN").unwrap_or("")
+  let origin = "http://127.0.0.1:"+tcp_local_port(w,fd).to_string()
+  Ok(Fixture::{dir:dir,listener:fd,origin:origin,bin:bin,child:start(w,bin,mode)?,pending:""})
+}
+
+fn cleanup(w : World,f : Fixture) -> Unit {
+  proc::child_close_stdin(w,f.child)
+  if !(proc::child_wait_timeout(w,f.child,1000) is Ok(Some(_))) && proc::child_pid(f.child)>0 {
+    let _ = proc::child_terminate(w,f.child,200)
+  }
+  proc::child_close(w,f.child)
+  tcp_close(w,f.listener)
+  let _ = fs::remove_all(w,f.dir)
+}
+
+fn write(w : World,f : Fixture,value : json::Json) -> Result[Unit,String] {
+  let raw = c::encode(value)+"\n"
+  let n = proc::child_write_stdin_str(w,f.child,raw)?
+  if n!=raw.length() { return Err("short write") }
+  Ok(())
+}
+
+fn rpc_send(w : World,f : Fixture,id : Int64,method : String,params : json::Json) -> Result[Unit,String] {
+  write(w,f,c::obj([("id",c::num(id)),("method",c::str(method)),("params",params)]))
+}
+
+fn next(w : World,f : Fixture) -> Result[json::Json,String] {
+  while f.pending.index_of("\n")<0 {
+    match proc::child_read_stdout_timeout(w,f.child,65536,3000)? {
+      Data(b) => f.pending+=b.to_string()
+      Timeout => return Err("child response timed out")
+      Eof => return Err("unexpected child exit")
+    }
+  }
+  let end = f.pending.index_of("\n")
+  let line = f.pending.slice(0,end)
+  f.pending=f.pending.slice(end+1,f.pending.length())
+  c::decode(line)
+}
+
+fn until(w : World,f : Fixture,id : Int64,event : String) -> Result[json::Json,String] {
+  for i in 0..64 {
+    let value = next(w,f)?
+    if value.get("error").is_some() { return Err(c::encode(value)) }
+    if event!="" && c::text(value,"event")==event { return Ok(value) }
+    if event=="" && c::count(value,"id")==id { return Ok(c::field(value,"result")) }
+  }
+  Err("expected reply not received")
+}
+
+fn config(f : Fixture,protocol : String) -> json::Json {
+  let limits = c::obj([("context_window",c::num(64000L)),("max_output_tokens",c::num(1024L))])
+  let exec = c::obj([("model",c::str("test-model")),("profile_id",c::str("test-profile")),("execution_revision",c::str("1")),
+    ("protocol",c::str(protocol)),("limits",limits),("base_url",c::str(f.origin)),("auth",c::obj([("kind",c::str("none"))]))])
+  c::obj([("execution",exec),("workspace",c::str(f.dir)),("data_dir",c::str(f.dir)),("system_prompt",c::str("test"))])
+}
+
+fn input(n : Int64) -> json::Json {
+  let msg = "hello "+n.to_string()
+  c::obj([("host_turn_id",c::str("turn")),("text",c::str(msg)),("request_id",c::str(n.to_string())),
+    ("input_id",c::num(n)),("content_hash",c::str(c::content_hash(msg)))])
+}
+
+fn readable(w : World,fd : Int) -> Result[Unit,String] {
+  let p = net::poller_new(w)?
+  let ok = net::poller_add(w,p,fd,net::EV_READ) && net::poller_wait(w,p,3000)>0
+  net::poller_close(w,p)
+  if ok { Ok(()) } else { Err("loopback request timed out") }
+}
+
+fn take_request(w : World,f : Fixture) -> Result[(Int,String,json::Json),String] {
+  readable(w,f.listener)?
+  let fd = tcp_accept(w,f.listener)
+  let mut raw = ""
+  while raw.length()<10485760 {
+    readable(w,fd)?
+    let chunk = tcp_read(w,fd,65536)
+    if chunk=="" { break }
+    raw+=chunk
+    if http1::parse_request(raw.to_bytes()) is Ok(http1::ParseStatus::Complete(req,n)) {
+      let size = req.content_length().unwrap_or(0L).to_int()
+      if raw.length()>=n+size { return Ok((fd,raw.slice(0,n),c::decode(raw.slice(n,n+size))?)) }
+    }
+  }
+  tcp_close(w,fd)
+  Err("bad HTTP request")
+}
+
+fn respond(w : World,fd : Int,kind : String,body : String) -> Unit {
+  let reply = "HTTP/1.1 200 OK\r\nContent-Type: "+kind+"\r\nContent-Length: "+body.length().to_string()+"\r\nConnection: close\r\n\r\n"+body
+  let _ = tcp_write(w,fd,reply)
+  tcp_close(w,fd)
+}
+
+fn sse(value : json::Json) -> String { "data: "+c::encode(value)+"\n\n" }
+
+fn transcript(protocol : String) -> String {
+  let usage = c::obj([("input_tokens",c::num(13L)),("output_tokens",c::num(2L))])
+  if protocol=="anthropic_messages" {
+    return sse(c::obj([("type",c::str("message_start")),("message",c::obj([("id",c::str("m")),("usage",usage)]))]))+
+    sse(c::obj([("type",c::str("content_block_delta")),("delta",c::obj([("type",c::str("text_delta")),("text",c::str("hello"))]))]))+
+    sse(c::obj([("type",c::str("message_stop"))]))
+  }
+  if protocol=="openai_chat_completions" {
+    let choice = c::obj([("delta",c::obj([("content",c::str("hello"))])),("finish_reason",c::str("stop"))])
+    return sse(c::obj([("choices",c::arr([choice])),("usage",c::obj([("prompt_tokens",c::num(13L)),("completion_tokens",c::num(2L))]))]))+"data: [DONE]\n\n"
+  }
+  return sse(c::obj([("type",c::str("response.output_text.delta")),("delta",c::str("hello"))]))+
+  sse(c::obj([("type",c::str("response.completed")),("response",c::obj([("usage",usage)]))]))
+}
+
+fn live_kind(w : World,f : Fixture,kind : String) -> Result[json::Json,String] {
+  for i in 0..16 {
+    let value = until(w,f,0L,"live")?
+    let live = c::field(value,"live")
+    if c::text(live,"kind")==kind { return Ok(live) }
+  }
+  Err("missing live "+kind)
+}
+
+fn protocol_case(w : World,f : Fixture,protocol : String) -> Result[Unit,String] {
+  write(w,f,c::put(config(f,protocol),"text",c::str("hi")))?
+  let status = until(w,f,1L,"")?
+  if c::count(status,"protocol_version")!=1L { return Err("missing protocol revision") }
+  let (fd,head,body) = take_request(w,f)?
+  let path = match protocol {
+    "anthropic_messages" => "/v1/messages"
+    "openai_chat_completions" => "/chat/completions"
+    _ => "/responses"
+  }
+  if !head.starts_with("POST "+path+" ") || c::items(body,"tools").length()!=1 { return Err("invalid request "+head) }
+  if protocol=="openai_codex_responses" && body.get("max_output_tokens").is_some() { return Err("codex max") }
+  respond(w,fd,"text/event-stream",transcript(protocol))
+  let start = live_kind(w,f,"start")?
+  let delta = live_kind(w,f,"delta")?
+  let end = live_kind(w,f,"end")?
+  let id = c::text(start,"id")
+  if id=="" || c::text(start,"step")!="text" || c::text(delta,"id")!=id || c::text(delta,"field")!="text" ||
+  c::text(delta,"text")!="hello" || c::text(end,"id")!=id { return Err("live text sequence") }
+  let usage = until(w,f,0L,"usage")?
+  if !c::enabled(usage,"final") || c::count(c::field(usage,"usage"),"input_tokens")!=13L { return Err(c::encode(usage)) }
+  let ended = until(w,f,0L,"turn_ended")?
+  if c::text(ended,"outcome")!="completed" || c::count(ended,"seq")<=c::count(usage,"seq") { return Err(c::encode(ended)) }
+  Ok(())
+}
+
+test "loopback_four_streaming_protocols" (w : World) {
+  for protocol in ["openai_responses","anthropic_messages","openai_codex_responses","openai_chat_completions"] {
+    match fixture(w,"run") {
+      Ok(f) => {
+        let result = protocol_case(w,f,protocol)
+        cleanup(w,f)
+        if result is Err(e) { debug_assert(false,protocol+" "+e) }
+      }
+      Err(e) => debug_assert(false,e)
+    }
+  }
+}
+
+fn busy(w : World,f : Fixture) -> Result[Unit,String] {
+  rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
+  let opened = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let _ = until(w,f,2L,"")?
+  let started = until(w,f,0L,"turn_started")?
+  let phase = until(w,f,0L,"live")?
+  if c::text(c::field(phase,"live"),"phase")!="requesting" || c::count(phase,"seq")!=c::count(started,"seq")+1L { return Err("request phase") }
+  let (fd,_,_) = take_request(w,f)?
+  rpc_send(w,f,3L,"steer",input(2L))?
+  let _ = until(w,f,3L,"")?
+  let start_us = clock_monotonic_us()
+  rpc_send(w,f,4L,"status",c::obj())?
+  let snapshot = until(w,f,4L,"")?
+  if clock_monotonic_us()-start_us>500000L || c::text(c::field(snapshot,"active_turn"),"phase")!="streaming" ||
+  c::count(snapshot,"last_event_seq")!=c::count(phase,"seq") || c::count(c::field(snapshot,"last_input_receipt"),"input_id")!=2L {
+    return Err("busy status "+c::encode(snapshot))
+  }
+  if !c::field(snapshot,"unconsumed_input_ids").eq(c::arr([c::str("2")])) || c::text(snapshot,"last_consumed_input_id")!="1" { return Err("first steer watermark") }
+  rpc_send(w,f,8L,"steer",c::put(input(3L),"input_id",c::str("3")))?
+  let _ = until(w,f,8L,"")?
+  rpc_send(w,f,9L,"status",c::obj())?
+  let queued = until(w,f,9L,"")?
+  if !c::field(queued,"unconsumed_input_ids").eq(c::arr([c::str("2"),c::str("3")])) || c::text(queued,"last_consumed_input_id")!="1" { return Err("second steer watermark") }
+  respond(w,fd,"text/event-stream",transcript("openai_responses"))
+  let (next_fd,_,_) = take_request(w,f)?
+  rpc_send(w,f,10L,"status",c::obj())?
+  let consumed = until(w,f,10L,"")?
+  if c::items(consumed,"unconsumed_input_ids").length()!=0 || c::text(consumed,"last_consumed_input_id")!="3" { return Err("step did not consume both inputs") }
+  rpc_send(w,f,5L,"cancel",c::obj([("host_turn_id",c::str("stale"))]))?
+  if !c::enabled(until(w,f,5L,"")?,"ignored") { return Err("stale cancel") }
+  rpc_send(w,f,6L,"cancel",c::obj())?
+  let ended = until(w,f,0L,"turn_ended")?
+  tcp_close(w,next_fd)
+  if c::text(ended,"outcome")!="aborted" || c::text(ended,"session_id")!=c::text(opened,"session_id") { return Err(c::encode(ended)) }
+  rpc_send(w,f,7L,"shutdown",c::obj([("grace_ms",c::num(1000L))]))?
+  let _ = until(w,f,7L,"")?
+  Ok(())
+}
+
+test "loopback_busy_status_steer_cancel" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = busy(w,f)
+      cleanup(w,f)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(e) => debug_assert(false,e)
+  }
+}

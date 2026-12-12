@@ -1,0 +1,161 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_runtime" as runtime
+import "agent_store" as store
+import "agent_tools" as tools
+import "json"
+
+pub enum Crash {
+  None
+  BeforeSync
+  TornTail
+  HalfBatch
+}
+
+pub struct Virtual {
+  pub mut time : Int64
+  pub mut next_id : Int64
+  pub mut crash : Crash
+  pub files : Map[String,Bytes]
+  pub modes : Map[String,Int]
+  pub kinds : Map[String,String]
+  pub models : Array[json::Json]
+  pub jobs : Array[json::Json]
+  pub cancelled : Array[String]
+  pub messages : Array[json::Json]
+  pub mut executions : Int64
+  mut locked : Bool
+}
+
+pub fn virtual() -> Virtual {
+  Virtual::{time:1234L,next_id:1L,crash:Crash::None,files:Map::new(),modes:Map::new(),kinds:Map::new(),
+    models:[],jobs:[],cancelled:[],messages:[],executions:0L,locked:false}
+}
+
+fn read(v : Virtual,path : String,pos : Int64,n : Int) -> Result[Bytes,String] {
+  if v.files.get(path) is Some(data) {
+    let start = pos.clamp(0L,data.length().to_int64()).to_int()
+    return Ok(data.slice(start,start+n.min(data.length()-start)))
+  }
+  Err("file not found")
+}
+
+fn size(v : Virtual,path : String) -> Result[Int64,String] {
+  if v.files.get(path) is Some(data) { return Ok(data.length().to_int64()) }
+  Err("file not found")
+}
+
+fn names(v : Virtual,dir : String) -> Array[String] {
+  let out : Array[String] = []
+  for path in v.files.keys() {
+    if path.starts_with(dir+"/") {
+      let name = path.slice(dir.length()+1,path.length())
+      if !name.contains("/") { out.push(name) }
+    }
+  }
+  out.sort()
+  out
+}
+
+pub fn Virtual::filesystem(self : Virtual) -> m::FileSystem {
+  m::FileSystem::{
+    open_read_nofollow:fn(path : String) -> Result[String,String] {
+      if self.kinds.get(path).unwrap_or("file")!="file" || self.modes.get(path).unwrap_or(0)!=384 {
+        return Err("requires regular file with mode 0600")
+      }
+      let bytes = read(self,path,0L,65537)?
+      if bytes.length()==0 || bytes.length()>65536 { return Err("invalid credential size") }
+      Ok(bytes.to_string())
+    },
+    read:fn(path : String,pos : Int64,n : Int) -> Result[Bytes,String] { read(self,path,pos,n) },
+    size:fn(path : String) -> Result[Int64,String] { size(self,path) },
+    write:fn(path : String,bytes : Bytes,exclusive : Bool) -> Result[Unit,String] {
+      if exclusive && self.files.get(path).is_some() { return Err("already exists") }
+      self.files.set(path,bytes)
+      Ok(())
+    },
+    list:fn(dir : String) -> Result[Array[json::Json],String] {
+      let entries : Array[json::Json] = []
+      for name in names(self,dir) { entries.push(c::obj([("name",c::str(name)),("kind",c::str("file"))])) }
+      Ok(entries)
+    }
+  }
+}
+
+pub fn Virtual::store_io(self : Virtual) -> store::StoreIo {
+  store::StoreIo::{
+    acquire:fn(_dir : String) -> Result[Unit,String] {
+      if self.locked { return Err("SessionLocked") }
+      self.locked=true
+      Ok(())
+    },
+    release:fn() -> Unit { self.locked=false },
+    list:fn(dir : String) -> Result[Array[String],String] { Ok(names(self,dir)) },
+    size:fn(path : String) -> Result[Int64,String] { size(self,path) },
+    read:fn(path : String,pos : Int64,n : Int) -> Result[Bytes,String] { read(self,path,pos,n) },
+    append:fn(path : String,b : Bytes,sync : Bool) -> Result[Unit,String] {
+      let old = self.files.get(path).unwrap_or(Bytes::new(0))
+      let out = StringBuilder::new()
+      out.write_bytes(old)
+      let fault = self.crash
+      self.crash=Crash::None
+      match fault {
+        Crash::None => out.write_bytes(b)
+        Crash::BeforeSync => if sync { return Err("crash before sync") }
+        Crash::TornTail => out.write_bytes(b.slice(0,b.length()/2))
+        Crash::HalfBatch => {
+          let n = b.to_string().index_of("\n")
+          out.write_bytes(b.slice(0,n+1))
+        }
+      }
+      self.files.set(path,out.take_bytes())
+      if !(fault is Crash::None) { return Err("crash") }
+      Ok(())
+    },
+    truncate:fn(path : String,n : Int64) -> Result[Unit,String] {
+      let b = self.files.get(path).unwrap_or(Bytes::new(0))
+      self.files.set(path,b.slice(0,n.to_int()))
+      Ok(())
+    },
+    rename:fn(from : String,to : String) -> Result[Unit,String] {
+      self.files.set(to,self.files.get(from).unwrap_or(Bytes::new(0)))
+      let _ = self.files.remove(from)
+      Ok(())
+    },
+    remove:fn(path : String) -> Result[Unit,String] { let _ = self.files.remove(path); Ok(()) }
+  }
+}
+
+pub fn Virtual::processes(self : Virtual) -> tools::ProcessSpawner {
+  tools::ProcessSpawner::{run:fn(command : String,_cwd : String,path : String,timeout : Int64,stop : m::Cancellation) -> Result[json::Json,String] {
+    self.executions+=1L
+    self.files.set(path,command.to_bytes())
+    let outcome = if stop.cancelled() { "Cancelled" } else if timeout==1L { "TimedOut" } else { "Succeeded" }
+    Ok(c::obj([("path",c::str(path)),("exit_code",c::num(0L)),("tail",c::str(command)),("outcome",c::str(outcome))]))
+  }}
+}
+
+pub fn Virtual::ports(self : Virtual) -> runtime::Ports {
+  let cancel = fn(id : String) -> Unit { self.cancelled.push(id) }
+  runtime::Ports::{
+    io:self.store_io(),
+    ids:runtime::IdGen::{next:fn() -> String {
+      let number = self.next_id.to_string()
+      self.next_id+=1L
+      "00000000000000000000000000".slice(0,26-number.length())+number
+    }},
+    clock:runtime::Clock::{now:fn() -> Int64 { self.time }},
+    model:m::ModelPort::{start:fn(job : json::Json) -> Unit { self.models.push(job) },cancel:cancel},
+    executor:tools::ToolExecutor::{start:fn(job : json::Json) -> Unit { self.jobs.push(job) },cancel:cancel},
+    send:fn(value : json::Json) -> Unit { self.messages.push(value) }
+  }
+}
+
+pub fn Virtual::complete(self : Virtual,r : runtime::Runner,index : Int) -> Result[Unit,String] {
+  let job = self.jobs[index]
+  let io = self.filesystem()
+  let stop = m::cancellation()
+  let result = tools::local(io,self.processes(),r.log.reader,job,stop)
+  r.tool_done(tools::normalize(io,job,result,stop,self.time))?
+  r.drive()
+}

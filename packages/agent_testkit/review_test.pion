@@ -1,0 +1,172 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+import "json"
+
+fn overflow(code : String,msg : String) -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Err(m::failure(400,code,"",msg,json::Json::Null)))?
+  debug_assert(v.models.length()==2 && c::text(v.models[1],"purpose")=="Compaction","expected a changed request")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(v.models.length()==3 && c::text(v.models[2],"purpose")=="Conversation","resume after compaction")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(c::text(r.log.state.last_turn_outcome,"outcome")=="Finished","resume succeeded")
+  r.log.close()
+  Ok(())
+}
+
+test "review_context_400_message" {
+  if overflow("invalid_request_error","Prompt is too long") is Err(e) { debug_assert(false,e) }
+}
+test "review_context_400_code" {
+  if overflow("context_length_exceeded","overflow") is Err(e) { debug_assert(false,e) }
+}
+
+fn retention_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  let shell = answer("shell.run",c::obj([("command",c::str("abc"))]),60L)
+  reply(r,Ok(shell))?
+  v.complete(r,0)?
+  let large = c::put(shell,"usage",c::obj([("input_tokens",c::num(65000L))]))
+  reply(r,Ok(c::put(large,"assistant_text",c::str("tail material"))))?
+  v.complete(r,1)?
+  debug_assert(c::text(r.log.state.active_step,"purpose")=="Compaction","maintenance")
+  let summary = c::encode(c::field(v.models[2],"body"))
+  debug_assert(summary.contains("tail material") && !summary.contains("exit="),"exclude retained group")
+  // Retuning while the summary is in flight must not discard the group
+  // which was deliberately omitted from the summarizer's input.
+  let opts = c::put(config(),"context",c::obj([("keep_recent_tokens",c::num(0L))]))
+  let _ = r.retune(c::put(opts,"reason",c::str("credential_refresh")),r.registry)?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  let entries = r.log.state.entries
+  let mut groups = 0
+  let mut carried = false
+  let mut late = false
+  for i,e in entries {
+    for inv in c::items(e,"invocations") {
+      let id = c::text(inv,"invocation_id")
+      debug_assert(i+1<entries.length() && c::text(entries[i+1],"role")=="tool" && c::text(entries[i+1],"invocation_id")==id,"no orphan")
+      if c::text(inv,"tool")=="shell.run" { groups+=1 }
+      if id.starts_with("late-") { late=true }
+    }
+    if c::enabled(e,"runtime_generated") && c::text(e,"content").contains("shell.run") { carried=true }
+  }
+  debug_assert(groups==1 && carried && late,"retain pair and deliver trailing result once")
+  r.log.close()
+  Ok(())
+}
+test "review_tool_loop_compaction" {
+  if retention_case() is Err(e) { debug_assert(false,e) }
+}
+
+fn versions_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.registry.register("file.edit","changed",c::obj(),json::Json::Null)
+  r.registry.register("new","new",c::obj(),json::Json::Null)
+  r.registry.definitions=c::remove_keys(r.registry.definitions,["file.list"])
+  r.handle(input("prompt",1L))?
+  debug_assert(c::items(r.log.state.active_step,"tool_changes").length()==3,"first notice")
+  r.handle(input("steer",2L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(c::items(r.log.state.active_step,"tool_changes").length()==0,"repeat notice")
+  let known = r.log.state.known_tools
+  debug_assert(known.get("file.list").is_none() && tools::authorize(r.registry,known,"file.edit").is_err(),"removed or not read")
+  reply(r,Ok(answer("tool.help",c::obj([("tool",c::str("file.edit"))]),1L)))?
+  debug_assert(tools::authorize(r.registry,r.log.state.known_tools,"file.edit").is_ok(),"delivered new schema")
+  let restored = r.log.reader.state()?
+  debug_assert(c::event_json(c::snapshot(restored)).eq(c::event_json(c::snapshot(r.log.state))),"replay")
+  r.log.close()
+  Ok(())
+}
+test "review_announce_once" {
+  if versions_case() is Err(e) { debug_assert(false,e) }
+}
+
+fn reaccept(cancelled : Bool,duplicate : Bool) -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  r.handle(input("steer",2L))?
+  if cancelled { r.cancel("host")? }
+  reply(r,Err(m::failure(400,"bad","","bad",json::Json::Null)))?
+  debug_assert(c::field(r.status(),"unconsumed_input_ids").eq(c::arr([c::str("2")])),"preserve acknowledged steer")
+  let seq = r.log.seq
+  let n = if duplicate { 2L } else { 3L }
+  let ack = r.rpc(input("prompt",n))?
+  debug_assert(c::enabled(ack,"accepted") && c::enabled(ack,"duplicate")==duplicate,"retry receipt")
+  debug_assert(r.log.seq==seq+if duplicate { 1L } else { 2L },"no duplicate append")
+  r.drive()?
+  let ids = c::items(r.log.state.active_step,"input_ids")
+  debug_assert(ids.length()==(if duplicate { 1 } else { 2 }) && ids[0].eq(c::num(2L)),"consume exactly once")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.handle(input("prompt",n))?
+  debug_assert(r.log.state.active_turn.is_null() && v.models.length()==2,"consumed request stays idempotent")
+  r.log.close()
+  Ok(())
+}
+test "review_reaccept_steer" {
+  for cancel in [true,false] {
+    for retry in [true,false] { if reaccept(cancel,retry) is Err(e) { debug_assert(false,e) } }
+  }
+}
+
+fn cold_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  let id = r.log.state.session_id
+  r.log.close()
+  let opts = c::obj([("session_id",c::str(id)),("data_dir",c::str("/data")),("recover_only",c::flag(true))])
+  let cold = runtime::open_session(v.ports(),opts,tools::registry(c::obj()))?
+  for method in ["prompt","steer","compact"] { debug_assert(cold.rpc(input(method,1L)).is_err(),"retune first") }
+  debug_assert(cold.log.seq==1L && cold.log.state.config_revision==1L,"no config change")
+  let _ = cold.retune(c::put(config(),"reason",c::str("credential_refresh")),cold.registry)?
+  cold.handle(input("prompt",1L))?
+  debug_assert(v.models.length()==1,"explicit admission")
+  cold.log.close()
+  Ok(())
+}
+test "review_recover_without_execution" {
+  if cold_case() is Err(e) { debug_assert(false,e) }
+}
+
+test "review_bearer_case" {
+  let fs = virtual().filesystem()
+  for value in ["abc","Bearer abc"] {
+    let auth = c::obj([("kind",c::str("api_key")),("value",c::str(value)),("header",c::str("AUTHORIZATION"))])
+    let existing = c::obj([("Authorization",c::str("stale"))])
+    let headers = m::credentials(fs,c::obj([("auth",auth),("headers",existing)])).unwrap_or(c::obj())
+    debug_assert(c::keys(headers).length()==1 && c::text(headers,"AUTHORIZATION")=="Bearer abc","case insensitive")
+    let bearer = c::put(auth,"kind",c::str("bearer"))
+    debug_assert(c::text(m::credentials(fs,c::obj([("auth",bearer)])).unwrap_or(c::obj()),"AUTHORIZATION")=="Bearer abc","single prefix")
+  }
+}
+
+fn strict_handoff() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  let compact = c::Request::{id:c::num(3L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])}
+  let valid = answer("handoff",c::obj([("document",c::str("next steps"))]),0L)
+  let call = c::items(valid,"provider_calls")[0]
+  let direct = c::obj([("name",c::str("handoff")),("arguments",c::str("{\"document\":\"invalid\"}"))])
+  for malformed in [c::put(valid,"provider_calls",c::arr([direct])),c::put(valid,"provider_calls",c::arr([call,call])),
+    answer("handoff",c::obj([("document",c::str("   "))]),0L),answer("shell.run",c::obj(),0L)] {
+    r.handle(compact)?
+    let generation = r.log.state.generation
+    reply(r,Ok(malformed))?
+    debug_assert(r.log.state.generation==generation && c::text(r.log.state.active_step,"purpose")=="Handoff","invalid handoff accepted")
+    reply(r,Ok(valid))?
+    debug_assert(r.log.state.generation==generation+1L && r.log.state.entries.length()==2 && v.jobs.length()==0,"only accept document")
+  }
+  r.log.close()
+  Ok(())
+}
+
+test "boundary_handoff_rejection" {
+  if strict_handoff() is Err(e) { debug_assert(false,e) }
+}

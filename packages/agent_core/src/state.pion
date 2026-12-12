@@ -1,0 +1,294 @@
+import "json"
+
+pub struct SessionState {
+  pub session_id : String
+  pub system_prompt : String
+  pub workspace : String
+  pub config_revision : Int64
+  pub generation : Int64
+  pub consecutive_faults : Int64
+  pub consecutive_provider_failures : Int64
+  pub context_attempts : Int64
+  pub confirmation_attempts : Int64
+  pub end_confirmation : Bool
+  pub confirmed : Bool
+  pub acknowledged : Bool
+  pub answered : Bool
+  pub entries : Array[json::Json]
+  pub unconsumed_inputs : Array[json::Json]
+  pub pending_tools : Array[json::Json]
+  pub pending_notices : Array[json::Json]
+  pub selection : json::Json
+  pub context_config : json::Json
+  pub last_input_receipt : json::Json
+  pub active_turn : json::Json
+  pub active_step : json::Json
+  pub auto_wait : json::Json
+  pub wait_deadline : json::Json
+  pub last_turn_outcome : json::Json
+  pub last_step_failure : json::Json
+  pub token_anchor : json::Json
+  pub announced_tools : json::Json
+  pub known_tools : json::Json
+  pub tool_states : json::Json
+  pub stateful_tools : json::Json
+  pub cumulative_usage : json::Json
+  pub overview : json::Json
+  pub initial_tools : json::Json
+}
+
+pub fn initial_state() -> SessionState {
+  SessionState::{
+    session_id: "",
+    system_prompt: "",
+    workspace: "",
+    config_revision: 0L,
+    generation: 0L,
+    consecutive_faults: 0L,
+    consecutive_provider_failures: 0L,
+    context_attempts: 0L,
+    confirmation_attempts: 0L,
+    end_confirmation: false,
+    confirmed: false,
+    acknowledged: false,
+    answered: false,
+    entries: [],
+    unconsumed_inputs: [],
+    pending_tools: [],
+    pending_notices: [],
+    selection: json::Json::Null,
+    context_config: json::Json::Null,
+    last_input_receipt: json::Json::Null,
+    active_turn: json::Json::Null,
+    active_step: json::Json::Null,
+    auto_wait: json::Json::Null,
+    wait_deadline: json::Json::Null,
+    last_turn_outcome: json::Json::Null,
+    last_step_failure: json::Json::Null,
+    token_anchor: json::Json::Null,
+    announced_tools: obj(),
+    known_tools: obj(),
+    tool_states: obj(),
+    stateful_tools: obj(),
+    cumulative_usage: obj(),
+    overview: obj(),
+    initial_tools: obj(),
+  }
+}
+
+pub fn snapshot(state : SessionState) -> SessionEvent {
+  let value = obj([
+    ("session_id",str(state.session_id)),
+    ("system_prompt",str(state.system_prompt)),
+    ("workspace",str(state.workspace)),
+    ("config_revision",num(state.config_revision)),
+    ("generation",num(state.generation)),
+    ("consecutive_faults",num(state.consecutive_faults)),
+    ("consecutive_provider_failures",num(state.consecutive_provider_failures)),
+    ("context_attempts",num(state.context_attempts)),
+    ("confirmation_attempts",num(state.confirmation_attempts)),
+    ("end_confirmation",flag(state.end_confirmation)),
+    ("confirmed",flag(state.confirmed)),
+    ("acknowledged",flag(state.acknowledged)),
+    ("answered",flag(state.answered)),
+    ("entries",arr(state.entries)),
+    ("unconsumed_inputs",arr(state.unconsumed_inputs)),
+    ("pending_tools",arr(state.pending_tools)),
+    ("pending_notices",arr(state.pending_notices)),
+    ("selection",state.selection),
+    ("context_config",state.context_config),
+    ("last_input_receipt",state.last_input_receipt),
+    ("active_turn",state.active_turn),
+    ("active_step",state.active_step),
+    ("auto_wait",state.auto_wait),
+    ("wait_deadline",state.wait_deadline),
+    ("last_turn_outcome",state.last_turn_outcome),
+    ("last_step_failure",state.last_step_failure),
+    ("token_anchor",state.token_anchor),
+    ("known_tools",state.known_tools),
+    ("announced_tools",state.announced_tools),
+    ("tool_states",state.tool_states),
+    ("stateful_tools",state.stateful_tools),
+    ("cumulative_usage",state.cumulative_usage),
+    ("overview",state.overview),
+    ("initial_tools",state.initial_tools),
+  ])
+  SessionEvent::Snapshot(obj([("state_schema_version",num(1L)),("state",value)]))
+}
+
+pub fn migrate_snapshot(data : json::Json) -> Result[SessionState,String] {
+  if count(data,"state_schema_version") != 1L { return Err("unknown state schema") }
+  let v = field(data,"state")
+  if !valid_session(text(v,"session_id")) { return Err("invalid session") }
+  for key in ["session_id","system_prompt","workspace"] {
+    if field(v,key).as_str().is_none() { return Err("invalid snapshot " + key) }
+  }
+  for key in ["config_revision","generation","consecutive_faults","consecutive_provider_failures","context_attempts","confirmation_attempts"] {
+    if field(v,key).as_i64().is_none() { return Err("invalid snapshot " + key) }
+  }
+  for key in ["end_confirmation","confirmed","acknowledged","answered"] {
+    if field(v,key).as_bool().is_none() { return Err("invalid snapshot " + key) }
+  }
+  for key in ["entries","unconsumed_inputs","pending_tools","pending_notices"] {
+    if field(v,key).as_array().is_none() { return Err("invalid snapshot " + key) }
+  }
+  for key in ["selection","context_config","last_input_receipt","active_turn","active_step","auto_wait","wait_deadline","last_turn_outcome","last_step_failure","token_anchor"] {
+    if v.get(key).is_none() { return Err("invalid snapshot " + key) }
+  }
+  if v.get("announced_tools").is_some() && field(v,"announced_tools").as_obj().is_none() { return Err("invalid snapshot announced_tools") }
+  for key in ["known_tools","tool_states","stateful_tools","cumulative_usage","overview","initial_tools"] {
+    if field(v,key).as_obj().is_none() { return Err("invalid snapshot " + key) }
+  }
+  Ok(SessionState::{
+    session_id: text(v,"session_id"),
+    system_prompt: text(v,"system_prompt"),
+    workspace: text(v,"workspace"),
+    config_revision: count(v,"config_revision"),
+    generation: count(v,"generation"),
+    consecutive_faults: count(v,"consecutive_faults"),
+    consecutive_provider_failures: count(v,"consecutive_provider_failures"),
+    context_attempts: count(v,"context_attempts"),
+    confirmation_attempts: count(v,"confirmation_attempts"),
+    end_confirmation: enabled(v,"end_confirmation"),
+    confirmed: enabled(v,"confirmed"),
+    acknowledged: enabled(v,"acknowledged"),
+    answered: enabled(v,"answered"),
+    entries: items(v,"entries"),
+    unconsumed_inputs: items(v,"unconsumed_inputs"),
+    pending_tools: items(v,"pending_tools"),
+    pending_notices: items(v,"pending_notices"),
+    selection: field(v,"selection"),
+    context_config: field(v,"context_config"),
+    last_input_receipt: field(v,"last_input_receipt"),
+    active_turn: field(v,"active_turn"),
+    active_step: field(v,"active_step"),
+    auto_wait: field(v,"auto_wait"),
+    wait_deadline: field(v,"wait_deadline"),
+    last_turn_outcome: field(v,"last_turn_outcome"),
+    last_step_failure: field(v,"last_step_failure"),
+    token_anchor: field(v,"token_anchor"),
+    announced_tools: v.get("announced_tools").unwrap_or(field(v,"known_tools")),
+    known_tools: field(v,"known_tools"),
+    tool_states: field(v,"tool_states"),
+    stateful_tools: field(v,"stateful_tools"),
+    cumulative_usage: field(v,"cumulative_usage"),
+    overview: field(v,"overview"),
+    initial_tools: field(v,"initial_tools"),
+  })
+}
+
+pub fn appended(xs : Array[json::Json],item : json::Json) -> Array[json::Json] {
+  let out = xs.copy()
+  out.push(item)
+  out
+}
+
+pub fn add_usage(total : json::Json,usage : json::Json) -> json::Json {
+  let mut out = total
+  for key in ["input_tokens","output_tokens","cached_input_tokens","reasoning_tokens","cache_write_tokens","cache_write_long_tokens","gen_ms"] {
+    out = put(out,key,num(count(total,key)+count(usage,key)))
+  }
+  put(out,"context_tokens",num(count(usage,"context_tokens",count(total,"context_tokens"))))
+}
+
+fn update_tool(s : SessionState,e : json::Json,cancel : Bool) -> SessionState {
+  let pending : Array[json::Json] = []
+  for inv in s.pending_tools {
+    if text(e,"invocation_id") == text(inv,"invocation_id") && field(inv,"result").is_null() {
+      if cancel { pending.push(put(inv,"cancel_requested",flag(true))) }
+      else { pending.push(put(inv,"result",e)) }
+    } else { pending.push(inv) }
+  }
+  let states = if cancel { s.tool_states } else { tool_fold(s.tool_states,e,s.stateful_tools) }
+  SessionState::{..s,pending_tools:pending,tool_states:states}
+}
+
+fn complete(s : SessionState,e : json::Json) -> SessionState {
+  let usage = field(e,"usage")
+  let next = SessionState::{..s,active_step:json::Json::Null,cumulative_usage:add_usage(s.cumulative_usage,usage),
+    last_step_failure:json::Json::Null,consecutive_provider_failures:0L,consecutive_faults:0L}
+  if text(e,"purpose") != "Conversation" { return next }
+  let calls = items(e,"invocations")
+  let pending = s.pending_tools.copy()
+  let mut wait = json::Json::Null
+  let mut deadline = json::Json::Null
+  for inv in calls {
+    pending.push(put(inv,"step_id",field(e,"step_id")))
+    if text(inv,"tool") == "wait" {
+      deadline = num(auto_deadline([inv],count(e,"completed_at_ms")))
+    }
+  }
+  if calls.length() > 0 {
+    wait = obj([("step_id",field(e,"step_id")),("deadline_ms",field(e,"auto_wait_deadline_ms"))])
+  }
+  let anchor = if enabled(s.active_step,"model_changed") { json::Json::Null }
+  else if count(usage,"input_tokens")>0L {
+    obj([("tokens",field(usage,"input_tokens")),("offset",num(s.entries.length().to_int64()))])
+  } else { s.token_anchor }
+  let entry = put(remove_keys(e,["provider_input"]),"role",str("assistant"))
+  SessionState::{..next,pending_tools:pending,entries:appended(s.entries,entry),auto_wait:wait,
+    wait_deadline:deadline,token_anchor:anchor,answered:calls.length()==0}
+}
+
+pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
+  match event {
+    SessionEvent::SessionCreated(e) => {
+      let tools = field(e,"initial_tools")
+      SessionState::{..s,session_id:text(e,"session_id"),selection:field(e,"selection"),
+        system_prompt:text(e,"system_prompt"),workspace:text(e,"workspace"),context_config:field(e,"context_config"),
+        initial_tools:tools,announced_tools:tools.get("versions").unwrap_or(obj()),known_tools:tools.get("versions").unwrap_or(obj()),stateful_tools:tools.get("stateful").unwrap_or(obj()),
+        end_confirmation:enabled(e,"end_confirmation"),generation:1L,config_revision:1L,
+        entries:initial_entries(text(e,"system_prompt"),tools)}
+    }
+    SessionEvent::ConfigUpdated(e) => {
+      let change = text(e,"reason","model_change")=="model_change"
+      let prompt = text(e,"system_prompt",s.system_prompt)
+      let notices = if prompt != s.system_prompt { appended(s.pending_notices,obj([("system_prompt",str(prompt))])) } else { s.pending_notices }
+      SessionState::{..s,config_revision:s.config_revision+1L,selection:e.get("selection").unwrap_or(s.selection),system_prompt:prompt,
+        context_config:e.get("context_config").unwrap_or(s.context_config),
+        end_confirmation:e.get_bool("end_confirmation").unwrap_or(s.end_confirmation),
+        active_step:if change && !s.active_step.is_null() { put(s.active_step,"model_changed",flag(true)) } else { s.active_step },
+        pending_notices:notices,token_anchor:if change { json::Json::Null } else { s.token_anchor }}
+    }
+    SessionEvent::InputAppended(e) => {
+      let input = field(e,"input")
+      let receipt = obj([("input_id",field(input,"input_id")),("request_id",field(input,"request_id")),
+        ("content_hash",field(input,"content_hash"))])
+      SessionState::{..s,unconsumed_inputs:appended(s.unconsumed_inputs,input),last_input_receipt:receipt,
+        answered:false,confirmed:false,acknowledged:false,confirmation_attempts:0L}
+    }
+    SessionEvent::TurnStarted(e) => SessionState::{..s,active_turn:e,answered:false,confirmed:false,acknowledged:false,
+      confirmation_attempts:0L,last_step_failure:json::Json::Null,consecutive_provider_failures:0L}
+    SessionEvent::TurnCancelRequested(_) => SessionState::{..s,active_turn:put(s.active_turn,"cancel_requested",flag(true))}
+    SessionEvent::TurnFinished(e) => SessionState::{..s,active_turn:json::Json::Null,auto_wait:json::Json::Null,wait_deadline:json::Json::Null,
+      last_turn_outcome:e,answered:false,overview:put(s.overview,"turns",num(count(s.overview,"turns")+1L))}
+    SessionEvent::StepStarted(e) => begin_step(s,e)
+    SessionEvent::StepCompleted(e) => complete(s,e)
+    SessionEvent::StepInterrupted(e) => SessionState::{..s,active_step:json::Json::Null,cumulative_usage:add_usage(s.cumulative_usage,field(e,"usage"))}
+    SessionEvent::StepFailed(e) => SessionState::{..s,active_step:json::Json::Null,last_step_failure:e,
+      cumulative_usage:add_usage(s.cumulative_usage,field(field(e,"error"),"usage")),
+      consecutive_provider_failures:s.consecutive_provider_failures+1L}
+    SessionEvent::AutoWaitEnded(_) => SessionState::{..s,auto_wait:json::Json::Null}
+    SessionEvent::ToolCancelRequested(e) => update_tool(s,e,true)
+    SessionEvent::ToolResult(e) => {
+      let next = update_tool(s,e,false)
+      if text(e,"tool")=="wait" { return SessionState::{..next,wait_deadline:json::Json::Null} }
+      if text(e,"tool")=="end" && text(e,"outcome")=="Succeeded" {
+        return SessionState::{..next,confirmed:true,acknowledged:enabled(field(e,"data"),"acknowledge_outstanding")}
+      }
+      next
+    }
+    SessionEvent::ContextFailed(e) => SessionState::{..s,context_attempts:s.context_attempts+1L,
+      last_step_failure:json::Json::Null,consecutive_provider_failures:0L,pending_notices:appended(s.pending_notices,e)}
+    SessionEvent::ContextApplied(e) => apply_context(s,e)
+    SessionEvent::DeadlineReached(e) => {
+      if text(e,"kind")=="ExplicitWait" { SessionState::{..s,wait_deadline:json::Json::Null} } else { s }
+    }
+    SessionEvent::RuntimeFault(e) => {
+      let repeats = if text(e,"fingerprint")==text(s.overview,"fault") { s.consecutive_faults+1L } else { 1L }
+      SessionState::{..s,consecutive_faults:repeats,overview:put(s.overview,"fault",field(e,"fingerprint")),
+        pending_notices:appended(s.pending_notices,e)}
+    }
+    SessionEvent::Snapshot(_) => s
+  }
+}

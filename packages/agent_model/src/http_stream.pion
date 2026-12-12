@@ -1,0 +1,361 @@
+import "agent_core" as c
+import "json"
+import "net"
+import "tls"
+import "dial"
+import "http1" as h
+import "sse"
+import "websocket" as ws
+import "url"
+import "base64"
+import "rand"
+import "flate"
+
+/// Only the worker touches the socket. Wake handles, never raw descriptors,
+/// cross threads. A cancellation that precedes registration is sticky.
+pub struct Cancellation {
+  read_timeout_ms : Int
+  pub stopped : AtomicInt
+  wake : Mutex[Option[tls::TlsWaker]]
+  plain : Mutex[Option[net::WakeHandle]]
+}
+
+pub fn cancellation() -> Cancellation {
+  let none_tls : Option[tls::TlsWaker] = None
+  let none_tcp : Option[net::WakeHandle] = None
+  Cancellation::{read_timeout_ms:300000,stopped:AtomicInt::new(0),wake:Mutex::new(none_tls),plain:Mutex::new(none_tcp)}
+}
+
+pub fn Cancellation::cancel(self : Cancellation,w : World) -> Unit {
+  self.stopped.store(1)
+  let t = self.wake.lock()
+  if t is Some(handle) { let _ = tls::tls_waker_wake(w,handle) }
+  self.wake.unlock()
+  let p = self.plain.lock()
+  if p is Some(handle) { let _ = net::waker_wake(w,handle) }
+  self.plain.unlock()
+}
+
+pub fn Cancellation::cancelled(self : Cancellation) -> Bool { self.stopped.load()!=0 }
+
+struct Plain {
+  fd : Int
+  poller : net::Poller
+  wake : net::WakeHandle
+}
+
+enum Connection {
+  Tcp(Plain)
+  Tls(tls::TlsConn)
+}
+
+fn plain(w : World,fd : Int,stop : Cancellation) -> Result[Connection,String] {
+  let p = match net::poller_new(w) {
+    Ok(v) => v
+    Err(e) => { tcp_close(w,fd); return Err(e) }
+  }
+  if !tcp_set_nonblock(w,fd,true) || !net::poller_add(w,p,fd,net::EV_READ) {
+    net::poller_close(w,p)
+    tcp_close(w,fd)
+    return Err("socket setup failed")
+  }
+  let wake = match net::poller_waker_new(w,p) {
+    Ok(v) => v
+    Err(e) => { net::poller_close(w,p); tcp_close(w,fd); return Err(e) }
+  }
+  let _ = stop.plain.lock()
+  stop.plain.unlock(Some(wake))
+  Ok(Connection::Tcp(Plain::{fd:fd,poller:p,wake:wake}))
+}
+
+fn release(w : World,socket : Connection,stop : Cancellation,keep_fd : Bool) -> Unit {
+  match socket {
+    Tcp(p) => {
+      let _ = stop.plain.lock()
+      stop.plain.unlock(None)
+      net::waker_close(w,p.poller,p.wake)
+      net::poller_close(w,p.poller)
+      if !keep_fd { tcp_close(w,p.fd) }
+    }
+    Tls(t) => {
+      let _ = stop.wake.lock()
+      stop.wake.unlock(None)
+      tls::tls_close(w,t)
+    }
+  }
+}
+
+fn receive(w : World,conn : Connection,stop : Cancellation) -> Result[Bytes,String] {
+  let out = StringBuilder::new()
+  while !stop.cancelled() {
+    match conn {
+      Tls(t) => {
+        match tls::tls_read_bytes_result(w,t,65536,stop.read_timeout_ms) {
+          Data(b) => return Ok(b)
+          Eof => return Ok(Bytes::new(0))
+          Woken => continue
+          Timeout => return Err("read timeout")
+          Error(e) => return Err(e)
+        }
+      }
+      Tcp(p) => {
+        match net::tcp_read_nb_result(w,p.fd,out,65536) {
+          Bytes(_) => return Ok(out.take_bytes())
+          Eof => return Ok(Bytes::new(0))
+          Error => return Err("socket read failed")
+          WouldBlock => if net::poller_wait(w,p.poller,stop.read_timeout_ms)<=0 { return Err("read timeout") }
+        }
+      }
+    }
+  }
+  Err("cancelled")
+}
+
+fn send_bytes(w : World,conn : Connection,data : Bytes,stop : Cancellation) -> Result[Unit,String] {
+  if stop.cancelled() { return Err("cancelled") }
+  match conn {
+    Tls(t) => { let _ = tls::tls_write_bytes(w,t,data)? }
+    Tcp(p) => {
+      let mut offset = 0
+      while offset<data.length() {
+        if stop.cancelled() { return Err("cancelled") }
+        match net::tcp_write_bytes_nb_result(w,p.fd,data,offset) {
+          Bytes(n) => offset+=n
+          WouldBlock => {
+            let _ = net::poller_mod(w,p.poller,p.fd,net::EV_WRITE)
+            let n = net::poller_wait(w,p.poller,15000)
+            let _ = net::poller_mod(w,p.poller,p.fd,net::EV_READ)
+            if n<=0 { return Err("write timeout") }
+          }
+          _ => return Err("socket write failed")
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn head(w : World,socket : Connection,stop : Cancellation) -> Result[(h::Response,String,Bytes),String] {
+  let buf = StringBuilder::new()
+  while buf.length()<=131072 {
+    let data = receive(w,socket,stop)?
+    if data.length()==0 { return Err("unexpected EOF before response") }
+    buf.write_bytes(data)
+    let raw = buf.to_bytes()
+    match h::parse_response(raw) {
+      Ok(h::ParseStatus::Complete(response,n)) => return Ok((response,raw.slice(0,n).to_string(),raw.slice(n,raw.length())))
+      Ok(h::ParseStatus::Partial) => ()
+      Err(e) => return Err(h::http_error_string(e))
+    }
+  }
+  Err("oversized HTTP header")
+}
+
+fn tunnel(w : World,fd : Int,target : String,proxy : url::Url,stop : Cancellation) -> Result[Unit,String] {
+  let socket = plain(w,fd,stop)?
+  let headers = [h::Header::new("Host",target)]
+  if proxy.username()!="" {
+    let creds = url::percent_decode_str(proxy.username())+":"+url::percent_decode_str(proxy.password_str())
+    headers.push(h::Header::new("Proxy-Authorization","Basic "+base64::encode(creds.to_bytes())))
+  }
+  let request = h::encode_request("CONNECT",target,h::Version::Http11,headers)
+  let result = match request {
+    Ok(bytes) => send_bytes(w,socket,bytes,stop)
+    Err(e) => Err(h::http_error_string(e))
+  }
+  if result is Err(e) { release(w,socket,stop,false); return Err(e) }
+  let response = head(w,socket,stop)
+  release(w,socket,stop,true)
+  if response is Ok((r,_,rest)) && r.status==200 && rest.length()==0 && tcp_set_nonblock(w,fd,false) { return Ok(()) }
+  tcp_close(w,fd)
+  Err("proxy CONNECT refused")
+}
+
+fn direct(host : String,no_proxy : String) -> Bool {
+  if c::includes(["localhost","127.0.0.1","[::1]","::1"],host) { return true }
+  for name in no_proxy.split(",") {
+    let suffix = name.trim().trim(".")
+    if suffix=="*" || host==suffix || host.ends_with("."+suffix) { return true }
+  }
+  false
+}
+
+fn connect(w : World,u : url::Url,unix_sock : String,stop : Cancellation,verify : Bool) -> Result[Connection,String] {
+  if stop.cancelled() { return Err("cancelled") }
+  if unix_sock!="" {
+    let path = if unix_sock.starts_with("unix://") { unix_sock.slice(7,unix_sock.length()) } else { unix_sock }
+    if !path.starts_with("/") { return Err("expected absolute Unix socket path") }
+    let fd = dial::unix_connect_timeout(w,path,10000)?
+    return plain(w,fd,stop)
+  }
+  let host = u.hostname()
+  let port = u.port_or_known_default().unwrap_or(0)
+  if host=="" || port<=0 || u.username()!="" || u.password().is_some() || !c::includes(["http","https","ws","wss"],u.scheme()) {
+    return Err("invalid transport address")
+  }
+  let secure = u.scheme()=="https" || u.scheme()=="wss"
+  let proxy = env_get(w,"HTTPS_PROXY").unwrap_or(env_get(w,"https_proxy").unwrap_or(""))
+  let bypass = env_get(w,"NO_PROXY").unwrap_or(env_get(w,"no_proxy").unwrap_or(""))
+  let fd = if secure && proxy!="" && !direct(host,bypass) {
+    let p = url::Url::parse(proxy)?
+    if p.scheme()!="http" { return Err("expected HTTP CONNECT proxy") }
+    let raw = dial::tcp_connect_timeout(w,p.hostname(),p.port_or_known_default().unwrap_or(80),10000)?
+    tunnel(w,raw,host+":"+port.to_string(),p,stop)?
+    raw
+  } else { dial::tcp_connect_timeout(w,host.trim("[]"),port,10000)? }
+  if !secure { return plain(w,fd,stop) }
+  let cfg = tls::TlsConfig::{..tls::tls_config_default(),verify_cert:verify,connect_timeout_ms:10000,
+    write_timeout_ms:15000,alpn:["http/1.1"]}
+  match tls::tls_wrap_fd_with(w,fd,host.trim("[]"),port,cfg) {
+    Err(e) => { tcp_close(w,fd); Err(e) }
+    Ok(t) => {
+      let _ = stop.wake.lock()
+      stop.wake.unlock(Some(tls::tls_waker(t)))
+      Ok(Connection::Tls(t))
+    }
+  }
+}
+
+pub struct Reply {
+  pub status : Int
+  pub request_id : String
+  pub session_id : String
+  pub body : String
+}
+
+fn websocket(w : World,conn : Connection,initial : Bytes,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Unit,String] {
+  let mask = rand::random_bytes(w,4)?
+  let frame = ws::encode_message(ws::Message::Text(body),Some(mask.read_u32_be(0)))
+  send_bytes(w,conn,frame,stop)?
+  let decoder = ws::Decoder::new(ws::Role::Client,33554432)
+  decoder.feed(initial)
+  while !stop.cancelled() {
+    match decoder.next_message() {
+      Ok(Some(ws::Message::Text(s))) => if on_event(s) { return Ok(()) }
+      Ok(Some(ws::Message::Ping(b))) => {
+        let key = rand::random_bytes(w,4)?
+        send_bytes(w,conn,ws::encode_message(ws::Message::Pong(b),Some(key.read_u32_be(0))),stop)?
+      }
+      Ok(Some(ws::Message::Close(_))) => return Err("websocket closed")
+      Ok(Some(_)) => ()
+      Ok(None) => {
+        let next = receive(w,conn,stop)?
+        if next.length()==0 { return Err("websocket EOF") }
+        decoder.feed(next)
+      }
+      Err(e) => return Err(ws::ws_error_string(e))
+    }
+  }
+  Err("cancelled")
+}
+
+struct Sink {
+  streaming : Bool
+  parser : sse::SseParser
+  body : StringBuilder
+  on_event : (String) -> Bool
+}
+
+fn consume(s : Sink,b : Bytes) -> Result[Bool,String] {
+  if s.streaming {
+    match s.parser.feed_bytes(b) {
+      Ok(events) => { for event in events { if s.on_event(event.data) { return Ok(true) } } }
+      Err(_) => return Err("invalid SSE response")
+    }
+  } else {
+    if s.body.length()+b.length()>33554432 { return Err("oversized HTTP body") }
+    s.body.write_bytes(b)
+  }
+  Ok(false)
+}
+
+fn read_body(w : World,conn : Connection,stop : Cancellation,r : h::Response,initial : Bytes,sink : Sink) -> Result[Unit,String] {
+  let chunks = h::ChunkedDecoder::new()
+  let mut left = r.content_length().unwrap_or(-1L)
+  let mut b = initial
+  while !stop.cancelled() {
+    if r.is_chunked() {
+      chunks.feed(b)
+      while true {
+        match chunks.next() {
+          Ok(h::ChunkStep::Data(part)) => if consume(sink,part)? { return Ok(()) }
+          Ok(h::ChunkStep::NeedMore) => break
+          Ok(h::ChunkStep::Done(_)) => return Ok(())
+          Err(e) => return Err(h::http_error_string(e))
+        }
+      }
+    } else {
+      if left>=0L {
+        left-=b.length().to_int64()
+        if left<0L { return Err("invalid content length") }
+      }
+      if consume(sink,b)? || left==0L || r.status==204 { return Ok(()) }
+    }
+    b=receive(w,conn,stop)?
+    if b.length()==0 {
+      if r.is_chunked() || left>0L { return Err("truncated response") }
+      return Ok(())
+    }
+  }
+  Err("cancelled")
+}
+
+fn exchange(w : World,conn : Connection,u : url::Url,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Reply,String] {
+  let upgrade = u.scheme()=="ws" || u.scheme()=="wss"
+  let path = u.path()+match u.query() { Some(q) => "?"+q; None => "" }
+  let hs = [h::Header::new("Host",u.host_and_port())]
+  let mut key = ""
+  if upgrade {
+    key = base64::encode(rand::random_bytes(w,16)?)
+    hs.push(h::Header::new("Connection","Upgrade"))
+    hs.push(h::Header::new("Upgrade","websocket"))
+    hs.push(h::Header::new("Sec-WebSocket-Version","13"))
+    hs.push(h::Header::new("Sec-WebSocket-Key",key))
+  } else {
+    hs.push(h::Header::new("Connection","close"))
+    hs.push(h::Header::new("Content-Type","application/json"))
+    hs.push(h::Header::new("Content-Length",body.length().to_string()))
+  }
+  for name in c::keys(headers) { hs.push(h::Header::new(name,c::text(headers,name))) }
+  let method = if upgrade { "GET" } else { "POST" }
+  let request = match h::encode_request(method,path,h::Version::Http11,hs) {
+    Err(e) => return Err(h::http_error_string(e))
+    Ok(v) => v
+  }
+  send_bytes(w,conn,request,stop)?
+  if !upgrade { send_bytes(w,conn,body.to_bytes(),stop)? }
+  let (r,raw,rest) = head(w,conn,stop)?
+  let reply = Reply::{status:r.status,request_id:r.header("x-request-id").unwrap_or(r.header("request-id").unwrap_or("")),
+    session_id:r.header("mcp-session-id").unwrap_or(""),body:""}
+  if upgrade && r.status==101 {
+    if ws::verify_server_handshake(raw,key,[]).is_err() { return Err("invalid websocket handshake") }
+    websocket(w,conn,rest,body,stop,on_event)?
+    return Ok(reply)
+  }
+  let streamed = r.status<300 && r.header("content-type").unwrap_or("").starts_with("text/event-stream")
+  let gzip = r.header("content-encoding").unwrap_or("")=="gzip"
+  let sink = Sink::{streaming:streamed && !gzip,parser:sse::SseParser::new(),body:StringBuilder::new(),on_event:on_event}
+  // Once a status has arrived, damage to the error body must not turn an
+  // HTTP rejection into a retryable network failure.
+  if read_body(w,conn,stop,r,rest,sink) is Err(e) {
+    if r.status>=300 { return Ok(reply) }
+    return Err(e)
+  }
+  if gzip {
+    let decoded = match flate::gzip_decompress_with_limit(sink.body.take_bytes(),33554432) {
+      Ok(data) => data
+      Err(_) => { if r.status>=300 { return Ok(reply) }; return Err("invalid gzip response") }
+    }
+    let _ = consume(Sink::{..sink,streaming:streamed},decoded)?
+  }
+  Ok(Reply::{..reply,body:sink.body.to_string()})
+}
+
+pub fn request(w : World,address : String,unix_sock : String,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Reply,String] {
+  let socket = if address.starts_with("unix://") { address } else { unix_sock }
+  let u = url::Url::parse(if address.starts_with("unix://") { "http://localhost/mcp" } else { address })?
+  let conn = connect(w,u,socket,stop,true)?
+  let reply = exchange(w,conn,u,headers,body,stop,on_event)
+  release(w,conn,stop,false)
+  reply
+}

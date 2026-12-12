@@ -1,0 +1,182 @@
+import "agent_core" as c
+import "agent_store" as store
+import "agent_tools" as tools
+import "json"
+
+pub fn policy(options : json::Json) -> json::Json {
+  let mut value = options.get("policy").unwrap_or(c::obj())
+  for key in ["text_only","host_isolated","subtask","no_local_tools"] {
+    if options.get_bool(key).is_some() { value=c::put(value,key,c::field(options,key)) }
+  }
+  for key in ["text_only","host_isolated","subtask","no_local_tools","deny_speaks"] {
+    if c::enabled(options,key) { value=c::put(value,key,c::flag(true)) }
+  }
+  value
+}
+
+fn context_config(options : json::Json) -> json::Json {
+  let mut config = options.get("context").unwrap_or(c::obj())
+  if options.get_i64("context_cap").is_some() { config=c::put(config,"context_cap",c::field(options,"context_cap")) }
+  config
+}
+
+fn validate_execution(execution : json::Json,config : json::Json) -> Result[json::Json,String] {
+  let selection = c::selection(execution)?
+  let limits = c::field(selection,"limits")
+  if c::count(config,"context_cap",c::count(limits,"context_window"))<=c::count(limits,"max_output_tokens") {
+    return Err("invalid context cap")
+  }
+  if !c::includes(["none","api_key","bearer","key_file"],c::text(c::field(execution,"auth"),"kind")) ||
+  c::text(execution,"base_url")=="" || c::text(execution,"execution_revision")=="" { return Err("invalid provider configuration") }
+  Ok(selection)
+}
+
+pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegistry) -> Result[Runner,String] {
+  let root = c::text(params,"data_dir")
+  let resume = params.get("session_id").is_some()
+  if root=="" || params.get("resume").is_some() || (!resume && c::enabled(params,"recover_only")) {
+    return Err("invalid open request")
+  }
+  let id = if resume { c::text(params,"session_id") } else { ports.ids.next() }
+  let config = context_config(params)
+  let cold = c::enabled(params,"recover_only")
+  let execution = if cold { json::Json::Null } else { c::field(params,"execution") }
+  let selection = if cold { json::Json::Null } else { validate_execution(execution,config)? }
+  let log = store::open_store(ports.io,root,id)?
+  if resume==(log.seq==0L) { log.close(); return Err("session identity mismatch") }
+  let runner = Runner::{ports:ports,log:log,root:root,artifacts:c::text(params,"tmp_dir",root+"/"+id+"/artifacts"),
+    registry:registry,catalog_revision:0L,summary_range:None,execution:execution,options:if cold { c::remove_keys(params,["execution"]) } else { params },compact:"",background:false,seq:0L,recovered:json::Json::Null,
+    due:None,closing:false,shutdown_at:None,live:[],block_id:"",block_kind:"",step_execution:json::Json::Null,active_usage:c::obj(),waiting:c::obj(),cancelling:c::obj()}
+  if resume {
+    match cold_recovery(runner) {
+      Ok(recovered) => runner.recovered=recovered
+      Err(e) => { log.close(); return Err(e) }
+    }
+    if !cold && !log.state.selection.eq(selection) {
+      let updated = c::obj([("selection",selection),("updated_at_ms",c::num(ports.clock.now())),("reason",c::str("model_change"))])
+      if log.commit([c::SessionEvent::ConfigUpdated(updated)]) is Err(e) { log.close(); return Err(e) }
+    }
+  } else {
+    let created = c::obj([("session_id",c::str(id)),("created_at_ms",c::num(ports.clock.now())),("selection",selection),
+      ("context_config",config),("workspace",c::str(c::text(params,"workspace","."))),("system_prompt",c::str(c::text(params,"system_prompt"))),
+      ("initial_tools",registry.catalog()),("end_confirmation",c::flag(c::enabled(params,"end_confirmation")))])
+    if log.commit([c::SessionEvent::SessionCreated(created)]) is Err(e) { log.close(); return Err(e) }
+  }
+  Ok(runner)
+}
+
+pub fn Runner::status(self : Runner) -> json::Json { c::status(self.log.state,self.recovered,self.seq) }
+
+fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,String] {
+  if r.execution.is_null() { return Err("retune required after recovery") }
+  let mut duplicate = false
+  let now = r.ports.clock.now()
+  let events : Array[c::SessionEvent] = []
+  let steer = method=="steer"
+  let compact = method=="compact"
+  if compact {
+    if !r.log.state.active_turn.is_null() { return Err("turn already running") }
+    if !c::includes(["handoff","compaction"],c::text(params,"strategy","compaction")) { return Err("invalid context strategy") }
+  } else {
+    match c::admit(r.log.state,params,steer)? {
+      Duplicate => {
+        if !steer && r.log.state.active_turn.is_null() {
+          let id = c::input_number(c::field(params,"input_id"))
+          for queued in r.log.state.unconsumed_inputs {
+            if c::input_number(c::field(queued,"input_id"))==id { duplicate=true }
+          }
+        }
+        if !duplicate { return Ok(c::obj([("accepted",c::flag(true)),("duplicate",c::flag(true))])) }
+      }
+      NotRunning => return Ok(c::obj([("accepted",c::flag(false)),("code",c::str("not_running"))]))
+      Accept => {
+        let input = c::obj([("input_id",c::field(params,"input_id")),("request_id",c::field(params,"request_id")),
+          ("content_hash",c::field(params,"content_hash")),("wake",c::flag(true)),("content",c::field(params,"text")),("received_at_ms",c::num(now))])
+        events.push(c::SessionEvent::InputAppended(c::obj([("input",input)])))
+      }
+    }
+  }
+  if !steer {
+    let turn_id = r.ports.ids.next()
+    let turn = c::obj([("turn_id",c::str(turn_id)),("host_turn_id",c::str(c::text(params,"host_turn_id",turn_id))),("started_at_ms",c::num(now))])
+    events.push(c::SessionEvent::TurnStarted(turn))
+  }
+  r.log.commit(events)?
+  if !steer {
+    r.active_usage=c::obj()
+    if compact { r.compact=c::text(params,"strategy","compaction") }
+  }
+  let ack = c::obj([("accepted",c::flag(true))])
+  Ok(if duplicate { c::put(ack,"duplicate",c::flag(true)) } else { ack })
+}
+
+pub fn Runner::retune(self : Runner,params : json::Json,registry : tools::ToolRegistry) -> Result[json::Json,String] {
+  let options = self.options.merge_object(params)?
+  let execution = c::field(params,"execution")
+  let config = if options.get("context").is_none() && options.get("context_cap").is_none() { self.log.state.context_config } else { context_config(options) }
+  let selection = validate_execution(execution,config)?
+  let reason = c::text(params,"reason")
+  if !c::includes(["credential_refresh","model_change"],reason) { return Err("invalid retune reason") }
+  let prev = self.log.state.selection
+  if reason=="credential_refresh" {
+    for key in ["profile_id","model","protocol"] {
+      if c::text(prev,key)!=c::text(selection,key) { return Err("refresh cannot change model or account") }
+    }
+  }
+  let update = c::obj([("selection",selection),("system_prompt",c::str(c::text(options,"system_prompt",self.log.state.system_prompt))),
+    ("context_config",config),("reason",c::str(reason)),("updated_at_ms",c::num(self.ports.clock.now()))])
+  self.log.commit([c::SessionEvent::ConfigUpdated(update)])?
+  self.execution=execution
+  self.options=options
+  self.registry=registry
+  Ok(c::obj([("config_revision",c::num(self.log.state.config_revision))]))
+}
+
+pub fn Runner::rpc(self : Runner,req : c::Request) -> Result[json::Json,String] {
+  let params = req.params
+  let s = self.log.state
+  match req.method {
+    "status" => Ok(self.status())
+    "prompt" => begin(self,params,req.method)
+    "steer" => begin(self,params,req.method)
+    "compact" => begin(self,params,req.method)
+    "cancel" => {
+      if !c::targeted(s,params) { return Ok(c::obj([("ignored",c::flag(true))])) }
+      self.cancel("host")?
+      Ok(c::obj())
+    }
+    "background_tools" => {
+      if !c::targeted(s,params) || s.auto_wait.is_null() { return Ok(c::obj([("ignored",c::flag(true))])) }
+      self.background=true
+      Ok(c::obj())
+    }
+    "query_history" => {
+      let n = c::count(params,"limit",20L)
+      if n<=0L || n>4096L || (params.get("before").is_some() && params.get("after").is_some()) { return Err("invalid window") }
+      let rows = if params.get("after").is_some() {
+        self.log.reader.after(c::text(params,"after"),n.to_int())?
+      } else { self.log.reader.before(c::text(params,"before"),n.to_int())? }
+      Ok(c::obj([("events",c::arr(rows))]))
+    }
+    "shutdown" => {
+      let grace = c::count(params,"grace_ms",0L)
+      if grace<0L || grace>86400000L { return Err("invalid shutdown grace") }
+      self.closing=true
+      self.shutdown_at=Some(self.ports.clock.now()+grace)
+      if grace==0L { stop_remaining(self)? }
+      Ok(c::obj())
+    }
+    _ => Err("unsupported request in current state")
+  }
+}
+
+pub fn Runner::handle(self : Runner,req : c::Request) -> Result[Unit,String] {
+  let prior = self.log.state.active_turn.is_null()
+  let reply = self.rpc(req)
+  self.ports.send(c::response(req.id,reply))
+  if reply.is_ok() && prior && !self.log.state.active_turn.is_null() {
+    self.emit("turn_started",c::obj([("unprompted",c::flag(req.method!="prompt"))]))
+  }
+  if req.method=="status" || req.method=="query_history" || reply.is_err() { return Ok(()) }
+  self.drive()
+}

@@ -1,0 +1,82 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_store" as store
+import "json"
+
+pub struct ToolExecutor {
+  pub start : (json::Json) -> Unit
+  pub cancel : (String) -> Unit
+}
+
+pub fn terminal(inv : json::Json,outcome : String,data : json::Json,now : Int64) -> json::Json {
+  let mut result = c::obj([("invocation_id",c::field(inv,"invocation_id")),("tool",c::field(inv,"tool")),
+    ("outcome",c::str(outcome)),("data",c::remove_keys(data,["images"])),("completed_at_ms",c::num(now))])
+  if data.get_array("images").is_some() { result=c::put(result,"images",c::field(data,"images")) }
+  result
+}
+
+pub fn failed(inv : json::Json,msg : String,now : Int64) -> json::Json {
+  terminal(inv,"Failed",c::obj([("error",c::str(msg))]),now)
+}
+
+pub fn local(io : m::FileSystem,proc : ProcessSpawner,reader : store::SessionQuery,job : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
+  let inv = c::field(job,"inv")
+  let args = c::field(inv,"arguments")
+  let name = c::text(inv,"tool")
+  let root = c::text(job,"workspace")
+  if stop.cancelled() { return Err("cancelled") }
+  if name=="shell.run" {
+    let cwd = resolve(root,c::text(args,"cwd","."))
+    return proc.run(c::text(args,"command"),cwd,c::text(job,"log"),c::count(args,"timeout_ms"),stop)
+  }
+  if name=="file.read" && c::text(args,"path").starts_with("agent://history/") {
+    let path = c::text(args,"path")
+    return reader.lookup(path.slice("agent://history/".length(),path.length()))
+  }
+  if name.starts_with("file.") { return file_tool(io,root,name,args) }
+  if name=="history.list" { return history(reader,args) }
+  Err("unsupported local action")
+}
+
+pub fn normalize(io : m::FileSystem,job : json::Json,result : Result[json::Json,String],stop : m::Cancellation,now : Int64) -> json::Json {
+  let inv = c::field(job,"inv")
+  let data = match result {
+    Err(e) => {
+      if stop.cancelled() { return terminal(inv,"Cancelled",c::obj([("error",c::str("cancelled"))]),now) }
+      return failed(inv,e,now)
+    }
+    Ok(v) => v
+  }
+  if c::text(inv,"tool")=="shell.run" {
+    let outcome = c::text(data,"outcome","Succeeded")
+    let body = c::remove_keys(data,["outcome"])
+    let value = if outcome=="Succeeded" { body } else { c::put(body,"error",c::str(outcome)) }
+    return terminal(inv,outcome,value,now)
+  }
+  let body = c::encode(c::remove_keys(data,["images"]))
+  if body.length()<=32768 { return terminal(inv,"Succeeded",data,now) }
+  let path = c::text(job,"log")
+  if io.write(path,body.to_bytes(),false) is Err(e) { return failed(inv,e,now) }
+  let mut start = body.length()-4096
+  while start<body.length() && (body.code_unit_at(start)&192)==128 { start+=1 }
+  let mut preview = c::obj([("path",c::str(path)),("bytes",c::num(body.length().to_int64())),("head",c::str(c::prefix(body,4096))),
+    ("tail",c::str(body.slice(start,body.length())))])
+  if data.get_array("images").is_some() { preview=c::put(preview,"images",c::field(data,"images")) }
+  terminal(inv,"Succeeded",preview,now)
+}
+
+pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health = health()) -> json::Json {
+  let io = files(w)
+  let server = c::field(job,"server")
+  let result = if !server.is_null() {
+    invoke_mcp(w,server,c::field(c::field(job,"inv"),"arguments"),stop,health)
+  } else {
+    match store::query(store::disk(w),c::text(job,"root"),c::text(job,"session_id")) {
+      Ok(reader) => local(io,processes(w),reader,job,stop)
+      Err(e) => Err(e)
+    }
+  }
+  let output = normalize(io,job,result,stop,clock_now_ms(w))
+  if health.disconnected { return c::put(output,"tools_lost",c::flag(true)) }
+  output
+}

@@ -1,0 +1,118 @@
+import "agent_core" as c
+import "json"
+
+/// Ring slots store complete raw lines. Only the final window gets payload
+/// decoding. A segment scan can end at an active writer's torn tail.
+struct Window {
+  cursor : String
+  limit : Int
+  before : Bool
+  lines : Array[String]
+  mut start : Int
+}
+
+fn offer(w : Window,line : String) -> Result[Bool,String] {
+  if !line.starts_with("{\"event_id\":\"") || line.length()<32 { return Err("invalid envelope") }
+  let id = line.slice(13,29)
+  if w.cursor!="" {
+    if w.before && id>=w.cursor { return Ok(true) }
+    if !w.before && id<=w.cursor { return Ok(false) }
+  }
+  if line.slice(0,line.length().min(192)).contains(",\"event\":{\"state_schema_version\":") { return Ok(false) }
+  if w.lines.length()<w.limit { w.lines.push(line) }
+  else if w.before {
+    w.lines[w.start]=line
+    w.start=(w.start+1)%w.limit
+  }
+  Ok(!w.before && w.lines.length()==w.limit)
+}
+
+fn scan(q : SessionQuery,path : String,w : Window) -> Result[Unit,String] {
+  scan_lines(q,path,fn(line : String) -> Result[Bool,String] { offer(w,line) })
+}
+
+fn scan_lines(q : SessionQuery,path : String,consume : (String) -> Result[Bool,String]) -> Result[Unit,String] {
+  let size = q.io.size(path)?
+  let compressed = path.ends_with(".zst")
+  let end = if compressed { size } else { tail(q.io,path,q.session,size,false)?.bytes }
+  let mut pos = 0L
+  let pending = StringBuilder::new()
+  while pos<end {
+    let (block,next) = next_block(q.io,path,pos,end,compressed)?
+    pos = next
+    let mut start = 0
+    for i in 0..block.length() {
+      if block[i].to_int()!=10 { continue }
+      let chunk = block.slice(start,i).to_string()
+      let line = if pending.length()==0 { chunk } else {
+        pending.write_string(chunk)
+        pending.take_bytes().to_string()
+      }
+      if consume(line)? { return Ok(()) }
+      start=i+1
+    }
+    if start<block.length() { pending.write_bytes(block.slice(start,block.length())) }
+    if pending.length()>134217728 { return Err("oversized line") }
+  }
+  if pending.length()!=0 { return Err("incomplete segment") }
+  Ok(())
+}
+
+fn segment_at(paths : Array[String],target : String) -> Int {
+  let mut lo = 0
+  let mut hi = paths.length()
+  while lo<hi {
+    let mid = lo+(hi-lo)/2
+    if paths[mid]<=target { lo=mid+1 } else { hi=mid }
+  }
+  if lo==0 { 0 } else { lo-1 }
+}
+
+fn page(q : SessionQuery,cursor : String,limit : Int,before : Bool) -> Result[Array[json::Json],String] {
+  if limit<1 || limit>4096 { return Err("invalid query limit") }
+  if cursor!="" { let _ = c::sequence(q.session,cursor)? }
+  let paths = segments(q)?
+  let mut i = if cursor=="" {
+    if before { paths.length()-1 } else { 0 }
+  } else { segment_at(paths,q.directory+"/"+cursor+"~") }
+  let out : Array[json::Json] = []
+  while i>=0 && i<paths.length() && out.length()<limit {
+    let w = Window::{cursor:cursor,limit:limit-out.length(),before:before,lines:[],start:0}
+    match scan(q,paths[i],w) {
+      Err(e) => {
+        if paths[i].ends_with(".zst") || q.io.size(paths[i]+".zst").is_err() { return Err(e) }
+        w.start=0
+        w.lines.clear()
+        scan(q,paths[i]+".zst",w)?
+      }
+      Ok(_) => ()
+    }
+    for j in 0..w.lines.length() {
+      let k = if before { w.lines.length()-1-j } else { j }
+      let line = w.lines[(w.start+k)%w.lines.length()]
+      let row = c::parse_line(q.session,line)?
+      if !(row.event is c::SessionEvent::Snapshot(_)) {
+        out.push(c::put(c::event_json(row.event),"event_id",c::str(row.event_id)))
+      }
+    }
+    i+=if before { -1 } else { 1 }
+  }
+  if before { out.reverse() }
+  Ok(out)
+}
+
+pub fn SessionQuery::before(self : SessionQuery,cursor : String,limit : Int) -> Result[Array[json::Json],String] {
+  page(self,cursor,limit,true)
+}
+
+pub fn SessionQuery::after(self : SessionQuery,cursor : String,limit : Int) -> Result[Array[json::Json],String] {
+  page(self,cursor,limit,false)
+}
+
+pub fn SessionQuery::lookup(self : SessionQuery,id : String) -> Result[json::Json,String] {
+  let seq = c::sequence(self.session,id)?
+  let cursor = if seq==1L { "" } else { c::event_id(self.session,seq-1L)? }
+  let rows = self.after(cursor,1)?
+  if rows.length()!=1 || c::text(rows[0],"event_id")!=id { return Err("event not found") }
+  Ok(rows[0])
+}

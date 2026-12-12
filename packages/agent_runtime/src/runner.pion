@@ -1,0 +1,252 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_store" as store
+import "agent_tools" as tools
+import "json"
+
+pub struct Clock { pub now : () -> Int64 }
+pub struct IdGen { pub next : () -> String }
+
+pub struct Ports {
+  pub clock : Clock
+  pub ids : IdGen
+  pub model : m::ModelPort
+  pub executor : tools::ToolExecutor
+  pub io : store::StoreIo
+  pub send : (json::Json) -> Unit
+}
+
+pub struct Runner {
+  pub ports : Ports
+  pub log : store::Store
+  pub root : String
+  pub artifacts : String
+  pub mut registry : tools::ToolRegistry
+  pub mut execution : json::Json
+  pub mut options : json::Json
+  pub mut compact : String
+  pub mut background : Bool
+  pub mut seq : Int64
+  pub mut recovered : json::Json
+  pub mut due : Option[Int64]
+  pub mut closing : Bool
+  pub mut shutdown_at : Option[Int64]
+  pub mut live : Array[String]
+  mut block_id : String
+  mut block_kind : String
+  mut catalog_revision : Int64
+  mut summary_range : Option[(Int,Int)]
+  mut step_execution : json::Json
+  mut active_usage : json::Json
+  mut waiting : json::Json
+  mut cancelling : json::Json
+}
+
+pub fn Runner::emit(self : Runner,kind : String,payload : json::Json) -> Unit {
+  self.seq+=1L
+  let s = self.log.state
+  let mut event = c::put(c::put(c::notification(kind,payload),"session_id",c::str(s.session_id)),"seq",c::num(self.seq))
+  if s.active_turn.get("host_turn_id").is_some() { event=c::put(event,"host_turn_id",c::field(s.active_turn,"host_turn_id")) }
+  self.ports.send(event)
+}
+
+pub fn Runner::live_event(self : Runner,value : json::Json) -> Unit {
+  self.emit("live",c::obj([("live",value)]))
+}
+
+fn finish(r : Runner,outcome : String,detail : String) -> Result[Unit,String] {
+  let s = r.log.state
+  let reason = c::field(s.last_step_failure,"error")
+  let host = c::field(s.active_turn,"host_turn_id")
+  let mut event = c::obj([("turn_id",c::field(s.active_turn,"turn_id")),("host_turn_id",host),("outcome",c::str(outcome)),
+    ("outstanding",c::arr(c::outstanding(s))),("finished_at_ms",c::num(r.ports.clock.now())),("usage",r.active_usage)])
+  if outcome=="Failed" {
+    event=c::put(c::put(c::put(event,"detail",c::str(detail)),"failure_reason",c::field(reason,"failure_reason")),"status_code",c::field(reason,"status_code"))
+  }
+  r.log.commit([c::SessionEvent::TurnFinished(event)])?
+  let result = match outcome { "Finished" => "completed"; "Failed" => "failed"; _ => "aborted" }
+  r.emit("turn_ended",c::put(c::put(event,"outcome",c::str(result)),"message",c::str(detail)))
+  r.compact=""
+  r.background=false
+  r.due=None
+  Ok(())
+}
+
+fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -> Result[Unit,String] {
+  let s = r.log.state
+  let step_id = r.ports.ids.next()
+  let input_ids : Array[json::Json] = []
+  if purpose=="Conversation" { for input in s.unconsumed_inputs { input_ids.push(c::field(input,"input_id")) } }
+  let notices = s.pending_notices.copy()
+  if confirm { notices.push(c::str("Call end to finish. Acknowledge any outstanding tools explicitly.")) }
+  let step = c::obj([("step_id",c::str(step_id)),("purpose",c::str(purpose)),("input_ids",c::arr(input_ids)),
+    ("tool_changes",c::arr(w.tool_changes)),("notices",c::arr(notices)),("outstanding",c::arr(w.outstanding)),
+    ("max_output_tokens",c::field(c::field(s.selection,"limits"),"max_output_tokens")),("input_budget",c::num(w.input_budget)),
+    ("started_at_ms",c::num(w.now_ms)),("confirmation",c::flag(confirm))])
+  r.log.commit([c::SessionEvent::StepStarted(step)])?
+  let entries = if purpose=="Compaction" {
+    let (cut,end) = c::keep_range(s,w.input_budget)
+    // Apply exactly the slice excluded from this summary, even if the
+    // retention budget changes before the model replies.
+    r.summary_range=Some((cut,end))
+    let context = c::summary_material(s,cut,w.input_budget,end)
+    [c::obj([("role",c::str("user")),("content",c::str("Summarize task, constraints, decisions and reasons, files read or modified, verification and next steps.\n"+context))])]
+  } else if purpose=="Handoff" { c::handoff_request(s,step_id) }
+  else { c::project(r.log.state,c::enabled(c::field(s.selection,"capabilities"),"image")) }
+  phase(r,"requesting")
+  r.step_execution=r.execution
+  let body = m::wire(r.execution,entries,purpose,c::enabled(r.registry.policy,"text_only"))
+  r.ports.model.start(c::obj([("id",c::str(step_id)),("execution",r.execution),("body",body),("purpose",c::str(purpose))]))
+  Ok(())
+}
+
+fn apply(r : Runner,purpose : String,document : String,events : Array[c::SessionEvent]) -> Result[Unit,String] {
+  let s = r.log.state
+  let (start,end) = match r.summary_range {
+    Some(range) => range
+    None => c::keep_range(s,c::facts(s,r.ports.clock.now(),r.live).input_budget)
+  }
+  let cut = if purpose=="Handoff" { end } else { start }
+  let mut data = c::obj([("new_generation",c::num(s.generation+1L)),("purpose",c::str(purpose)),
+    ("kept_range",c::obj([("start",c::num(cut.to_int64())),("end",c::num(end.to_int64()))])),
+    ("initial_tools",r.registry.catalog()),("carried_tools",c::arr(s.pending_tools)),("applied_at_ms",c::num(r.ports.clock.now()))])
+  if document!="" { data=c::put(data,"document",c::str(document)) }
+  events.push(c::SessionEvent::ContextApplied(data))
+  let mut next = s
+  for event in events { next=c::fold(next,event) }
+  events.push(c::snapshot(next))
+  r.log.commit(events)
+}
+
+fn report_compaction(r : Runner,has_document : Bool) -> Unit {
+  r.emit("compacted",c::obj([("generation",c::num(r.log.state.generation)),("has_document",c::flag(has_document))]))
+}
+
+fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for call in raw {
+    let args = c::decode(c::text(call,"arguments")).unwrap_or(c::obj())
+    let id = r.ports.ids.next()
+    let mut inv = c::obj([("invocation_id",c::str(id)),("provider_id",c::str(c::text(call,"id",id))),
+      ("tool",c::str(c::text(args,"tool","invalid"))),("arguments",c::field(args,"arguments")),("action",c::str(c::text(args,"action")))])
+    if c::text(call,"name")!="call" { inv=c::put(inv,"error",c::str("Only call is supported")) }
+    else {
+      match c::parse_call(args) {
+        Err(e) => inv=c::put(inv,"error",c::str(e))
+        Ok(parsed) => {
+          if parsed.wait_ms is Some(ms) { inv=c::put(inv,"wait",c::num(ms/1000L)) }
+          let checked = tools::authorize(r.registry,r.log.state.known_tools,parsed.tool,parsed.arguments)
+          if checked is Err(e) { inv=c::put(inv,"error",c::str(e)) }
+        }
+      }
+    }
+    out.push(inv)
+  }
+  out
+}
+
+fn context_done(r : Runner,step : json::Json,result : Result[json::Json,json::Json],event : c::SessionEvent) -> Result[Option[Bool],String] {
+  let purpose = c::text(step,"purpose")
+  let mut doc = ""
+  if result is Ok(value) {
+    let calls = c::items(value,"provider_calls")
+    if purpose=="Compaction" && calls.length()==0 { doc=c::text(value,"assistant_text").trim() }
+    if purpose=="Handoff" && calls.length()==1 && c::text(calls[0],"name")=="call" {
+      let args = c::decode(c::text(calls[0],"arguments")).unwrap_or(c::obj())
+      if c::parse_call(args) is Ok(call) && call.tool=="handoff" {
+        doc=c::text(call.arguments,"document").trim()
+      }
+    }
+  }
+  let events = [event]
+  if doc!="" { apply(r,purpose,doc,events)?; return Ok(Some(true)) }
+  let s = r.log.state
+  let failed = c::obj([("generation",c::num(s.generation)),("purpose",c::str(purpose)),("message",c::str("Context request failed")),
+    ("failed_at_ms",c::num(r.ports.clock.now()))])
+  events.push(c::SessionEvent::ContextFailed(failed))
+  let permanent = result is Err(e) && (!c::enabled(e,"retryable") || c::text(e,"failure_reason")=="context")
+  if permanent || s.context_attempts+1L>=c::count(s.context_config,"context_attempt_limit",3L) { apply(r,purpose,"",events)?; return Ok(Some(false)) }
+  r.log.commit(events)?
+  Ok(None)
+}
+
+pub fn Runner::model_done(self : Runner,id : String,result : Result[json::Json,json::Json]) -> Result[Unit,String] {
+  let s = self.log.state
+  let step = s.active_step
+  if step.is_null() || c::text(step,"step_id")!=id { return Ok(()) }
+  end_block(self)
+  let now = self.ports.clock.now()
+  let purpose = c::text(step,"purpose")
+  let value = match result { Ok(v) => v; Err(e) => e }
+  let raw_usage = c::field(value,"usage")
+  let usage = if !raw_usage.is_null() || result.is_ok() { m::meter(raw_usage,self.step_execution,step,now) } else { json::Json::Null }
+  let mut inv : Array[json::Json] = []
+  let event = if c::enabled(s.active_turn,"cancel_requested") {
+    c::SessionEvent::StepInterrupted(c::obj([("step_id",c::str(id)),("reason",c::str("TurnCancelled")),("interrupted_at_ms",c::num(now)),("usage",usage)]))
+  } else if result.is_err() {
+    c::SessionEvent::StepFailed(c::obj([("step_id",c::str(id)),("purpose",c::str(purpose)),("error",c::put(value,"usage",usage)),("failed_at_ms",c::num(now))]))
+  } else {
+    if purpose=="Conversation" { inv=invocations(self,c::items(value,"provider_calls")) }
+    let completed = c::obj([("step_id",c::str(id)),("purpose",c::str(purpose)),("assistant_text",c::str(c::text(value,"assistant_text"))),
+      ("provider_calls",c::arr(c::items(value,"provider_calls"))),("invocations",c::arr(inv)),("usage",usage),
+      ("provider_context",c::arr(c::items(value,"provider_context"))),("completed_at_ms",c::num(now)),
+      ("auto_wait_deadline_ms",c::num(c::auto_deadline(inv,now)))])
+    c::SessionEvent::StepCompleted(completed)
+  }
+  if !usage.is_null() { self.active_usage=c::add_usage(self.active_usage,usage) }
+  let compacted = if purpose!="Conversation" && !c::enabled(s.active_turn,"cancel_requested") {
+    context_done(self,step,result,event)?
+  } else { self.log.commit([event])?; None }
+  if !usage.is_null() { self.emit("usage",c::obj([("final",c::flag(true)),("usage",usage)])) }
+  if compacted is Some(has_document) {
+    report_compaction(self,has_document)
+    if self.compact!="" { finish(self,"Finished","")? }
+  }
+  self.step_execution=json::Json::Null
+  self.summary_range=None
+  if inv.length()>0 { dispatch(self,inv)? }
+  Ok(())
+}
+
+pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
+  self.due=None
+  while true {
+    let now = self.ports.clock.now()
+    if self.shutdown_at is Some(deadline) && deadline<=now { stop_remaining(self)? }
+    settle_controls(self,now)?
+    let s = self.log.state
+    if !s.active_step.is_null() || s.active_turn.is_null() { return Ok(()) }
+    if c::enabled(s.active_turn,"cancel_requested") && self.live.length()>0 { return Ok(()) }
+    let w = c::DecisionWorld::{..c::facts(s,now,self.live),compact:self.compact,background:self.background,
+      tool_changes:c::tool_changes(s.announced_tools,c::field(self.registry.catalog(),"versions"))}
+    match c::decide(s,w) {
+      InterruptStep(_) => return Err("unexpected active step")
+      InterruptTools(ids) => {
+        for id in ids {
+          for inv in s.pending_tools {
+            if c::text(inv,"invocation_id")==id { self.tool_done(interrupted(inv,now))? }
+          }
+        }
+      }
+      FinishTurn(outcome,reason) => return finish(self,outcome,reason)
+      EndAutoWait(reason) => {
+        let events : Array[c::SessionEvent] = []
+        if reason=="TimedOut" {
+          events.push(c::SessionEvent::DeadlineReached(c::obj([("kind",c::str("AutoWait")),("reached_at_ms",c::num(now))])))
+        }
+        events.push(c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::field(s.auto_wait,"step_id")),("reason",c::str(reason)),("ended_at_ms",c::num(now))])))
+        self.log.commit(events)?
+        self.background=false
+      }
+      Park(until) => { self.due=until; return Ok(()) }
+      StartStep(purpose) => return start_step(self,purpose,w,false)
+      ConfirmEnd => return start_step(self,"Conversation",w,true)
+      ApplyContext => {
+        apply(self,"Compaction","",[])?
+        report_compaction(self,false)
+        if self.compact!="" { return finish(self,"Finished","") }
+      }
+    }
+  }
+  Ok(())
+}

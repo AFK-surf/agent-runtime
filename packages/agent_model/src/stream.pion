@@ -1,0 +1,265 @@
+import "agent_core" as c
+import "http"
+import "json"
+
+struct Part {
+  index : Int
+  id : String
+  name : String
+  args : StringBuilder
+}
+
+struct Stream {
+  protocol : String
+  emit : (c::ModelEvent) -> Unit
+  answer : StringBuilder
+  reasoning : StringBuilder
+  signature : StringBuilder
+  calls : Array[Part]
+  context : Array[json::Json]
+  mut usage : json::Json
+  mut error : json::Json
+  mut done : Bool
+  mut finish : String
+}
+
+fn stream(protocol : String,emit : (c::ModelEvent) -> Unit) -> Stream {
+  Stream::{protocol:protocol,emit:emit,answer:StringBuilder::new(),reasoning:StringBuilder::new(),
+    signature:StringBuilder::new(),calls:[],context:[],usage:json::Json::Null,error:json::Json::Null,done:false,finish:""}
+}
+
+fn accept(s : Stream,event : c::ModelEvent) -> Unit {
+  s.emit(event)
+  match event {
+    TextDelta(t) => s.answer.write_string(t)
+    ReasoningDelta(t) => s.reasoning.write_string(t)
+    ReasoningEncrypted(v) => s.context.push(v)
+    ToolCallStart(i,id,name) => {
+      for part in s.calls { if part.index==i { return } }
+      s.calls.push(Part::{index:i,id:id,name:name,args:StringBuilder::new()})
+    }
+    ToolCallArgsDelta(i,t) => {
+      for part in s.calls { if part.index==i { part.args.write_string(t); return } }
+    }
+    UsageSnapshot(v) => {
+      let mut merged = s.usage
+      for k in c::keys(v) { merged=c::put(merged,k,c::field(v,k)) }
+      s.usage=merged
+    }
+    Finished(reason) => s.finish=reason
+    MessageStop => s.done=true
+    MessageStart(_) => ()
+  }
+}
+
+fn anth_event(s : Stream,e : json::Json) -> Unit {
+  let index = c::count(e,"index").to_int()
+  let delta = c::field(e,"delta")
+  let b = c::field(e,"content_block")
+  match c::text(e,"type") {
+    "message_start" => {
+      let msg = c::field(e,"message")
+      accept(s,c::ModelEvent::MessageStart(c::text(msg,"id")))
+      accept(s,c::ModelEvent::UsageSnapshot(c::field(msg,"usage")))
+    }
+    "content_block_start" => {
+      match c::text(b,"type") {
+        "tool_use" => {
+          accept(s,c::ModelEvent::ToolCallStart(index,c::text(b,"id"),c::text(b,"name")))
+          if c::keys(c::field(b,"input")).length()>0 { accept(s,c::ModelEvent::ToolCallArgsDelta(index,c::encode(c::field(b,"input")))) }
+        }
+        "redacted_thinking" => accept(s,c::ModelEvent::ReasoningEncrypted(b))
+        "thinking" => {
+          accept(s,c::ModelEvent::ReasoningDelta(c::text(b,"thinking")))
+          s.signature.write_string(c::text(b,"signature"))
+        }
+        "text" => accept(s,c::ModelEvent::TextDelta(c::text(b,"text")))
+        _ => ()
+      }
+    }
+    "content_block_delta" => {
+      match c::text(delta,"type") {
+        "text_delta" => accept(s,c::ModelEvent::TextDelta(c::text(delta,"text")))
+        "thinking_delta" => accept(s,c::ModelEvent::ReasoningDelta(c::text(delta,"thinking")))
+        "signature_delta" => s.signature.write_string(c::text(delta,"signature"))
+        "input_json_delta" => accept(s,c::ModelEvent::ToolCallArgsDelta(index,c::text(delta,"partial_json")))
+        _ => ()
+      }
+    }
+    "content_block_stop" => {
+      if s.signature.length()>0 || s.reasoning.length()>0 {
+        accept(s,c::ModelEvent::ReasoningEncrypted(c::obj([("type",c::str("thinking")),
+          ("thinking",c::str(s.reasoning.to_string())),("signature",c::str(s.signature.to_string()))])))
+        s.reasoning.reset()
+        s.signature.reset()
+      }
+    }
+    "message_delta" => {
+      accept(s,c::ModelEvent::UsageSnapshot(c::field(e,"usage")))
+      accept(s,c::ModelEvent::Finished(c::text(delta,"stop_reason")))
+    }
+    "message_stop" => accept(s,c::ModelEvent::MessageStop)
+    _ => ()
+  }
+}
+
+fn response_item(s : Stream,index : Int,item : json::Json) -> Unit {
+  if c::text(item,"type")=="function_call" {
+    accept(s,c::ModelEvent::ToolCallStart(index,c::text(item,"call_id"),c::text(item,"name")))
+    for part in s.calls {
+      if part.index==index && part.args.length()==0 { accept(s,c::ModelEvent::ToolCallArgsDelta(index,c::text(item,"arguments"))) }
+    }
+  } else if c::text(item,"type")=="reasoning" {
+    for old in s.context { if old.eq(item) { return } }
+    accept(s,c::ModelEvent::ReasoningEncrypted(item))
+  }
+}
+
+fn responses_event(s : Stream,e : json::Json) -> Unit {
+  let index = c::count(e,"output_index").to_int()
+  let item = c::field(e,"item")
+  let response = c::field(e,"response")
+  match c::text(e,"type") {
+    "response.created" => accept(s,c::ModelEvent::MessageStart(c::text(response,"id")))
+    "response.output_text.delta" => accept(s,c::ModelEvent::TextDelta(c::text(e,"delta")))
+    "response.reasoning_summary_text.delta" => accept(s,c::ModelEvent::ReasoningDelta(c::text(e,"delta")))
+    "response.output_item.added" => if c::text(item,"type")=="function_call" { response_item(s,index,item) }
+    "response.output_item.done" => response_item(s,index,item)
+    "response.function_call_arguments.delta" => accept(s,c::ModelEvent::ToolCallArgsDelta(index,c::text(e,"delta")))
+    "response.completed" => {
+      for i,v in c::items(response,"output") {
+        response_item(s,i,v)
+        if c::text(v,"type")=="message" && s.answer.length()==0 {
+          for part in c::items(v,"content") { accept(s,c::ModelEvent::TextDelta(c::text(part,"text"))) }
+        }
+      }
+      accept(s,c::ModelEvent::UsageSnapshot(c::field(response,"usage")))
+      accept(s,c::ModelEvent::Finished("completed"))
+      accept(s,c::ModelEvent::MessageStop)
+    }
+    "response.failed" => {
+      accept(s,c::ModelEvent::UsageSnapshot(c::field(response,"usage")))
+      s.error=c::field(response,"error")
+    }
+    "response.incomplete" => {
+      accept(s,c::ModelEvent::UsageSnapshot(c::field(response,"usage")))
+      s.error=c::field(response,"incomplete_details")
+    }
+    _ => ()
+  }
+}
+
+fn chat_event(s : Stream,e : json::Json) -> Unit {
+  if !c::field(e,"usage").is_null() { accept(s,c::ModelEvent::UsageSnapshot(c::field(e,"usage"))) }
+  for choice in c::items(e,"choices") {
+    let delta = c::field(choice,"delta")
+    if c::text(delta,"role")=="assistant" { accept(s,c::ModelEvent::MessageStart(c::text(e,"id"))) }
+    if c::text(delta,"content")!="" { accept(s,c::ModelEvent::TextDelta(c::text(delta,"content"))) }
+    if c::text(delta,"reasoning_content")!="" { accept(s,c::ModelEvent::ReasoningDelta(c::text(delta,"reasoning_content"))) }
+    for call in c::items(delta,"tool_calls") {
+      let i = c::count(call,"index").to_int()
+      let f = c::field(call,"function")
+      if c::text(call,"id")!="" { accept(s,c::ModelEvent::ToolCallStart(i,c::text(call,"id"),c::text(f,"name"))) }
+      accept(s,c::ModelEvent::ToolCallArgsDelta(i,c::text(f,"arguments")))
+    }
+    if c::text(choice,"finish_reason")!="" { accept(s,c::ModelEvent::Finished(c::text(choice,"finish_reason"))) }
+  }
+}
+
+fn ingest(s : Stream,raw : String) -> Bool {
+  if raw=="[DONE]" { accept(s,c::ModelEvent::MessageStop); return true }
+  let value = match c::decode(raw) {
+    Ok(v) => v
+    Err(_) => { s.error=c::obj([("code",c::str("invalid_event"))]); return true }
+  }
+  if !c::field(value,"error").is_null() {
+    if !c::field(value,"usage").is_null() { accept(s,c::ModelEvent::UsageSnapshot(c::field(value,"usage"))) }
+    s.error=c::field(value,"error")
+    return true
+  }
+  match s.protocol {
+    "anthropic_messages" => anth_event(s,value)
+    "openai_chat_completions" => chat_event(s,value)
+    _ => responses_event(s,value)
+  }
+  s.done || !s.error.is_null()
+}
+
+fn completed(s : Stream) -> json::Json {
+  let calls : Array[json::Json] = []
+  for part in s.calls {
+    calls.push(c::obj([("id",c::str(part.id)),("name",c::str(part.name)),("arguments",c::str(part.args.to_string()))]))
+  }
+  if s.protocol=="openai_chat_completions" && s.reasoning.length()>0 {
+    s.context.push(block("reasoning_content",s.reasoning.to_string()))
+  }
+  c::obj([("assistant_text",c::str(s.answer.to_string())),("provider_calls",c::arr(calls)),
+    ("provider_context",c::arr(s.context)),("usage",s.usage),("finish_reason",c::str(s.finish))])
+}
+
+pub fn run_request(w : World,fs : FileSystem,execution : json::Json,body : json::Json,stop : Cancellation,emit : (c::ModelEvent) -> Unit) -> Result[json::Json,json::Json] {
+  if execution.get_i64("expires_at_ms") is Some(expiry) && expiry<=clock_now_ms(w) {
+    return Err(failure(401,"credential_expired","","Credential expired",json::Json::Null))
+  }
+  let headers = match credentials(fs,execution) {
+    Ok(h) => h
+    Err(e) => return Err(failure(0,"invalid_auth","",e,json::Json::Null))
+  }
+  let s = stream(c::text(execution,"protocol"),emit)
+  let timeout = c::count(c::field(execution,"limits"),"read_timeout_ms",300000L).clamp(1L,2147483647L)
+  let transport = Cancellation::{..stop,read_timeout_ms:timeout.to_int()}
+  let reply = match request(w,endpoint(execution),"",headers,c::encode(body),transport,fn(raw : String) -> Bool { ingest(s,raw) }) {
+    Ok(r) => r
+    Err(_) => return Err(failure(0,"network","","provider connection failed",s.usage))
+  }
+  if reply.status>=300 || !s.error.is_null() {
+    let data = c::decode(reply.body).unwrap_or(c::obj())
+    let err = if s.error.is_null() { c::field(data,"error") } else { s.error }
+    let code = c::text(err,"code",c::text(err,"type","provider_error"))
+    let msg = safe_detail(c::text(err,"message"),headers,execution)
+    return Err(failure(reply.status,code,reply.request_id,msg,data.get("usage").unwrap_or(s.usage),c::text(err,"type")))
+  }
+  if !s.done { return Err(failure(0,"network",reply.request_id,"Response stream incomplete",s.usage)) }
+  Ok(completed(s))
+}
+
+pub fn meter(raw : json::Json,execution : json::Json,step : json::Json,now : Int64) -> json::Json {
+  let purpose = match c::text(step,"purpose") {
+    "Compaction" => c::Purpose::Compaction
+    "Handoff" => c::Purpose::Handoff
+    _ => c::Purpose::Conversation
+  }
+  let writes = c::count(raw,"cache_creation_input_tokens")
+  let reads = c::count(raw,"cache_read_input_tokens")
+  let anthropic = c::text(execution,"protocol")=="anthropic_messages"
+  let input = c::count(raw,"input_tokens",c::count(raw,"prompt_tokens")) + if anthropic { reads+writes } else { 0L }
+  let output = c::count(raw,"output_tokens",c::count(raw,"completion_tokens"))
+  let details = raw.get("input_tokens_details").unwrap_or(c::field(raw,"prompt_tokens_details"))
+  let out_details = raw.get("output_tokens_details").unwrap_or(c::field(raw,"completion_tokens_details"))
+  c::usage_json(c::Usage::{call_id: c::text(step,"step_id"),at_ms:now,model: c::text(execution,"model"),purpose:purpose,
+    input_tokens:input,cached_input_tokens:if anthropic { reads } else { c::count(details,"cached_tokens",reads) },cache_write_tokens:writes,
+    cache_write_long_tokens: c::count(c::field(raw,"cache_creation"),"ephemeral_1h_input_tokens"),
+    output_tokens:output,reasoning_tokens: c::count(out_details,"reasoning_tokens"),
+    context_tokens:if purpose is c::Purpose::Conversation { Some(input+output) } else { None },
+    context_window: c::field(execution,"limits").get_i64("context_window"),gen_ms:now-c::count(step,"started_at_ms")})
+}
+
+fn safe_detail(message : String,headers : json::Json,execution : json::Json) -> String {
+  let auth = c::field(execution,"auth")
+  let secrets = [c::text(auth,"path"),c::text(auth,"value")]
+  for name in c::keys(headers) {
+    let value = c::text(headers,name)
+    secrets.push(value)
+    if http::ascii_lower(value).starts_with("bearer ") { secrets.push(value.slice(7,value.length())) }
+  }
+  let mut clean = message
+  for secret in secrets { if secret!="" { clean=clean.replace(secret,"[redacted]") } }
+  let buf = StringBuilder::new()
+  clean=c::prefix(clean,512)
+  for i in 0..clean.length() {
+    let b = clean.code_unit_at(i)
+    buf.write_byte((if b<32 || b==127 { 32 } else { b }).to_byte())
+  }
+  let result = buf.to_string().trim()
+  if result=="" { "Provider request rejected" } else { result }
+}

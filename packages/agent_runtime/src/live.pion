@@ -1,0 +1,32 @@
+import "json"
+import "agent_core" as c
+
+fn phase(r : Runner,value : String) -> Unit {
+  r.live_event(c::obj([("kind",c::str("phase")),("phase",c::str(value))]))
+}
+
+fn end_live(r : Runner,id : String) -> Unit {
+  r.live_event(c::obj([("kind",c::str("end")),("id",c::str(id))]))
+}
+
+fn end_block(r : Runner) -> Unit {
+  if r.block_id!="" { end_live(r,r.block_id) }
+  r.block_id=""
+  r.block_kind=""
+}
+
+fn stream_delta(r : Runner,id : String,kind : String,delta : String) -> Unit {
+  if delta=="" { return }
+  if kind!=r.block_kind {
+    end_block(r)
+    phase(r,"responding")
+    r.block_id=id+"-"+r.seq.to_string()
+    r.block_kind=kind
+    r.live_event(c::obj([("kind",c::str("start")),("id",c::str(r.block_id)),("step",c::str(kind))]))
+  }
+  r.live_event(c::obj([("kind",c::str("delta")),("id",c::str(r.block_id)),("field",c::str("text")),("text",c::str(delta))]))
+}
+
+fn tasks(r : Runner) -> Unit {
+  r.live_event(c::obj([("kind",c::str("tasks")),("tasks",c::background_tasks(r.log.state))]))
+}

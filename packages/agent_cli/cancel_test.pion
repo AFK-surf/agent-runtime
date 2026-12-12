@@ -1,0 +1,51 @@
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+import "fs"
+
+fn cancellation_case(w : World,f : Fixture) -> Result[Unit,String] {
+  rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
+  let status = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (socket,_,_) = take_request(w,f)?
+  let args = c::obj([("command",c::str("printf running; exec sleep 5")),("timeout_ms",c::num(6000L))])
+  respond(w,socket,"text/event-stream",invoke("shell.run",args,60L))
+  let started = live_kind(w,f,"start")?
+  if c::text(started,"step")!="tool" || c::text(started,"tool")!="shell.run" { return Err("tool step") }
+  let id = c::text(started,"id")
+  if id=="" { return Err("missing invocation ID") }
+  rpc_send(w,f,3L,"background_tools",c::obj())?
+  let _ = until(w,f,3L,"")?
+  let (second,_,body) = take_request(w,f)?
+  if !c::encode(body).contains("Still running") { return Err("missing pending placeholder") }
+  respond(w,second,"text/event-stream",invoke("tool.cancel",c::obj([("invocation_id",c::str(id))]),60L))
+  let (final,_,request) = take_request(w,f)?
+  if !c::encode(request).contains("Cancelled") { return Err("target cancellation did not settle") }
+  respond(w,final,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  let q = store::query(store::disk(w),f.dir,c::text(status,"session_id"))?
+  let history = q.after("",100)?
+  let mut requested = -1
+  let mut terminal = -1
+  let mut returned = -1
+  for i,e in history {
+    if c::text(e,"type")=="ToolCancelRequested" && c::text(e,"invocation_id")==id { requested=i }
+    if c::text(e,"type")=="ToolResult" && c::text(e,"invocation_id")==id && c::text(e,"outcome")=="Cancelled" { terminal=i }
+    if c::text(e,"type")=="ToolResult" && c::text(e,"tool")=="tool.cancel" && c::text(e,"outcome")=="Succeeded" { returned=i }
+  }
+  if requested<0 || terminal<=requested || returned<=terminal { return Err("cancel persistence order") }
+  let dir = f.dir+"/"+c::text(status,"session_id")+"/artifacts/"
+  let _ = fs::stat(w,dir+"live-"+id+".log")?
+  Ok(())
+}
+
+test "cancellation_persisted_order" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = cancellation_case(w,f)
+      cleanup(w,f)
+      if result is Err(e) { debug_assert(false,e) }
+    }
+    Err(e) => debug_assert(false,e)
+  }
+}

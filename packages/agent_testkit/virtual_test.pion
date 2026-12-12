@@ -1,0 +1,271 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+import "json"
+
+fn config() -> json::Json {
+  let exec = c::obj([("model",c::str("model")),("profile_id",c::str("profile")),("protocol",c::str("openai_responses")),
+    ("base_url",c::str("http://127.0.0.1")),("execution_revision",c::str("r1")),("auth",c::obj([("kind",c::str("none"))])),
+    ("limits",c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(1024L))]))])
+  c::obj([("data_dir",c::str("/data")),("workspace",c::str("/work")),("execution",exec)])
+}
+
+fn open(v : Virtual,sid : String) -> Result[runtime::Runner,String] {
+  let params = if sid=="" { config() } else { c::put(c::put(config(),"session_id",c::str(sid)),"recover_only",c::flag(true)) }
+  runtime::open_session(v.ports(),params,tools::registry(c::obj()))
+}
+
+fn input(method : String,n : Int64) -> c::Request {
+  let value = n.to_string()
+  let params = c::obj([("input_id",c::num(n)),("host_turn_id",c::str("turn")),("request_id",c::str(value)),
+    ("content_hash",c::str(c::content_hash(value))),("text",c::str(value))])
+  c::Request::{method:method,id:c::num(n),params:params}
+}
+
+fn reply(r : runtime::Runner,value : Result[json::Json,json::Json]) -> Result[Unit,String] {
+  r.model_done(c::text(r.log.state.active_step,"step_id"),value)?
+  r.drive()
+}
+
+fn answer(tool : String,args : json::Json,wait : Int64) -> json::Json {
+  let action = c::obj([("tool",c::str(tool)),("action",c::str("test")),("arguments",args),("wait",c::num(wait))])
+  let call = c::obj([("id",c::str("provider-1")),("name",c::str("call")),("arguments",c::str(c::encode(action)))])
+  let calls = if tool=="" { [] } else { [call] }
+  c::obj([("assistant_text",c::str("answer")),("provider_calls",c::arr(calls)),("usage",c::obj([("input_tokens",c::num(37L))]))])
+}
+
+fn crash_case(after_call : Bool) -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  let id = r.log.state.session_id
+  r.handle(input("prompt",1L))?
+  if after_call {
+    reply(r,Ok(answer("shell.run",c::obj([("command",c::str("side effect"))]),60L)))?
+    debug_assert(v.jobs.length()==1,"one dispatch")
+  }
+  r.log.close()
+  let resumed = open(v,id)?
+  debug_assert(resumed.log.state.active_step.is_null() && resumed.log.state.active_turn.is_null(),"cold terminal")
+  debug_assert(c::text(resumed.log.state.last_turn_outcome,"outcome")=="Interrupted","turn outcome")
+  debug_assert(v.models.length()==1 && v.executions==0L,"no automatic replay")
+  if after_call {
+    debug_assert(c::items(resumed.recovered,"interrupted_tools").length()==1 && v.jobs.length()==1,"one interruption")
+  }
+  let hash1 = c::hash(c::event_json(c::snapshot(resumed.log.state)))
+  let transcript = c::hash(c::arr(c::project(resumed.log.state,true)))
+  resumed.log.close()
+  let again = open(v,id)?
+  debug_assert(hash1==c::hash(c::event_json(c::snapshot(again.log.state))),"stable state")
+  debug_assert(transcript==c::hash(c::arr(c::project(again.log.state,true))),"stable projection")
+  again.log.close()
+  Ok(())
+}
+
+fn torn(fault : Crash) -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  let id = r.log.state.session_id
+  v.crash=fault
+  debug_assert(r.rpc(input("prompt",1L)).is_err(),"injected fault")
+  r.log.close()
+  let clean = open(v,id)?
+  debug_assert(clean.log.seq==1L && clean.log.state.last_input_receipt.is_null() && v.models.length()==0,"discard batch")
+  clean.log.close()
+  Ok(())
+}
+
+test "virtual_crash_replay" {
+  for result in [crash_case(false),crash_case(true),torn(Crash::BeforeSync),torn(Crash::TornTail),torn(Crash::HalfBatch)] {
+    if result is Err(e) { debug_assert(false,e) }
+  }
+}
+
+fn wait_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  r.handle(input("steer",2L))?
+  debug_assert(v.cancelled.length()==0 && v.models.length()==1,"steer does not abort stream")
+  let shell = answer("shell.run",c::obj([("command",c::str("printf"))]),60L)
+  reply(r,Ok(shell))?
+  debug_assert(v.models.length()==2 && !r.log.state.active_step.is_null(),"steer queued during stream")
+  let frozen = c::encode(c::arr(r.log.state.entries))
+  v.complete(r,0)?
+  debug_assert(frozen==c::encode(c::arr(r.log.state.entries)) && v.executions==1L,"late result does not mutate prefix")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(v.models.length()==3,"notice delivered")
+  reply(r,Ok(shell))?
+  debug_assert(!r.log.state.auto_wait.is_null() && v.jobs.length()==2,"pending")
+  r.handle(input("steer",3L))?
+  debug_assert(v.models.length()==4 && r.log.state.auto_wait.is_null(),"wake")
+  r.cancel("test")?
+  debug_assert(v.cancelled.length()==2,"cancel stream and worker")
+  reply(r,Err(c::obj()))?
+  debug_assert(!r.log.state.active_turn.is_null(),"wait for worker terminal")
+  let inv = c::field(v.jobs[1],"inv")
+  r.tool_done(tools::terminal(inv,"Cancelled",c::obj(),v.time))?
+  r.drive()?
+  debug_assert(c::text(r.log.state.last_turn_outcome,"outcome")=="Cancelled","cancel settled")
+  let committed = r.log.seq
+  r.tool_done(tools::terminal(inv,"Succeeded",c::obj(),v.time))?
+  r.drive()?
+  debug_assert(r.log.seq==committed && v.models.length()==4,"late duplicate ignored")
+  r.log.close()
+  Ok(())
+}
+
+test "virtual_steer_wait_cancel_late" {
+  if wait_case() is Err(e) { debug_assert(false,e) }
+}
+
+fn compact_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(c::count(r.log.state.token_anchor,"tokens")==37L,"calibration")
+  let refresh = c::put(config(),"reason",c::str("credential_refresh"))
+  let _ = r.retune(refresh,r.registry)?
+  debug_assert(!r.log.state.token_anchor.is_null(),"refresh retains anchor")
+  let _ = r.retune(c::put(config(),"reason",c::str("model_change")),r.registry)?
+  debug_assert(r.log.state.token_anchor.is_null(),"switch invalidates")
+  r.handle(c::Request::{method:"compact",id:c::num(2L),params:c::obj()})?
+  for i in 0..3 {
+    debug_assert(c::field(v.models[i+1],"body").get("tools").is_none(),"no tools for summary")
+    reply(r,Err(m::failure(503,"busy","","busy",json::Json::Null)))?
+  }
+  debug_assert(r.log.state.generation==2L && r.log.state.active_turn.is_null(),"no-document fallback")
+  debug_assert(c::encode(c::arr(r.log.state.entries)).contains("history.list"),"history hint")
+  r.handle(input("prompt",3L))?
+  let n = v.models.length()
+  reply(r,Err(m::failure(400,"invalid_argument","","bad request",json::Json::Null)))?
+  debug_assert(v.models.length()==n && c::text(r.log.state.last_turn_outcome,"outcome")=="Failed","400 never retried")
+  let long = StringBuilder::new()
+  for i in 0..4000 { long.write_string("abcdefghijklmnopqrstuvwxyz") }
+  let huge = c::obj([("role",c::str("user")),("content",c::str(long.to_string()))])
+  let tiny = c::obj([("role",c::str("assistant")),("assistant_text",c::str("last"))])
+  let s = c::SessionState::{..r.log.state,entries:[c::obj(),huge,tiny]}
+  let (cut,_) = c::keep_range(s,1500L)
+  debug_assert(cut==2 && c::summary_material(s,2,1500L).length()<=1500,"inside one turn")
+  r.log.close()
+  Ok(())
+}
+
+test "virtual_compaction_http400" {
+  if compact_case() is Err(e) { debug_assert(false,e) }
+}
+
+test "virtual_keyfile_reload_and_speaks" {
+  let v = virtual()
+  let auth = c::obj([("kind",c::str("key_file")),("path",c::str("file")),("header",c::str("x-api-key"))])
+  let e = c::put(c::field(config(),"execution"),"auth",auth)
+  let fs = v.filesystem()
+  v.files.set("file","one".to_bytes())
+  v.modes.set("file",384)
+  debug_assert(c::text(m::credentials(fs,e).unwrap_or(c::obj()),"x-api-key")=="one","initial token")
+  v.files.set("file","two".to_bytes())
+  debug_assert(c::text(m::credentials(fs,e).unwrap_or(c::obj()),"x-api-key")=="two","rotated")
+  v.modes.set("file",420)
+  debug_assert(m::credentials(fs,e).is_err(),"0644")
+  v.modes.set("file",384)
+  for kind in ["link","directory","fifo"] {
+    v.kinds.set("file",kind)
+    debug_assert(m::credentials(fs,e).is_err(),"regular only")
+  }
+  let policy = c::obj([("deny_speaks",c::flag(true))])
+  let registry = tools::registry(policy)
+  tools::mount(registry,c::obj(),[c::obj([("name",c::str("chat_post"))])])
+  debug_assert(tools::authorize(registry,c::obj(),"stillfail.chat_post").is_err(),"no SPEAKS")
+}
+
+fn transition_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  let prior = c::field(config(),"execution")
+  let replacement = c::put(c::put(prior,"model",c::str("new")),"execution_revision",c::str("next"))
+  let change = c::obj([("execution",replacement),("reason",c::str("model_change"))])
+  let reply_config = r.retune(change,r.registry)?
+  debug_assert(c::count(reply_config,"config_revision")==2L,"durable revision")
+  r.handle(input("steer",2L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(c::text(c::field(v.models[0],"execution"),"model")=="model" &&
+    c::text(c::field(v.models[1],"execution"),"model")=="new","immutable request binding")
+  debug_assert(r.log.state.token_anchor.is_null(),"late response cannot reanchor a new binding")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.handle(c::Request::{id:c::num(3L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+  let handoff = answer("handoff",c::obj([("document",c::str("next steps"))]),0L)
+  reply(r,Ok(handoff))?
+  let n = v.messages.length()
+  debug_assert(c::text(v.messages[n-2],"event")=="compacted" && c::text(v.messages[n-1],"event")=="turn_ended","manual handoff")
+  debug_assert(c::text(r.log.state.entries[1],"content")=="next steps","document")
+  debug_assert(!r.fault("stage","repeat")? && !r.fault("stage","repeat")? && r.fault("stage","repeat")?,"fuse")
+  r.log.close()
+  Ok(())
+}
+
+test "transition_retune_handoff_and_fuse" {
+  if transition_case() is Err(e) { debug_assert(false,e) }
+}
+
+fn deadline_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("wait",c::obj([("seconds",c::num(4L))]),10L)))?
+  debug_assert(r.timers().next() is Some(entry) && entry.at==v.time+4000L,"min wait")
+  v.time+=4000L
+  r.drive()?
+  debug_assert(v.models.length()==2 && r.log.state.pending_tools.length()==0,"explicit waiter settled")
+  reply(r,Err(m::failure(429,"busy","","slow down",json::Json::Null)))?
+  debug_assert(r.due.is_some() && v.models.length()==2,"backoff")
+  v.time=r.due.unwrap_or(v.time)
+  r.drive()?
+  debug_assert(v.models.length()==3 && c::text(v.models[1],"id")!=c::text(v.models[2],"id"),"fresh attempt id")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.log.close()
+  Ok(())
+}
+
+test "transition_wait_and_retry" {
+  if deadline_case() is Err(e) { debug_assert(false,e) }
+}
+
+fn security_case() -> Result[Unit,String] {
+  let v = virtual()
+  let params = config()
+  let auth = c::obj([("kind",c::str("key_file")),("path",c::str("SECRET_PATH"))])
+  let headers = c::obj([("Authorization",c::str("SECRET_HEADER"))])
+  let execution = c::put(c::put(c::field(params,"execution"),"auth",auth),"headers",headers)
+  let servers = c::arr([c::obj([("name",c::str("test")),("token",c::str("SECRET_TOKEN"))])])
+  let options = c::put(c::put(params,"execution",execution),"mcp_servers",servers)
+  let r = runtime::open_session(v.ports(),options,tools::registry(c::obj()))?
+  let refresh = c::put(options,"reason",c::str("credential_refresh"))
+  let _ = r.retune(refresh,r.registry)?
+  r.handle(input("prompt",1L))?
+  debug_assert(c::encode(v.models[0]).contains("SECRET_HEADER"),"credential required on model port")
+  let usage = c::obj([("input_tokens",c::num(10L)),("output_tokens",c::num(2L))])
+  reply(r,Err(m::failure(400,"invalid","","provider rejection",usage)))?
+  r.log.checkpoint()?
+  debug_assert(!c::encode(r.status()).contains("SECRET_"),"safe status")
+  debug_assert(!c::encode(c::arr(v.messages)).contains("SECRET_"),"safe notifications")
+  for path in v.files.keys() {
+    debug_assert(!v.files.get(path).unwrap_or(Bytes::new(0)).to_string().contains("SECRET_"),"safe journal and snapshot")
+  }
+  let mut billed = 0
+  for msg in v.messages {
+    if c::text(msg,"event")=="usage" {
+      billed+=1
+      let u = c::field(msg,"usage")
+      debug_assert(c::enabled(msg,"final") && c::text(u,"call_id")==c::text(v.models[0],"id"),"usage identity")
+    }
+  }
+  debug_assert(billed==1 && c::count(c::field(r.status(),"usage_watermark"),"input_tokens")==10L,"failed usage counted once")
+  r.log.close()
+  Ok(())
+}
+
+test "security_receipts_snapshot_and_usage" {
+  if security_case() is Err(e) { debug_assert(false,e) }
+}

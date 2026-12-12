@@ -1,0 +1,108 @@
+/// One heap can schedule all outstanding timers. A timeout is only a wakeup,
+/// never permission to act. The writer checks the deadline against its state.
+pub struct Deadline {
+  pub at : Int64
+  pub slot : String
+  pub key : String
+}
+
+pub struct Scheduler { heap : Array[Deadline] }
+
+pub fn scheduler() -> Scheduler { Scheduler::{heap:[]} }
+
+pub fn Scheduler::schedule(self : Scheduler,entry : Deadline) -> Unit {
+  let h = self.heap
+  let mut i = h.length()
+  h.push(entry)
+  while i>0 {
+    let parent = (i-1)/2
+    if h[parent].at<=entry.at { break }
+    h[i]=h[parent]
+    i=parent
+  }
+  h[i]=entry
+}
+
+pub fn Scheduler::next(self : Scheduler) -> Option[Deadline] {
+  if self.heap.length()==0 { None } else { Some(self.heap[0]) }
+}
+
+pub fn Scheduler::pop_due(self : Scheduler,now : Int64) -> Option[Deadline] {
+  let h = self.heap
+  if h.length()==0 || h[0].at>now { return None }
+  let entry = h[0]
+  let last = h.pop().unwrap_or(entry)
+  let mut i = 0
+  while i*2+1<h.length() {
+    let mut j = i*2+1
+    if j+1<h.length() && h[j+1].at<h[j].at { j+=1 }
+    if last.at<=h[j].at { break }
+    h[i]=h[j]
+    i=j
+  }
+  if h.length()>0 { h[i]=last }
+  Some(entry)
+}
+
+pub fn Runner::timers(self : Runner) -> Scheduler {
+  let heap = scheduler()
+  let slot = self.log.state.session_id
+  if self.shutdown_at is Some(at) { heap.schedule(Deadline::{at:at,slot:slot,key:"shutdown"}) }
+  if self.due is Some(at) { heap.schedule(Deadline::{at:at,slot:slot,key:"decision"}) }
+  for key in c::keys(self.waiting) { heap.schedule(Deadline::{at:c::count(self.waiting,key),slot:slot,key:key}) }
+  heap
+}
+
+/// Each writer publishes only the earliest of its local deadlines. The host
+/// shares this queue across slots. Replacing a deadline invalidates older heap
+/// entries without needing a worker, timer thread or sleep for each tool.
+pub struct Alarm {
+  pub slot : String
+  pub at : Int64
+  pub mailbox : Channel[Mail]
+}
+
+fn relay(s : Scope,box : Channel[Mail],at : Int64) -> Unit {
+  // Backpressure on a single overloaded session must not block the clock.
+  spawn(s,fn() -> Unit { let _ = box.send(Mail::Tick(at)) })
+}
+
+fn clock_loop(w : World,s : Scope,queue : Channel[Alarm]) -> Unit {
+  let current : Map[String,Alarm] = Map::new()
+  let mut heap = scheduler()
+  while true {
+    if heap.heap.length()>current.length()*2+32 {
+      heap=scheduler()
+      for slot in current.keys() {
+        if current.get(slot) is Some(a) { heap.schedule(Deadline::{slot:slot,at:a.at,key:"wake"}) }
+      }
+    }
+    let now = clock_now_ms(w)
+    if heap.pop_due(now) is Some(timer) {
+      if current.get(timer.slot) is Some(active) && active.at==timer.at {
+        let _ = current.remove(timer.slot)
+        relay(s,active.mailbox,timer.at)
+      }
+      continue
+    }
+    let next = match heap.next() {
+      None => Ok(queue.recv())
+      Some(d) => queue.recv_timeout(d.at-now)
+    }
+    match next {
+      Err(_) => continue
+      Ok(None) => return
+      Ok(Some(a)) => {
+        if a.at<0L { let _ = current.remove(a.slot); continue }
+        current.set(a.slot,a)
+        heap.schedule(Deadline::{slot:a.slot,at:a.at,key:"wake"})
+      }
+    }
+  }
+}
+
+pub fn Supervisor::start_clock(self : Supervisor,w : World,s : Scope) -> Channel[Alarm] {
+  let queue : Channel[Alarm] = Channel::new(self.capacity)
+  spawn(s,fn() -> Unit { clock_loop(w,s,queue) })
+  queue
+}

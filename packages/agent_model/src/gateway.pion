@@ -65,15 +65,17 @@ fn matches(code : String,kind : String,options : Array[String]) -> Bool {
 }
 
 pub fn failure(status : Int,code : String,request_id : String,message : String,usage : json::Json,kind : String = "") -> json::Json {
-  let quota = status==402 || matches(code,kind,["insufficient_quota","quota_exceeded"])
+  let quota = status==402 || (status!=429 && matches(code,kind,["insufficient_quota","quota_exceeded"]))
   let detail = http::ascii_lower(message)
-  let reason = if overflow(code,message) || overflow(kind,"") { c::FailureReason::Context }
+  let check_text = status==400 || status==413 || status==200
+  let reason = if status==429 { c::FailureReason::RateLimit }
+  else if overflow(code,if check_text { message } else { "" }) || overflow(kind,"") { c::FailureReason::Context }
   else if quota { c::FailureReason::RateLimit }
   else if matches(code,kind,["content_filter","blocked"]) { c::FailureReason::Blocked }
   else if matches(code,kind,["refused"]) { c::FailureReason::Refused }
   else if matches(code,kind,["denied","permission_error"]) { c::FailureReason::Denied }
   else if status==401 || status==403 || matches(code,kind,["authentication_error","invalid_api_key","credential_expired","invalid_auth"]) { c::FailureReason::Auth }
-  else if status==429 || matches(code,kind,["rate_limit_error","rate_limit_exceeded"]) || detail.contains("rate limit exceeded") { c::FailureReason::RateLimit }
+  else if matches(code,kind,["rate_limit_error","rate_limit_exceeded"]) || detail.contains("rate limit exceeded") { c::FailureReason::RateLimit }
   else if (status>=500 && status<600) || matches(code,kind,["overloaded_error","overloaded","server_error","internal_error","api_error","service_unavailable"]) || detail.contains("overloaded") { c::FailureReason::Overloaded }
   else if status==0 { c::FailureReason::Network }
   else { c::FailureReason::Model }

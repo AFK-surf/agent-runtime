@@ -78,9 +78,20 @@ fn check_policy(r : ToolRegistry,name : String,args : json::Json,depth : Int) ->
   }
   if name=="station_tool" || name.ends_with(".station_tool") {
     if depth>=8 { return Err("station_tool nesting limit") }
+    if args.as_obj().is_none() || (args.get("name").is_some() && args.get_str("name").is_none()) {
+      return Err("Invalid station_tool target")
+    }
     let target = c::text(args,"name").trim()
-    if target=="" { return Err("station_tool requires a tool name") }
+    let inspect = args.get("arguments").is_none()
+    if target=="" {
+      if inspect { return Ok(()) }
+      return Err("station_tool requires a tool name")
+    }
     let key = if target.contains(".") { target } else { "stillfail."+target }
+    if inspect {
+      if !allowed(r.policy,key) { return Err("Tool forbidden by host policy") }
+      return Ok(())
+    }
     return check_policy(r,key,c::field(args,"arguments"),depth+1)
   }
   Ok(())

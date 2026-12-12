@@ -92,12 +92,13 @@ fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[St
     model:model,executor:executor,io:store::disk(w),send:send}
 }
 
-fn load_registry(w : World,options : json::Json) -> (tools::ToolRegistry,Array[String]) {
+fn load_registry(w : World,options : json::Json,stop : m::Cancellation) -> (tools::ToolRegistry,Array[String]) {
   let r = tools::registry(policy(options))
   let errors : Array[String] = []
   if c::enabled(r.policy,"text_only") { return (r,errors) }
   for server in c::items(options,"mcp_servers") {
-    match tools::discover(w,server,m::cancellation()) {
+    if stop.cancelled() { break }
+    match tools::discover(w,server,stop) {
       Ok((active,tools_list)) => tools::mount(r,active,tools_list)
       Err(e) => errors.push(e)
     }
@@ -119,6 +120,13 @@ fn launch_compression(w : World,s : Scope,r : Runner,mailbox : Channel[Mail]) ->
   r.log.sealed=[]
 }
 
+fn cancel_discovery(w : World,active : Map[String,m::Cancellation]) -> Unit {
+  if active.get("catalog") is Some(stop) {
+    stop.cancel(w)
+    active.remove("catalog")
+  }
+}
+
 fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mail,active : Map[String,m::Cancellation]) -> Result[Unit,String] {
   match mail {
     Host(line) => {
@@ -128,22 +136,32 @@ fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mai
       }
       if req.method=="retune" {
         let merged = r.options.merge_object(req.params)?
-        let change = r.execution.is_null() || !c::field(merged,"mcp_servers").eq(c::field(r.options,"mcp_servers")) || !policy(merged).eq(r.registry.policy)
+        let cold = r.execution.is_null()
+        let change = cold || !c::field(merged,"mcp_servers").eq(c::field(r.options,"mcp_servers")) || !policy(merged).eq(r.registry.policy)
         let registry = if change { tools::retained(r.registry,policy(merged),c::items(merged,"mcp_servers")) } else { r.registry }
         let reply = r.retune(req.params,registry)
         r.ports.send(c::response(req.id,reply))
         // Remove obsolete capabilities immediately. Discovery must never
         // stall status or the cancellation of an already streaming step.
         // Model credential updates do not supersede an in-flight discovery.
-        if change && reply.is_ok() { r.catalog_revision=r.log.state.config_revision }
-        if change && reply.is_ok() && c::items(merged,"mcp_servers").length()>0 {
-          let options = c::encode(merged)
-          let rev = r.catalog_revision
-          spawn(s,fn() -> Unit {
-            let (catalog,errors) = load_registry(w,c::decode(options).unwrap_or(c::obj()))
-            let _ = mailbox.send(Mail::Catalog(rev,c::encode(catalog.definitions),c::encode(catalog.servers),errors.join("; ")))
-          })
+        if !change || reply.is_err() { return Ok(()) }
+        cancel_discovery(w,active)
+        r.catalog_revision=r.log.state.config_revision
+        if c::items(merged,"mcp_servers").length()==0 || c::enabled(registry.policy,"text_only") {
+          if r.cold_catalog_due.is_none() { return Ok(()) }
+          r.cold_catalog_due=None
+          return r.drive()
         }
+        // Replacing discovery does not extend the cold-start deadline.
+        if cold { r.cold_catalog_due=Some(r.ports.clock.now()+10000L) }
+        let options = c::encode(merged)
+        let rev = r.catalog_revision
+        let stop = m::cancellation()
+        active.set("catalog",stop)
+        spawn(s,fn() -> Unit {
+          let (catalog,errors) = load_registry(w,c::decode(options).unwrap_or(c::obj()),stop)
+          let _ = mailbox.send(Mail::Catalog(rev,c::encode(catalog.definitions),c::encode(catalog.servers),errors.join("; ")))
+        })
         return Ok(())
       }
       return r.handle(req)
@@ -175,14 +193,26 @@ fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mai
     }
     Catalog(rev,definitions,servers,error) => {
       if rev==r.catalog_revision {
+        let _ = active.remove("catalog")
         r.registry.definitions=c::decode(definitions)?
         r.registry.servers=c::decode(servers)?
         if error!="" { report_lost(r,[error]) }
+        if r.cold_catalog_due.is_some() {
+          r.cold_catalog_due=None
+          return r.drive()
+        }
       }
       return Ok(())
     }
     Compression(msg) => r.emit("fault",c::obj([("fatal",c::flag(false)),("message",c::str(msg))]))
-    Tick(_) => ()
+    Tick(_) => {
+      if r.cold_catalog_due is Some(at) && r.ports.clock.now()>=at {
+        r.catalog_revision=0L
+        r.cold_catalog_due=None
+        cancel_discovery(w,active)
+        report_lost(r,["MCP discovery timed out"])
+      }
+    }
     End => {
       r.closing=true
       r.cancel("eof")?
@@ -215,7 +245,7 @@ pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Ma
     if req.method!="open" { send(c::response(req.id,Err("open a session first"))); if once || req.method=="shutdown" { return }; continue }
     let (registry,errors) = if c::enabled(req.params,"recover_only") {
       (tools::registry(policy(req.params)),[])
-    } else { load_registry(w,req.params) }
+    } else { load_registry(w,req.params,m::cancellation()) }
     match open_session(ports,req.params,registry) {
       Err(e) => { send(c::response(req.id,Err(e))); if once { return } }
       Ok(r) => {
@@ -252,6 +282,7 @@ pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Ma
     if (r.closing || once) && r.log.state.active_turn.is_null() && r.live.length()==0 { break }
   }
   if armed>=0L { let _ = alarms.send(Alarm::{slot:slot,at:-1L,mailbox:mailbox}) }
+  cancel_discovery(w,active)
   for id in r.live { ports.executor.cancel(id) }
   ports.model.cancel(c::text(r.log.state.active_step,"step_id"))
   r.log.close()

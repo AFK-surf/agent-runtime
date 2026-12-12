@@ -8,6 +8,8 @@ pub struct SessionState {
   pub generation : Int64
   pub consecutive_faults : Int64
   pub consecutive_provider_failures : Int64
+  pub consecutive_overflow_compactions : Int64
+  pub overflow_pending : Bool
   pub context_attempts : Int64
   pub confirmation_attempts : Int64
   pub end_confirmation : Bool
@@ -46,6 +48,8 @@ pub fn initial_state() -> SessionState {
     generation: 0L,
     consecutive_faults: 0L,
     consecutive_provider_failures: 0L,
+    consecutive_overflow_compactions: 0L,
+    overflow_pending: false,
     context_attempts: 0L,
     confirmation_attempts: 0L,
     end_confirmation: false,
@@ -85,6 +89,8 @@ pub fn snapshot(state : SessionState) -> SessionEvent {
     ("generation",num(state.generation)),
     ("consecutive_faults",num(state.consecutive_faults)),
     ("consecutive_provider_failures",num(state.consecutive_provider_failures)),
+    ("consecutive_overflow_compactions",num(state.consecutive_overflow_compactions)),
+    ("overflow_pending",flag(state.overflow_pending)),
     ("context_attempts",num(state.context_attempts)),
     ("confirmation_attempts",num(state.confirmation_attempts)),
     ("end_confirmation",flag(state.end_confirmation)),
@@ -135,6 +141,10 @@ pub fn migrate_snapshot(data : json::Json) -> Result[SessionState,String] {
   for key in ["selection","context_config","last_input_receipt","active_turn","active_step","auto_wait","wait_deadline","last_turn_outcome","last_step_failure","token_anchor"] {
     if v.get(key).is_none() { return Err("invalid snapshot " + key) }
   }
+  if v.get("consecutive_overflow_compactions").is_some() && count(v,"consecutive_overflow_compactions",-1L)<0L {
+    return Err("invalid snapshot consecutive_overflow_compactions")
+  }
+  if v.get("overflow_pending").is_some() && v.get_bool("overflow_pending").is_none() { return Err("invalid snapshot overflow_pending") }
   if v.get("announced_tools").is_some() && field(v,"announced_tools").as_obj().is_none() { return Err("invalid snapshot announced_tools") }
   for key in ["known_tools","tool_states","stateful_tools","cumulative_usage","overview","initial_tools"] {
     if field(v,key).as_obj().is_none() { return Err("invalid snapshot " + key) }
@@ -147,6 +157,8 @@ pub fn migrate_snapshot(data : json::Json) -> Result[SessionState,String] {
     generation: count(v,"generation"),
     consecutive_faults: count(v,"consecutive_faults"),
     consecutive_provider_failures: count(v,"consecutive_provider_failures"),
+    consecutive_overflow_compactions: count(v,"consecutive_overflow_compactions"),
+    overflow_pending: enabled(v,"overflow_pending"),
     context_attempts: count(v,"context_attempts"),
     confirmation_attempts: count(v,"confirmation_attempts"),
     end_confirmation: enabled(v,"end_confirmation"),
@@ -226,7 +238,7 @@ fn complete(s : SessionState,e : json::Json) -> SessionState {
     obj([("tokens",field(usage,"input_tokens")),("offset",num(s.entries.length().to_int64()))])
   } else { s.token_anchor }
   let entry = put(remove_keys(e,["provider_input"]),"role",str("assistant"))
-  SessionState::{..next,pending_tools:pending,entries:appended(s.entries,entry),auto_wait:wait,
+  SessionState::{..next,consecutive_overflow_compactions:0L,overflow_pending:false,pending_tools:pending,entries:appended(s.entries,entry),auto_wait:wait,
     wait_deadline:deadline,token_anchor:anchor,answered:calls.length()==0}
 }
 
@@ -247,6 +259,8 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
       SessionState::{..s,config_revision:s.config_revision+1L,selection:e.get("selection").unwrap_or(s.selection),system_prompt:prompt,
         context_config:e.get("context_config").unwrap_or(s.context_config),
         end_confirmation:e.get_bool("end_confirmation").unwrap_or(s.end_confirmation),
+        consecutive_overflow_compactions:if change { 0L } else { s.consecutive_overflow_compactions },
+        overflow_pending:!change && s.overflow_pending,
         active_step:if change && !s.active_step.is_null() { put(s.active_step,"model_changed",flag(true)) } else { s.active_step },
         pending_notices:notices,token_anchor:if change { json::Json::Null } else { s.token_anchor }}
     }
@@ -254,18 +268,23 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
       let input = field(e,"input")
       let receipt = obj([("input_id",field(input,"input_id")),("request_id",field(input,"request_id")),
         ("content_hash",field(input,"content_hash"))])
-      SessionState::{..s,unconsumed_inputs:appended(s.unconsumed_inputs,input),last_input_receipt:receipt,
+      SessionState::{..s,consecutive_overflow_compactions:0L,overflow_pending:false,unconsumed_inputs:appended(s.unconsumed_inputs,input),last_input_receipt:receipt,
         answered:false,confirmed:false,acknowledged:false,confirmation_attempts:0L}
     }
     SessionEvent::TurnStarted(e) => SessionState::{..s,active_turn:e,answered:false,confirmed:false,acknowledged:false,
       confirmation_attempts:0L,last_step_failure:json::Json::Null,consecutive_provider_failures:0L}
     SessionEvent::TurnCancelRequested(_) => SessionState::{..s,active_turn:put(s.active_turn,"cancel_requested",flag(true))}
     SessionEvent::TurnFinished(e) => SessionState::{..s,active_turn:json::Json::Null,auto_wait:json::Json::Null,wait_deadline:json::Json::Null,
-      last_turn_outcome:e,answered:false,overview:put(s.overview,"turns",num(count(s.overview,"turns")+1L))}
+      overflow_pending:false,last_turn_outcome:e,answered:false,overview:put(s.overview,"turns",num(count(s.overview,"turns")+1L))}
     SessionEvent::StepStarted(e) => begin_step(s,e)
     SessionEvent::StepCompleted(e) => complete(s,e)
     SessionEvent::StepInterrupted(e) => SessionState::{..s,active_step:json::Json::Null,cumulative_usage:add_usage(s.cumulative_usage,field(e,"usage"))}
     SessionEvent::StepFailed(e) => SessionState::{..s,active_step:json::Json::Null,last_step_failure:e,
+      // Summary attempts have their own errors. Preserve the initiating cause
+      // until ContextApplied, including the no-document fallback.
+      overflow_pending:if text(e,"purpose","Conversation")=="Conversation" {
+        text(field(e,"error"),"failure_reason")=="context" && !enabled(s.active_step,"model_changed")
+      } else { s.overflow_pending },
       cumulative_usage:add_usage(s.cumulative_usage,field(field(e,"error"),"usage")),
       consecutive_provider_failures:s.consecutive_provider_failures+1L}
     SessionEvent::AutoWaitEnded(_) => SessionState::{..s,auto_wait:json::Json::Null}

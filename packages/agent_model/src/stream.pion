@@ -248,6 +248,9 @@ fn safe_detail(message : String,headers : json::Json,execution : json::Json) -> 
   let auth = c::field(execution,"auth")
   let secrets = [c::text(auth,"path"),c::text(auth,"value")]
   for name in c::keys(headers) {
+    let key = http::ascii_lower(name)
+    if key!="cookie" && key!=http::ascii_lower(c::text(auth,"header")) &&
+    !key.contains("token") && !key.contains("secret") && !key.contains("key") && !key.contains("auth") { continue }
     let value = c::text(headers,name)
     secrets.push(value)
     if http::ascii_lower(value).starts_with("bearer ") { secrets.push(value.slice(7,value.length())) }

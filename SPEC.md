@@ -181,7 +181,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 
 ### 4.4 Segment 切分、多帧 Zstd 压缩与 `SessionQuery`（`[SEGMENT-01]`..`[QUERY-02]`）
 - 活动段始终为未压缩 `<first-event-id>.jsonl`；超过阈值（默认 **32 MiB**）仅标记「允许切段」，等到下一个 `Snapshot` 事件边界时才封存旧段并以该 `Snapshot` 作为新段首条事件。
-- 新建段文件及原子改名后同步父目录，Windows 和明确不支持目录同步的平台跳过此步骤。
+- 取得写锁并创建子目录后，先同步会话目录以持久化 `segments/` 和 `artifacts/`，再同步会话根目录以持久化会话目录项。重开时也执行，失败则释放锁并返回错误。新建段文件及原子改名后同步父目录，Windows 和明确不支持目录同步的平台跳过此步骤。
 - 后台压缩封存段前，先从尾部反向扫描定位并剔除不完整尾行/半截批次，再把确定保留的原始字节前缀以 **1 MiB 独立帧**流式编码为标准 RFC 8878 `.jsonl.zst`（level 9 + checksum），写入临时文件 `fs::sync` 后原子 `rename`，最后删除旧 `.jsonl`。不阻塞新写入，峰值内存 `< 16 MiB`。
 - **`SessionQuery` 统一只读模块**（由可链接包 `agent_store` 和 `inspect` 共享，冷态和写者在场时均不获取写锁）：
   - 正常恢复：从最新 `.jsonl` 尾部反向流式读取 commit，遇到首个可用 `Snapshot` 即停止并正向 fold 暂存后缀（无需读旧 `.zst` 段）；
@@ -210,6 +210,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 3. `active_turn.cancel_requested` → `FinishTurn(Cancelled)`
 4. `auto_wait != None` → 若整批完成 / 有新唤醒输入 / `now_ms >= deadline_ms` 则 `EndAutoWait(reason)`，否则 `Park(until=deadline_ms)`
 5. `active_turn != None` 且存在 `consecutive_provider_failures > 0`：
+   - 主对话连续溢出已触发的压缩次数达到 `context_config.overflow_compaction_limit`（默认 2，0 表示禁用溢出压缩）时，再次溢出直接 `FinishTurn("Failed", "context_overflow_persisted")`。仅溢出引发的 `ContextApplied` 递增 `consecutive_overflow_compactions`，含无文档降级。摘要重试不重复计数。主对话 `StepCompleted`、新输入或模型变更清零，凭据刷新不清零。快照保存计数和待处理溢出标记 `overflow_pending`，旧快照分别默认为 0 和 false。
    - 若 `failure_reason == Context` → compaction 先尝试独立摘要 `StartStep(Compaction)`，若摘要本身超限或为 handoff 则无文档降级 `ApplyContext(doc=None)`
    - 其余 `status_code == 400` → `FinishTurn(Failed)`。上下文溢出优先匹配，压缩后必须改变请求内容，禁止原样重发（`[RETRY-02]`）。
    - 若不可重试或达重试上限（默认 10 次）→ `FinishTurn(Failed)`
@@ -284,7 +285,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 ### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
 - 传输层基于 `std/tls` `TlsWaker` 实现：收到 `cancel` 时立刻调用 `tls_waker_wake` 中断阻塞中的读操作，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
 - 错误直接输出结构化 `FailureReason`（与 Monoid `station/src/agents/runtime.ts` `FailureReason` 1:1 对齐：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
-- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。上下文长度错误优先按 §5.2 维护，其他 400 直接失败。402 或配额耗尽上报不可重试的 `rate_limit`。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由 Station 处理。限流、过载、429、529、5xx 和网络中断按上限退避重试。
+- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 429 总是可重试的 `rate_limit`，优先于文案及供应商错误码。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。402 或配额耗尽上报不可重试的 `rate_limit`。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由 Station 处理。限流、过载、429、529、5xx 和网络中断按上限退避重试。
 
 ---
 
@@ -345,9 +346,9 @@ Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列
   2. 回退 `http://127.0.0.1:<port>/mcp` + `Authorization: Bearer <mcpToken>`（未提供 sock 时，强制非空 token）。
 - 协议实现 MCP `2025-11-25` Streamable HTTP（含 SSE 响应与 `tools/list` 分页），把 `stillfail` 全部工具（`chat_post`、`chat_state`、`chat_create`、`session_send`、`station_task`、`vault_*`、`job_*` 等）及 Station 挂载的全部第三方托管 MCP 动态投影进 `ToolRegistry`（命名空间如 `stillfail.<tool>` 与 `mcp.<server>.<tool>`）。
 - 带 `Mcp-Session-Id` 请求收到 404 时，清除旧 ID 并重新执行一次 `initialize`、`notifications/initialized` 和原请求，失败则上报 `tools_lost`。连接断开时禁止重放副作用。`isError` 的文本块或无文本时序列化的 content 经脱敏和截断（4096 字节）后进入失败结果的 `data.error`。
-- `retune` 立即移除被撤销的服务与工具，保留仍获授权的存活目录，异步发现完成后原子切换。
+- `retune` 立即移除被撤销的服务与工具，保留仍获授权的存活目录，异步发现完成后原子切换。冷恢复后首次启用 MCP 的调参在落盘后应答，随后首轮模型步骤等待当前目录发现完成。等待期间照常接收输入并响应 `status` 和取消请求，不消费输入或误报移除。共用调度器限制首次发现总时长为 10 秒，超时取消发现并报告 `tools_lost`，以可用目录继续，过期发现结果不得覆盖新目录。后续热更新不阻塞模型步骤。
 - **不可达上报**：MCP 端点连接拒绝/断开时，向 Station 上报 `tools_lost` 事件（对齐 Monoid `RuntimeEvent::toolsLost`）。
-- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重 Station 的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，拒绝缺失或非字符串目标及超过八层的嵌套。
+- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重 Station 的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，无 `arguments` 时允许省略 `name` 或以空名列举，带名称时仅允许查阅策略准许的目标说明。显式非字符串名称或有参数却缺少目标时拒绝。实际调用递归校验写权限，最多八层。
 
 ### 8.4 受监督 `ToolExecutor`（`[TOOL-10]`..`[TOOL-12]`）
 - 一批 `ToolInvocation` 落盘后并发派发到独立受监督工作线程，不设全局工具并发名额；

@@ -53,11 +53,35 @@ test "review_chat_limits" {
 
 test "boundary_error_redaction" {
   let auth = c::obj([("path",c::str("private-path"))])
-  let headers = c::obj([("Authorization",c::str("Bearer test-token")),("X-Route",c::str("private-route"))])
+  let headers = c::obj([("Authorization",c::str("Bearer test-token")),("X-Route-Token",c::str("private-route"))])
   let msg = StringBuilder::new()
   msg.write_string("busy\nprivate-path test-token private-route ")
   for i in 0..220 { msg.write_string("繁忙") }
   let safe = safe_detail(msg.to_string(),headers,c::obj([("auth",auth)]))
   debug_assert(safe.starts_with("busy [redacted] [redacted] [redacted]") && safe.length()<=512 &&
     (safe.ends_with("忙") || safe.ends_with("繁")),"bounded provider message")
+}
+
+test "hardening_rate_limit_not_overflow" {
+  let msg = "Rate limit reached: too many tokens per minute"
+  for code in ["rate_limit_error","context_length_exceeded","insufficient_quota"] {
+    let err = failure(429,code,"",msg,json::Json::Null)
+    debug_assert(c::text(err,"failure_reason")=="rate_limit" && c::enabled(err,"retryable"),"429 must back off")
+  }
+  for status in [200,400,413] {
+    debug_assert(c::text(failure(status,"invalid_request_error","",msg,json::Json::Null),"failure_reason")=="context","prompt overflow")
+  }
+  for status in [401,402,403,500] {
+    debug_assert(c::text(failure(status,"","",msg,json::Json::Null),"failure_reason")!="context","unrelated HTTP status")
+  }
+}
+
+test "hardening_sensitive_headers_only" {
+  let headers = c::obj([("anthropic-version",c::str("2023-06-01")),("X-Route",c::str("west")),
+    ("PROXY-AUTHORIZATION",c::str("Bearer hidden-a")),("X-SecRet",c::str("hidden-b")),
+    ("X-App-Token",c::str("hidden-c")),("Cookie",c::str("hidden-d")),("api-key",c::str("hidden-e")),
+    ("X-My-Auth",c::str("hidden-f")),("X-Api-Key",c::str("hidden-g"))])
+  let auth = c::obj([("path",c::str("hidden-path")),("value",c::str("hidden-value"))])
+  let safe = safe_detail("west 2023-06-01 hidden-a hidden-b hidden-c hidden-d hidden-e hidden-f hidden-g hidden-path hidden-value",headers,c::obj([("auth",auth)]))
+  debug_assert(safe.starts_with("west 2023-06-01 ") && !safe.contains("hidden-"),"only authentication data is sensitive")
 }

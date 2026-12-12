@@ -170,3 +170,39 @@ fn strict_handoff() -> Result[Unit,String] {
 test "boundary_handoff_rejection" {
   if strict_handoff() is Err(e) { debug_assert(false,e) }
 }
+
+fn hard_limit(limit : Int64,fail_summary : Bool) -> Result[Unit,String] {
+  let v = virtual()
+  let opts = if limit<0L { config() } else {
+    c::put(config(),"context",c::obj([("overflow_compaction_limit",c::num(limit))]))
+  }
+  let r = runtime::open_session(v.ports(),opts,tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  let overflow_error = m::failure(400,"context_length_exceeded","","too many tokens",json::Json::Null)
+  let n = if limit<0L { 2 } else { limit.to_int() }
+  for i in 0..n {
+    reply(r,Err(overflow_error))?
+    debug_assert(c::text(r.log.state.active_step,"purpose")=="Compaction","expected compaction")
+    if fail_summary { reply(r,Err(overflow_error))? } else { reply(r,Ok(answer("",c::obj(),0L)))? }
+    debug_assert(c::text(r.log.state.active_step,"purpose")=="Conversation","resume")
+  }
+  reply(r,Err(overflow_error))?
+  let last = r.log.state.last_turn_outcome
+  debug_assert(c::text(last,"outcome")=="Failed" && c::text(last,"detail")=="context_overflow_persisted" &&
+    v.models.length()==2*n+1 && r.log.state.active_turn.is_null(),"unbounded overflow maintenance")
+  let state = c::field(c::event_json(c::snapshot(r.log.reader.state()?)),"state")
+  debug_assert(c::count(state,"consecutive_overflow_compactions",-1L)==n.to_int64(),"snapshot replay")
+  r.handle(input("prompt",2L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  debug_assert(c::text(r.log.state.last_turn_outcome,"outcome")=="Finished","new prompt resets limit")
+  r.log.close()
+  Ok(())
+}
+
+test "hardening_overflow_cap" {
+  for limit in [-1L,0L,1L,3L] {
+    for failed in [true,false] {
+      if hard_limit(limit,failed) is Err(e) { debug_assert(false,e) }
+    }
+  }
+}

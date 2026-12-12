@@ -68,7 +68,7 @@ test "review_indirect_speaks" {
     let known = c::field(r.catalog(),"versions")
     let slack = c::obj([("name",c::str("slack_api")),("arguments",c::obj([("method",c::str("chat.postMessage"))]))])
     let nested = c::obj([("name",c::str("station_tool")),("arguments",slack)])
-    for args in [c::obj(),c::obj([("name",c::str("chat_post"))]),slack,nested] {
+    for args in [c::obj([("arguments",c::obj())]),c::obj([("name",c::str("chat_post"))]),slack,nested] {
       debug_assert(authorize(r,known,proxy,args).is_err(),"indirect SPEAKS")
     }
     let safe = c::put(slack,"arguments",c::obj([("method",c::str("users.info"))]))
@@ -86,4 +86,22 @@ test "review_utf8_shell_tail" (w : World) {
   let _ = fs::remove_all(w,dir)
   let tail = c::text(result,"tail")
   debug_assert(tail.length()==8190 && tail.ends_with("中文"),"utf8 boundary")
+}
+
+test "hardening_station_catalog" {
+  for policy in [c::obj([("subtask",c::flag(true))]),c::obj([("deny_speaks",c::flag(true))])] {
+    let r = registry(policy)
+    let proxy = "stillfail.station_tool"
+    r.register(proxy,"station",c::obj(),c::obj())
+    let known = c::field(r.catalog(),"versions")
+    debug_assert(authorize(r,known,proxy,c::obj()).is_ok(),"list hidden tools")
+    for name in ["","slack_api","feishu_api","station_tool"] {
+      debug_assert(authorize(r,known,proxy,c::obj([("name",c::str(name))])).is_ok(),"read description or list")
+    }
+    for bad in [c::obj([("name",c::num(0L))]),c::obj([("name",json::Json::Null)]),c::obj([("arguments",c::obj())]),
+      c::obj([("name",c::str("")),("arguments",json::Json::Null)]),c::obj([("name",c::str("chat_post"))]),
+      c::obj([("name",c::str("slack_api")),("arguments",c::obj([("method",c::str("chat.postMessage"))]))])] {
+      debug_assert(authorize(r,known,proxy,bad).is_err(),"invalid target or prohibited access")
+    }
+  }
 }

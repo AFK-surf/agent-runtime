@@ -84,6 +84,9 @@ pub fn decide(s : SessionState,w : DecisionWorld) -> Decision {
   if s.consecutive_provider_failures>0L {
     let err = field(s.last_step_failure,"error")
     if text(err,"failure_reason")=="context" {
+      if s.consecutive_overflow_compactions>=count(s.context_config,"overflow_compaction_limit",2L) {
+        return Decision::FinishTurn("Failed","context_overflow_persisted")
+      }
       if text(s.last_step_failure,"purpose","Conversation")!="Conversation" || w.compact=="handoff" {
         return Decision::ApplyContext
       }

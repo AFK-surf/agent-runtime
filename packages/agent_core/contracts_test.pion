@@ -87,3 +87,27 @@ test "contracts_tool_result_block_before_late_notice" {
   }
   debug_assert(s.entries.length()==2,"preview kept prefix immutable")
 }
+
+test "overflow_counter_reset_and_migration" {
+  let failed = SessionEvent::StepFailed(obj([("purpose",str("Conversation")),("error",obj([("failure_reason",str("context"))]))]))
+  let applying = fold(active(),failed)
+  let data = event_json(snapshot(applying))
+  let old = put(data,"state",remove_keys(field(data,"state"),["overflow_pending","consecutive_overflow_compactions"]))
+  let migrated = migrate_snapshot(old)
+  debug_assert(migrated.is_ok() && migrated.unwrap_or(active()).consecutive_overflow_compactions==0L,"pre-counter snapshot")
+  let restored = migrate_snapshot(data).unwrap_or(active())
+  let summary = fold(restored,SessionEvent::StepCompleted(obj([("purpose",str("Compaction"))])))
+  let apply = SessionEvent::ContextApplied(obj([("new_generation",num(2L))]))
+  let s = fold(summary,apply)
+  debug_assert(s.consecutive_overflow_compactions==1L && !s.overflow_pending,"count only applied maintenance")
+  debug_assert(fold(s,apply).consecutive_overflow_compactions==1L,"unrelated compaction")
+  let refresh = SessionEvent::ConfigUpdated(obj([("reason",str("credential_refresh"))]))
+  debug_assert(fold(s,refresh).consecutive_overflow_compactions==1L,"refresh does not erase the cap")
+  let input = SessionEvent::InputAppended(obj([("input",obj([("input_id",num(2L))]))]))
+  let change = SessionEvent::ConfigUpdated(obj([("reason",str("model_change"))]))
+  let done = SessionEvent::StepCompleted(obj([("purpose",str("Conversation"))]))
+  for event in [input,change,done] {
+    debug_assert(fold(s,event).consecutive_overflow_compactions==0L,"new work resets the counter")
+    debug_assert(fold(fold(applying,event),apply).consecutive_overflow_compactions==0L,"old summary cannot charge new work")
+  }
+}

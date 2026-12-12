@@ -203,3 +203,63 @@ test "runtime_retune_during_discovery" (w : World) {
     Err(e) => debug_assert(false,e)
   }
 }
+
+fn chat_catalog(w : World,f : Fixture) -> Result[Unit,String] {
+  let _ = mcp_reply(w,f,"notifications/initialized",c::obj(),false)?
+  let chat = c::obj([("name",c::str("chat_post")),("description",c::str("post")),("inputSchema",c::obj())])
+  let _ = mcp_reply(w,f,"tools/list",c::obj([("tools",c::arr([chat]))]),false)?
+  Ok(())
+}
+
+fn cold_catalog(w : World,f : Fixture) -> Result[Unit,String] {
+  let options = server_options(f)
+  let init = c::obj([("protocolVersion",c::str("2025-11-25"))])
+  rpc_send(w,f,1L,"open",options)?
+  let _ = mcp_reply(w,f,"initialize",init,false)?
+  chat_catalog(w,f)?
+  let opened = until(w,f,1L,"")?
+  // Manual compaction persists a snapshot with the known MCP version.
+  rpc_send(w,f,2L,"compact",c::obj())?
+  let (summary,_,_) = take_request(w,f)?
+  respond(w,summary,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  rpc_send(w,f,3L,"shutdown",c::obj())?
+  let _ = until(w,f,3L,"")?
+  let _ = proc::child_wait(w,f.child)?
+  proc::child_close(w,f.child)
+  f.child=start(w,f.bin,"monoid-rpc")?
+  f.pending=""
+  let resume = c::obj([("data_dir",c::str(f.dir)),("session_id",c::field(opened,"session_id")),("recover_only",c::flag(true))])
+  rpc_send(w,f,4L,"open",resume)?
+  let _ = until(w,f,4L,"")?
+  rpc_send(w,f,5L,"retune",c::put(options,"reason",c::str("credential_refresh")))?
+  let _ = until(w,f,5L,"")?
+  let (held,_,req) = take_request(w,f)?
+  if c::text(req,"method")!="initialize" { tcp_close(w,held); return Err("expected discovery") }
+  rpc_send(w,f,6L,"prompt",input(1L))?
+  let _ = until(w,f,6L,"")?
+  let start = clock_monotonic_us()
+  rpc_send(w,f,7L,"status",c::obj())?
+  let status = until(w,f,7L,"")?
+  let elapsed = clock_monotonic_us()-start
+  respond(w,held,"application/json",c::encode(c::obj([("id",c::field(req,"id")),("result",init)])))
+  if elapsed>=500000L || c::field(status,"active_turn").is_null() { return Err("blocked status during cold discovery") }
+  if !c::field(status,"unconsumed_input_ids").eq(c::arr([c::str("1")])) { return Err("step started before first catalog") }
+  chat_catalog(w,f)?
+  let (model,_,body) = take_request(w,f)?
+  if c::encode(body).contains("removed") { tcp_close(w,model); return Err("spurious tool removal") }
+  respond(w,model,"text/event-stream",invoke("stillfail.chat_post",c::obj(),60L))
+  let call = mcp_reply(w,f,"tools/call",c::obj(),false)?
+  if c::text(call,"name")!="chat_post" { return Err("lost previously known version") }
+  let (last,_,_) = take_request(w,f)?
+  respond(w,last,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  Ok(())
+}
+
+test "hardening_cold_catalog_barrier" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => { let result = cold_catalog(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
+    Err(e) => debug_assert(false,e)
+  }
+}

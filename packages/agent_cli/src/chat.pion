@@ -7,29 +7,52 @@ import "net"
 struct Renderer {
   raw : Bool
   mut text_id : String
+  mut mid_line : Bool
+}
+
+fn flush_line(w : World,chat : Renderer) -> Unit {
+  if chat.mid_line {
+    let _ = os::stdout_write_str(w,"\n")
+    chat.mid_line=false
+  }
+}
+
+fn render_note(w : World,chat : Renderer,line : String) -> Unit {
+  flush_line(w,chat)
+  note(w,line)
 }
 
 fn render(w : World,chat : Renderer,value : json::Json) -> Unit {
   let raw = chat.raw
   if raw { output(w,value) }
   match c::text(value,"event") {
-    "turn_ended" => if !raw && c::text(value,"outcome")!="completed" { note(w,c::text(value,"outcome")+" "+c::text(value,"message")) }
+    "turn_ended" => if !raw {
+      flush_line(w,chat)
+      chat.text_id=""
+      if c::text(value,"outcome")!="completed" { render_note(w,chat,c::text(value,"outcome")+" "+c::text(value,"message")) }
+    }
     "live" => if !raw {
       let live = c::field(value,"live")
       let id = c::text(live,"id")
       match c::text(live,"kind") {
         "start" => {
           if c::text(live,"step")=="text" { chat.text_id=id }
-          if c::text(live,"step")=="tool" { note(w,"• "+c::text(live,"tool")) }
+          if c::text(live,"step")=="tool" { render_note(w,chat,"• "+c::text(live,"tool")) }
         }
-        "delta" => if id==chat.text_id { let _ = os::stdout_write_str(w,c::text(live,"text")) }
-        "end" => if id==chat.text_id { out(w,""); chat.text_id="" }
+        "delta" => if id==chat.text_id {
+          let text = c::text(live,"text")
+          if text!="" {
+            let _ = os::stdout_write_str(w,text)
+            chat.mid_line= !text.ends_with("\n")
+          }
+        }
+        "end" => if id==chat.text_id { flush_line(w,chat); chat.text_id="" }
         _ => ()
       }
     }
-    "approval_required" => note(w,c::text(value,"tool")+" "+c::text(value,"arguments_summary")+"\nAllow? [y] once, [s] session, [N] deny, /cancel")
-    "fault" => note(w,c::text(value,"message"))
-    "tools_lost" => if !raw { note(w,c::text(value,"why")) }
+    "approval_required" => render_note(w,chat,c::text(value,"tool")+" "+c::text(value,"arguments_summary")+"\nAllow? [y] once, [s] session, [N] deny, /cancel")
+    "fault" => render_note(w,chat,c::text(value,"message"))
+    "tools_lost" => if !raw { render_note(w,chat,c::text(value,"why")) }
     _ => ()
   }
 }

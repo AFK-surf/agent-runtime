@@ -27,7 +27,7 @@ fn parse(argv : Array[String],cmd : String) -> Result[json::Json,String] {
       "--json" => "json"
       "--no-daemon" => "no_daemon"
       "--no-agents-md" => "no_agents_md"
-      _ => return Err("unknown option; see mar --help")
+      _ => return Err("unknown option: "+arg+"; see mar --help")
     }
     if c::includes(["inline","continue","json","no_daemon","no_agents_md"],key) {
       options=c::put(options,key,c::flag(true))
@@ -54,7 +54,7 @@ fn connect(w : World,s : Scope,root : String,cmd : String,args : json::Json) -> 
   let client = if c::enabled(args,"no_daemon") { shell::DaemonClient::local(w,root,s)? }
   else if cmd=="daemon" && c::text(args,"action")!="start" { shell::DaemonClient::connect_control(w,root)? }
   else { shell::DaemonClient::connect(w,root,true)? }
-  let renderer = Renderer::{raw:c::enabled(args,"json"),text_id:""}
+  let renderer = Renderer::{raw:c::enabled(args,"json"),text_id:"",mid_line:false}
   let chat = shell::ShellClient::new(client,root,args,fn(value : json::Json) -> Unit { render(w,renderer,value) })
   let result = run_client(w,chat,cmd)
   client.close(w)

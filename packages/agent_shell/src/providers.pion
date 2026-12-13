@@ -62,6 +62,38 @@ fn provider_env(env : (String) -> String,name : String,p : json::Json) -> String
   if value=="" && name=="kimi" { env("KIMI_API_KEY") } else { value }
 }
 
+fn ascii_lower(s : String) -> String {
+  let bytes = s.to_bytes()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    if b>=65 && b<=90 { bytes[i]=(b+32).to_byte() }
+  }
+  bytes.to_string()
+}
+
+fn merge_headers(base : json::Json,extra : json::Json) -> Result[json::Json,String] {
+  if base.as_obj().is_none() || extra.as_obj().is_none() { return Err("invalid headers") }
+  let entries : Array[(String,String,json::Json)] = []
+  for source in [base,extra] {
+    for key in c::keys(source) {
+      let lower = ascii_lower(key)
+      let v = c::field(source,key)
+      let mut replaced = false
+      for i in 0..<entries.length() {
+        if entries[i].0==lower {
+          entries[i]=(lower,key,v)
+          replaced=true
+          break
+        }
+      }
+      if !replaced { entries.push((lower,key,v)) }
+    }
+  }
+  let mut merged = c::obj()
+  for entry in entries { merged=c::put(merged,entry.1,entry.2) }
+  Ok(merged)
+}
+
 pub fn provider(w : World,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
   provider_in(w,process_env(w),config,name,model,auth)
 }
@@ -83,8 +115,7 @@ fn provider_in(w : World,env : (String) -> String,config : json::Json,name : Str
   }
   let base_headers = defaults.get("headers").unwrap_or(c::obj())
   let extra_headers = overrides.get("headers").unwrap_or(c::obj())
-  if base_headers.as_obj().is_none() || extra_headers.as_obj().is_none() { return Err("invalid headers") }
-  let headers = base_headers.merge_object(extra_headers)?
+  let headers = merge_headers(base_headers,extra_headers)?
   for key in c::keys(headers) {
     if headers.get_str(key).is_none() || c::text(headers,key).contains("sk-ant-oat") { return Err("invalid header") }
   }

@@ -355,3 +355,33 @@ fn image_case(w : World,f : Fixture) -> Result[Unit,String] {
 }
 
 test "standalone_file_read_preserves_image_with_partial_capability_override" (w : World) { standalone_case(w,image_case) }
+
+test "standalone_unknown_option_reports_flag_name" {
+  match parse(["mar","--bogus-flag"],"chat") {
+    Err(msg) => if msg!="unknown option: --bogus-flag; see mar --help" { panic("unexpected error: "+msg) }
+    Ok(_) => panic("accepted unknown option")
+  }
+}
+
+fn boundary_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let opts = local_opts(f.dir)
+  let argv = ["/bin/sh","-c","\"$0\" -p \"check\" --no-daemon --approval auto 2>&1",f.bin]
+  let child = proc::start(w,argv,opts)?
+  let (first,_,_) = take_request(w,f)?
+  let prefix = sse(c::obj([("type",c::str("response.output_text.delta")),("delta",c::str("Checking "))]))
+  respond(w,first,"text/event-stream",prefix+invoke("file.read",c::obj([("path",c::str("AGENTS.md"))]),60L))
+  let (second,_,_) = take_request(w,f)?
+  respond(w,second,"text/event-stream",transcript("openai_responses"))
+  let result = proc::child_communicate(w,child,Bytes::new(0),5000)?
+  let status = proc::child_wait_timeout(w,child,5000)?
+  proc::child_close(w,child)
+  if !(status is Some(code) && code.success()) { return Err("CLI turn failed") }
+  let merged = result.stdout.to_string()
+  let lines = merged.split("\n")
+  if lines.length()<4 || !lines[0].starts_with("Session ") || lines[1]!="Checking " || lines[2]!="• file.read" || lines[3]!="hello" {
+    return Err("interleaved output: "+merged)
+  }
+  stop_daemon(w,f,peer(w,f)?)
+}
+
+test "standalone_prompt_text_and_tool_line_boundaries" (w : World) { standalone_case(w,boundary_case) }

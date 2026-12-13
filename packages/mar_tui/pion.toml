@@ -11,6 +11,7 @@ cellbuf = { workspace = true }
 input = { workspace = true }
 json = { workspace = true }
 markdown = { workspace = true }
-richtext = { workspace = true }
+highlight = { workspace = true }
 widgets = { workspace = true }
 fs = { std = true }
+os = { std = true }

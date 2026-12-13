@@ -1,0 +1,271 @@
+import "json"
+
+pub enum RepairKind {
+  NullForOptional
+  TextAsInt
+  TextAsBool
+  MarkdownAutolinkPath
+  BareStringForArray
+}
+
+pub enum RepairOutcome {
+  Valid
+  Repaired(json::Json, Array[RepairKind])
+  Invalid
+}
+
+enum FieldKind {
+  Str
+  Path
+  Int
+  Bool
+  StrArray
+}
+
+struct FieldSpec {
+  name : String
+  kind : FieldKind
+  required : Bool
+}
+
+fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
+  match tool {
+    "file.read" => Some([
+      FieldSpec::{ name: "path", kind: FieldKind::Path, required: true },
+      FieldSpec::{ name: "offset", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "limit", kind: FieldKind::Int, required: false },
+    ])
+    "file.write" => Some([
+      FieldSpec::{ name: "path", kind: FieldKind::Path, required: true },
+      FieldSpec::{ name: "content", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "create_new", kind: FieldKind::Bool, required: false },
+    ])
+    "file.edit" => Some([
+      FieldSpec::{ name: "path", kind: FieldKind::Path, required: true },
+      FieldSpec::{ name: "old", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "new", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "all", kind: FieldKind::Bool, required: false },
+    ])
+    "file.list" => Some([
+      FieldSpec::{ name: "path", kind: FieldKind::Path, required: false },
+      FieldSpec::{ name: "limit", kind: FieldKind::Int, required: false },
+    ])
+    "file.glob" => Some([
+      FieldSpec::{ name: "pattern", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "path", kind: FieldKind::Path, required: false },
+      FieldSpec::{ name: "limit", kind: FieldKind::Int, required: false },
+    ])
+    "file.grep" => Some([
+      FieldSpec::{ name: "pattern", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "path", kind: FieldKind::Path, required: false },
+      FieldSpec::{ name: "limit", kind: FieldKind::Int, required: false },
+    ])
+    "shell.run" => Some([
+      FieldSpec::{ name: "command", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "cwd", kind: FieldKind::Path, required: false },
+      FieldSpec::{ name: "timeout_ms", kind: FieldKind::Int, required: false },
+    ])
+    "tool.help" => Some([
+      FieldSpec::{ name: "tool", kind: FieldKind::Str, required: true },
+    ])
+    "tool.cancel" => Some([
+      FieldSpec::{ name: "invocation_id", kind: FieldKind::Str, required: true },
+    ])
+    "wait" => Some([
+      FieldSpec::{ name: "seconds", kind: FieldKind::Int, required: true },
+    ])
+    "history.list" => Some([
+      FieldSpec::{ name: "before", kind: FieldKind::Str, required: false },
+      FieldSpec::{ name: "after", kind: FieldKind::Str, required: false },
+      FieldSpec::{ name: "limit", kind: FieldKind::Int, required: false },
+    ])
+    "end" => Some([
+      FieldSpec::{ name: "acknowledge_outstanding", kind: FieldKind::Bool, required: false },
+    ])
+    _ => None
+  }
+}
+
+fn parse_strict_i64(raw : String) -> Option[Int64] {
+  let s = raw.trim()
+  let n = s.length()
+  if n == 0 { return None }
+  let mut idx = 0
+  let mut neg = false
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    idx = 1
+    if n == 1 { return None }
+  }
+  let mut acc = 0L
+  while idx < n {
+    let ch = s.code_unit_at(idx)
+    if ch < 48 || ch > 57 { return None }
+    let d = (ch - 48).to_int64()
+    if neg {
+      if acc < (-9223372036854775807L - 1L + d) / 10L { return None }
+      acc = acc * 10L - d
+    } else {
+      if acc > (9223372036854775807L - d) / 10L { return None }
+      acc = acc * 10L + d
+    }
+    idx += 1
+  }
+  Some(acc)
+}
+
+fn unwrap_markdown_path(raw : String) -> Option[String] {
+  let n = raw.length()
+  if n >= 3 && raw.code_unit_at(0) == 60 && raw.code_unit_at(n - 1) == 62 {
+    let inner = raw.slice(1, n - 1)
+    if inner != "" && !inner.contains("<") && !inner.contains(">") && !inner.contains("\n") && !inner.contains("\r") {
+      return Some(inner)
+    }
+  }
+  if n >= 6 && raw.code_unit_at(0) == 91 && raw.code_unit_at(n - 1) == 41 {
+    let sep = raw.index_of("](")
+    if sep > 1 {
+      let label = raw.slice(1, sep)
+      let target = raw.slice(sep + 2, n - 1)
+      if label != "" && label == target && !target.contains("\n") && !target.contains("\r") {
+        return Some(target)
+      }
+    }
+  }
+  None
+}
+
+fn field_valid(v : json::Json, kind : FieldKind) -> Bool {
+  match kind {
+    Str => v.as_str().is_some()
+    Path => match v.as_str() {
+      Some(s) => unwrap_markdown_path(s).is_none()
+      None => false
+    }
+    Int => v.as_i64().is_some()
+    Bool => v.as_bool().is_some()
+    StrArray => match v.as_array() {
+      Some(items) => {
+        for item in items {
+          if item.as_str().is_none() { return false }
+        }
+        true
+      }
+      None => false
+    }
+  }
+}
+
+fn schema_valid(args : json::Json, specs : Array[FieldSpec]) -> Bool {
+  for spec in specs {
+    match args.get(spec.name) {
+      None => if spec.required { return false }
+      Some(v) => if !field_valid(v, spec.kind) { return false }
+    }
+  }
+  true
+}
+
+fn repair_eq(a : RepairKind, b : RepairKind) -> Bool {
+  match (a, b) {
+    (NullForOptional, NullForOptional) => true
+    (TextAsInt, TextAsInt) => true
+    (TextAsBool, TextAsBool) => true
+    (MarkdownAutolinkPath, MarkdownAutolinkPath) => true
+    (BareStringForArray, BareStringForArray) => true
+    _ => false
+  }
+}
+
+fn record_repair(out : Array[RepairKind], kind : RepairKind) -> Unit {
+  for existing in out {
+    if repair_eq(existing, kind) { return }
+  }
+  out.push(kind)
+}
+
+pub fn repair_builtin_tool_args(tool : String, args : json::Json) -> RepairOutcome {
+  let specs = match builtin_schema(tool) {
+    Some(s) => s
+    None => return RepairOutcome::Valid
+  }
+  if args.as_obj().is_none() { return RepairOutcome::Invalid }
+  if schema_valid(args, specs) { return RepairOutcome::Valid }
+
+  let mut next = args
+  let repairs : Array[RepairKind] = []
+
+  // 1. NullForOptional
+  for spec in specs {
+    if !spec.required {
+      if next.get(spec.name) is Some(v) && v.is_null() {
+        next = remove_keys(next, [spec.name])
+        record_repair(repairs, RepairKind::NullForOptional)
+      }
+    }
+  }
+
+  // 2. TextAsInt
+  for spec in specs {
+    if spec.kind is FieldKind::Int {
+      if next.get(spec.name) is Some(v) {
+        if v.as_str() is Some(s) {
+          if parse_strict_i64(s) is Some(n) {
+            next = put(next, spec.name, num(n))
+            record_repair(repairs, RepairKind::TextAsInt)
+          }
+        }
+      }
+    }
+  }
+
+  // 3. TextAsBool
+  for spec in specs {
+    if spec.kind is FieldKind::Bool {
+      if next.get(spec.name) is Some(v) {
+        if v.as_str() is Some(s) {
+          let t = s.trim()
+          if t == "true" {
+            next = put(next, spec.name, flag(true))
+            record_repair(repairs, RepairKind::TextAsBool)
+          } else if t == "false" {
+            next = put(next, spec.name, flag(false))
+            record_repair(repairs, RepairKind::TextAsBool)
+          }
+        }
+      }
+    }
+  }
+
+  // 4. MarkdownAutolinkPath
+  for spec in specs {
+    if spec.kind is FieldKind::Path {
+      if next.get(spec.name) is Some(v) {
+        if v.as_str() is Some(s) {
+          if unwrap_markdown_path(s) is Some(clean) {
+            next = put(next, spec.name, str(clean))
+            record_repair(repairs, RepairKind::MarkdownAutolinkPath)
+          }
+        }
+      }
+    }
+  }
+
+  // 5. BareStringForArray
+  for spec in specs {
+    if spec.kind is FieldKind::StrArray {
+      if next.get(spec.name) is Some(v) {
+        if v.as_str() is Some(s) && s != "" {
+          next = put(next, spec.name, arr([str(s)]))
+          record_repair(repairs, RepairKind::BareStringForArray)
+        }
+      }
+    }
+  }
+
+  if repairs.length() > 0 && schema_valid(next, specs) {
+    RepairOutcome::Repaired(next, repairs)
+  } else {
+    RepairOutcome::Invalid
+  }
+}

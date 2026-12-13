@@ -127,3 +127,14 @@ test "retained_mcp_catalog_keeps_negotiated_transport_version" {
   let peer = c::field(kept.servers,"mcp.peer.echo")
   require(c::text(peer,"protocolVersion")=="2025-03-26" && c::text(peer,"session_id")=="active","transport state lost during refresh")
 }
+
+test "shell_injects_ai_agent_and_strips_credentials" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-env-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let prot = c::obj([("env_unset",c::arr([c::str("OPENAI_API_KEY")]))])
+  let priv = processes(w,true,[],prot).run("printf '%s|%s' \"$AI_AGENT\" \"${OPENAI_API_KEY:-unset}\"",dir,dir+"/priv.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  require(c::text(priv,"tail")=="mar|unset","private shell sees AI_AGENT=mar and strips credentials")
+  let pub_res = processes(w,false).run("printf '%s' \"$AI_AGENT\"",dir,dir+"/pub.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  require(c::text(pub_res,"tail")=="mar","default shell sees AI_AGENT=mar")
+  let _ = fs::remove_all(w,dir)
+}

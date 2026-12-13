@@ -1,66 +1,437 @@
-import "agent_core" as c
-import "json"
+import "cellbuf"
+import "widgets"
 import "markdown" as md
+import "highlight" as hl
 
-// Convert the shared GFM parser's AST to richtext's literal-run tree.
-// Literal strings avoid mixing UTF-8 byte offsets with UTF-16 source spans.
-fn node(tag : String,children : Array[json::Json],attrs : json::Json = c::obj()) -> json::Json {
-  c::arr([c::str(tag),c::arr(children),attrs])
+struct Span {
+  text : String
+  style : cellbuf::Style
 }
 
-fn inlines(parts : Array[md::Inline],depth : Int) -> Array[json::Json] {
-  let out = []
-  if depth>64 { return [c::str("…")] }
-  for part in parts {
-    out.push(match part {
-      Text(s) | HtmlInline(s) | FootnoteReference(s) | Math(_,s) => c::str(s)
-      Code(s) => node("code",[],c::obj([("content",c::str(s))]))
-      SoftBreak | HardBreak => node("br",[])
-      Strong(xs) => node("b",inlines(xs,depth+1))
-      Emphasis(xs) => node("i",inlines(xs,depth+1))
-      Strikethrough(xs) => node("s",inlines(xs,depth+1))
-      Link(url,_,xs) => node("a",inlines(xs,depth+1),c::obj([("href",c::str(url))]))
-      Image(_,_,xs) => node("i",inlines(xs,depth+1))
-    })
-  }
+struct StyledLine {
+  spans : Array[Span]
+  bg : Int
+}
+
+fn span(text : String, style : cellbuf::Style) -> Span {
+  Span::{ text, style }
+}
+
+fn styled_line(spans : Array[Span], bg : Int = -1) -> StyledLine {
+  StyledLine::{ spans, bg }
+}
+
+fn StyledLine::plain_text(self : StyledLine) -> String {
+  let mut out = ""
+  for s in self.spans { out += s.text }
   out
 }
 
-fn table_row(cells : Array[md::TableCell],tag : String) -> json::Json {
-  let row = []
-  for cell in cells { row.push(node(tag,inlines(cell.inlines,0))) }
-  node("tr",row)
+fn StyledLine::draw(self : StyledLine, screen : cellbuf::ScreenBuf, area : cellbuf::Rect, row : Int) -> Unit {
+  if row < 0 || row >= area.h { return }
+  let y = area.y + row
+  if self.bg >= 0 {
+    screen.fill(cellbuf::Rect::new(area.x, y, area.w, 1), cell_style(-1, self.bg, 0))
+  }
+  let mut x = area.x
+  let end = area.x + area.w
+  for s in self.spans {
+    if x >= end { break }
+    let bg = if s.style.bg >= 0 { s.style.bg } else { self.bg }
+    let st = cellbuf::Style::{ fg: s.style.fg, bg, attrs: s.style.attrs, link_id: s.style.link_id }
+    x = screen.draw(x, y, end, s.text, st)
+  }
 }
 
-fn blocks(items : Array[md::Block],depth : Int) -> Array[json::Json] {
-  let out = []
-  if depth>32 { return [node("p",[c::str("…")])] }
-  for block in items {
-    out.push(match block {
-      Paragraph(xs) => node("p",inlines(xs,0))
-      Heading(n,xs) => node("h",inlines(xs,0),c::obj([("depth",c::num(n.to_int64()))]))
-      BlockQuote(xs) | FootnoteDefinition(_,xs) => node("quote",blocks(xs,depth+1))
-      CodeBlock(_,lang,code) => node("pre",[],c::obj([("lang",c::str(lang)),("code",c::str(code))]))
-      List(start,_,entries) => {
-        let children = []
-        for item in entries {
-          let attrs = match item.checked { Some(b) => c::obj([("checked",c::flag(b))]); None => c::obj() }
-          children.push(node("li",blocks(item.blocks,depth+1),attrs))
+fn token_color(kind : hl::TokenKind, theme : Theme) -> Int {
+  match kind {
+    Comment => theme.syn_comment
+    Keyword | Tag | Attribute => theme.syn_keyword
+    Function => theme.syn_function
+    Variable | Property | Plain => theme.syn_variable
+    String => theme.syn_string
+    Number | Constant => theme.syn_number
+    Type | Namespace => theme.syn_type
+    Operator => theme.syn_operator
+    Punctuation => theme.syn_punctuation
+    DiffAdd => theme.teal
+    DiffDel => theme.red
+    DiffHeader => theme.cyan
+  }
+}
+
+fn init_wrap_line(first : Bool, first_prefix : Array[Span], cont_prefix : Array[Span]) -> (Array[Span], Int) {
+  let cur : Array[Span] = []
+  let mut col = 0
+  let pfx = if first { first_prefix } else { cont_prefix }
+  for p in pfx {
+    cur.push(p)
+    col += widgets::columns(p.text)
+  }
+  (cur, col)
+}
+
+// Wrap a list of styled spans to `width` terminal columns, preserving per-span styles.
+fn wrap_spans(spans : Array[Span], width : Int, bg : Int, first_prefix : Array[Span], cont_prefix : Array[Span]) -> Array[StyledLine] {
+  let max_w = width.max(1)
+  let out : Array[StyledLine] = []
+  let (init_cur, init_col) = init_wrap_line(true, first_prefix, cont_prefix)
+  let mut cur = init_cur
+  let mut col = init_col
+
+  for seg in spans {
+    if seg.text == "\n" {
+      out.push(styled_line(cur, bg))
+      let (nc, nl) = init_wrap_line(false, first_prefix, cont_prefix)
+      cur = nc
+      col = nl
+      continue
+    }
+    let parts = seg.text.split("\n")
+    for pi in 0..parts.length() {
+      if pi > 0 {
+        out.push(styled_line(cur, bg))
+        let (nc, nl) = init_wrap_line(false, first_prefix, cont_prefix)
+        cur = nc
+        col = nl
+      }
+      let mut rem = parts[pi]
+      while rem.length() > 0 {
+        let avail = (max_w - col).max(0)
+        if avail == 0 {
+          out.push(styled_line(cur, bg))
+          let (nc, nl) = init_wrap_line(false, first_prefix, cont_prefix)
+          cur = nc
+          col = nl
+          continue
         }
-        node("list",children,c::obj([("ordered",c::flag(start.is_some())),("start",c::num(start.unwrap_or(1L)))]))
+        let rw = widgets::columns(rem)
+        if rw <= avail {
+          cur.push(span(rem, seg.style))
+          col += rw
+          rem = ""
+        } else {
+          let ranges = widgets::wrap(rem, avail)
+          if ranges.length() == 0 { break }
+          let (a, b) = ranges[0]
+          let chunk = widgets::slice(rem, a, b)
+          if chunk.length() == 0 {
+            if col > 0 {
+              out.push(styled_line(cur, bg))
+              let (nc, nl) = init_wrap_line(false, first_prefix, cont_prefix)
+              cur = nc
+              col = nl
+              continue
+            }
+            break
+          }
+          cur.push(span(chunk, seg.style))
+          col += widgets::columns(chunk)
+          let mut next_start = b
+          if next_start < rem.length() && rem.code_unit_at(next_start) == 32 {
+            next_start += 1
+          }
+          rem = widgets::slice(rem, next_start, rem.length())
+          if rem.length() > 0 {
+            out.push(styled_line(cur, bg))
+            let (nc, nl) = init_wrap_line(false, first_prefix, cont_prefix)
+            cur = nc
+            col = nl
+          }
+        }
       }
-      Table(_,header,rows) => {
-        let children = [table_row(header,"th")]
-        for row in rows { children.push(table_row(row,"td")) }
-        node("table",children)
+    }
+  }
+  out.push(styled_line(cur, bg))
+  out
+}
+
+fn split_code_lines(code : String) -> Array[String] {
+  let clean = if code.ends_with("\n") { code.slice(0, code.length() - 1) } else { code }
+  if clean == "" { return [] }
+  clean.split("\n")
+}
+
+// Render fenced code with 9-color syntax highlighting,
+// full-width SURFACE background, no fences, no language tag, no border.
+fn highlight_code_lines(code : String, lang_name : String, width : Int, theme : Theme) -> Array[StyledLine] {
+  let raw_lines = split_code_lines(code)
+  let out : Array[StyledLine] = []
+  let lang_opt = hl::resolve_language(lang_name.trim())
+  let mut state = hl::LineState::initial()
+  for raw in raw_lines {
+    let line_spans : Array[Span] = []
+    match lang_opt {
+      Some(lang) => {
+        let (toks, next) = hl::highlight_line(lang, state, raw)
+        state = next
+        let mut pos = 0
+        for tok in toks {
+          if tok.start > pos && tok.start <= raw.length() {
+            line_spans.push(span(raw.slice(pos, tok.start), cell_style(theme.syn_variable, theme.surface, 0)))
+          }
+          if tok.end > tok.start && tok.end <= raw.length() {
+            let fg = token_color(tok.kind, theme)
+            let attrs = if tok.kind is hl::TokenKind::Comment { cellbuf::attr_italic } else { 0 }
+            line_spans.push(span(raw.slice(tok.start, tok.end), cell_style(fg, theme.surface, attrs)))
+            pos = tok.end
+          }
+        }
+        if pos < raw.length() {
+          line_spans.push(span(raw.slice(pos, raw.length()), cell_style(theme.syn_variable, theme.surface, 0)))
+        }
       }
-      ThematicBreak => node("hr",[])
-      HtmlBlock(html) => node("p",[c::str(html)])
-    })
+      None => {
+        if raw.length() > 0 {
+          line_spans.push(span(raw, cell_style(theme.syn_variable, theme.surface, 0)))
+        }
+      }
+    }
+    if line_spans.length() == 0 {
+      out.push(styled_line([], theme.surface))
+    } else {
+      let pad = [span(" ", cell_style(theme.syn_variable, theme.surface, 0))]
+      let wrapped = wrap_spans(line_spans, width, theme.surface, pad, pad)
+      for wl in wrapped { out.push(wl) }
+    }
   }
   out
 }
 
-fn markdown_tree(text : String) -> json::Json {
-  c::arr(blocks(md::parse_document(text,md::Options::gfm()).blocks,0))
+fn collect_inlines(parts : Array[md::Inline], base_fg : Int, base_attrs : Int, theme : Theme, out : Array[Span], depth : Int) -> Unit {
+  if depth > 64 {
+    out.push(span("…", cell_style(base_fg, -1, base_attrs)))
+    return
+  }
+  for part in parts {
+    match part {
+      Text(s) | HtmlInline(s) | FootnoteReference(s) | Math(_, s) => {
+        if s != "" { out.push(span(s, cell_style(base_fg, -1, base_attrs))) }
+      }
+      Code(s) => {
+        // Spec §7: inline code is CYAN + bold, backticks hidden, NO background.
+        out.push(span(s, cell_style(theme.cyan, -1, cellbuf::attr_bold)))
+      }
+      SoftBreak => out.push(span(" ", cell_style(base_fg, -1, base_attrs)))
+      HardBreak => out.push(span("\n", cell_style(base_fg, -1, base_attrs)))
+      Strong(xs) => collect_inlines(xs, base_fg, base_attrs | cellbuf::attr_bold, theme, out, depth + 1)
+      Emphasis(xs) => collect_inlines(xs, base_fg, base_attrs | cellbuf::attr_italic, theme, out, depth + 1)
+      Strikethrough(xs) => {
+        let sub : Array[Span] = []
+        collect_inlines(xs, theme.muted, base_attrs, theme, sub, depth + 1)
+        for s in sub { out.push(span(widgets::strike(s.text), s.style)) }
+      }
+      Link(url, _, xs) => {
+        let label_spans : Array[Span] = []
+        collect_inlines(xs, theme.cyan, base_attrs | cellbuf::attr_underline, theme, label_spans, depth + 1)
+        let mut label_text = ""
+        for ls in label_spans {
+          out.push(ls)
+          label_text += ls.text
+        }
+        if url != "" && url != label_text {
+          out.push(span(" (" + url + ")", cell_style(theme.muted, -1, 0)))
+        }
+      }
+      Image(_, _, xs) => collect_inlines(xs, theme.muted, base_attrs | cellbuf::attr_italic, theme, out, depth + 1)
+    }
+  }
+}
+
+fn plain_inlines(parts : Array[md::Inline]) -> String {
+  let mut s = ""
+  for part in parts {
+    s += match part {
+      Text(t) | Code(t) | HtmlInline(t) | FootnoteReference(t) | Math(_, t) => t
+      SoftBreak | HardBreak => " "
+      Strong(xs) | Emphasis(xs) | Strikethrough(xs) | Link(_, _, xs) | Image(_, _, xs) => plain_inlines(xs)
+    }
+  }
+  s
+}
+
+fn heading_style(level : Int, theme : Theme) -> (Int, Int) {
+  match level {
+    1 => (theme.text, cellbuf::attr_bold)
+    2 => (theme.purple_bright, cellbuf::attr_bold)
+    3 => (theme.purple, cellbuf::attr_bold)
+    4 => (theme.teal, cellbuf::attr_bold | cellbuf::attr_italic)
+    5 => (theme.gold, cellbuf::attr_bold)
+    _ => (theme.cyan, cellbuf::attr_bold)
+  }
+}
+
+fn render_table(header : Array[md::TableCell], rows : Array[Array[md::TableCell]], width : Int, theme : Theme, out : Array[StyledLine]) -> Unit {
+  let ncols = header.length()
+  if ncols == 0 { return }
+  let col_w : Array[Int] = []
+  for c in header { col_w.push(widgets::columns(plain_inlines(c.inlines)).max(3)) }
+  for r in rows {
+    for i in 0..r.length().min(ncols) {
+      let w = widgets::columns(plain_inlines(r[i].inlines))
+      if w > col_w[i] { col_w[i] = w }
+    }
+  }
+  // Shrink columns proportionally if table exceeds width.
+  let sep_total = (ncols - 1) * 3
+  let mut total = sep_total
+  for w in col_w { total += w }
+  if total > width && width > sep_total + ncols {
+    let budget = width - sep_total
+    let per = (budget / ncols).max(3)
+    for i in 0..ncols {
+      if col_w[i] > per { col_w[i] = per }
+    }
+  }
+  let hdr_spans : Array[Span] = []
+  let rule_spans : Array[Span] = []
+  for i in 0..ncols {
+    if i > 0 {
+      hdr_spans.push(span(" │ ", cell_style(theme.muted, -1, 0)))
+      rule_spans.push(span("─┼─", cell_style(theme.muted, -1, 0)))
+    }
+    let txt = widgets::truncate(plain_inlines(header[i].inlines), col_w[i])
+    let pad = widgets::repeat(" ", (col_w[i] - widgets::columns(txt)).max(0))
+    hdr_spans.push(span(txt + pad, cell_style(theme.text, -1, cellbuf::attr_bold)))
+    rule_spans.push(span(widgets::repeat("─", col_w[i]), cell_style(theme.muted, -1, 0)))
+  }
+  out.push(styled_line(hdr_spans))
+  out.push(styled_line(rule_spans))
+  for r in rows {
+    let r_spans : Array[Span] = []
+    for i in 0..ncols {
+      if i > 0 { r_spans.push(span(" │ ", cell_style(theme.muted, -1, 0))) }
+      let raw = if i < r.length() { plain_inlines(r[i].inlines) } else { "" }
+      let txt = widgets::truncate(raw, col_w[i])
+      let pad = widgets::repeat(" ", (col_w[i] - widgets::columns(txt)).max(0))
+      r_spans.push(span(txt + pad, cell_style(theme.text, -1, 0)))
+    }
+    out.push(styled_line(r_spans))
+  }
+}
+
+fn render_blocks(items : Array[md::Block], width : Int, theme : Theme, out : Array[StyledLine], depth : Int) -> Unit {
+  if depth > 32 {
+    out.push(styled_line([span("…", cell_style(theme.muted, -1, 0))]))
+    return
+  }
+  for idx in 0..items.length() {
+    if idx > 0 { out.push(styled_line([])) }
+    match items[idx] {
+      Paragraph(xs) => {
+        let spans : Array[Span] = []
+        collect_inlines(xs, theme.text, 0, theme, spans, 0)
+        for line in wrap_spans(spans, width, -1, [], []) { out.push(line) }
+      }
+      Heading(level, xs) => {
+        // Spec §7: '#' markers are hidden at every heading level.
+        let (fg, attrs) = heading_style(level, theme)
+        let spans : Array[Span] = []
+        collect_inlines(xs, fg, attrs, theme, spans, 0)
+        for line in wrap_spans(spans, width, -1, [], []) { out.push(line) }
+      }
+      BlockQuote(xs) | FootnoteDefinition(_, xs) => {
+        let inner : Array[StyledLine] = []
+        render_blocks(xs, (width - 2).max(1), theme, inner, depth + 1)
+        let bar = span("│ ", cell_style(theme.muted, -1, cellbuf::attr_dim))
+        for line in inner {
+          let prefixed = [bar]
+          for s in line.spans { prefixed.push(s) }
+          out.push(styled_line(prefixed, line.bg))
+        }
+      }
+      CodeBlock(_, lang, code) => {
+        for line in highlight_code_lines(code, lang, width, theme) { out.push(line) }
+      }
+      List(start, _, entries) => {
+        let mut num = start.unwrap_or(1L)
+        for ei in 0..entries.length() {
+          let item = entries[ei]
+          let marker = match item.checked {
+            Some(true) => span("✓ ", cell_style(theme.teal, -1, 0))
+            Some(false) => span("○ ", cell_style(theme.muted, -1, cellbuf::attr_dim))
+            None => if start.is_some() {
+              let m = num.to_string() + ". "
+              num += 1L
+              span(m, cell_style(theme.muted, -1, 0))
+            } else {
+              span("• ", cell_style(theme.muted, -1, 0))
+            }
+          }
+          let mw = widgets::columns(marker.text)
+          let inner : Array[StyledLine] = []
+          render_blocks(item.blocks, (width - mw).max(1), theme, inner, depth + 1)
+          let indent = span(widgets::repeat(" ", mw), cell_style(theme.text, -1, 0))
+          for li in 0..inner.length() {
+            let line = inner[li]
+            let prefixed = [if li == 0 { marker } else { indent }]
+            for s in line.spans { prefixed.push(s) }
+            out.push(styled_line(prefixed, line.bg))
+          }
+        }
+      }
+      Table(_, header, rows) => render_table(header, rows, width, theme, out)
+      ThematicBreak => {
+        // Spec §7: horizontal rule renders as exactly 3× U+2500.
+        out.push(styled_line([span("───", cell_style(theme.muted, -1, 0))]))
+      }
+      HtmlBlock(html) => {
+        let spans = [span(html.trim(), cell_style(theme.muted, -1, 0))]
+        for line in wrap_spans(spans, width, -1, [], []) { out.push(line) }
+      }
+    }
+  }
+}
+
+fn render_markdown(text : String, width : Int, theme : Theme) -> Array[StyledLine] {
+  let doc = md::parse_document(text, md::Options::gfm())
+  let out : Array[StyledLine] = []
+  render_blocks(doc.blocks, width.max(1), theme, out, 0)
+  out
+}
+
+fn strip_diff_prefix(line : String, prefix : String) -> String {
+  if line.starts_with(prefix) { line.slice(prefix.length(), line.length()).trim() } else { line.trim() }
+}
+
+// Render unified diff with DIFF_DELETE_BG (#2D0F19) + RED and
+// DIFF_INSERT_BG (#0A231E) + TEAL. Suppresses redundant "a -> a" headers.
+fn render_diff(diff_text : String, width : Int, theme : Theme) -> Array[StyledLine] {
+  let out : Array[StyledLine] = []
+  if diff_text.trim() == "" { return out }
+  let raw_lines = split_code_lines(diff_text)
+  let mut i = 0
+  while i < raw_lines.length() {
+    let line = raw_lines[i]
+    if line == "\\ No newline at end of file" {
+      i += 1
+      continue
+    }
+    // Collapse redundant --- / +++ header pairs when old == new or write.
+    if line.starts_with("--- ") && i + 1 < raw_lines.length() && raw_lines[i + 1].starts_with("+++ ") {
+      let old_path = strip_diff_prefix(line, "--- ")
+      let new_path = strip_diff_prefix(raw_lines[i + 1], "+++ ")
+      if old_path != new_path && old_path != "write" && old_path != "/dev/null" {
+        let hdr = old_path + " → " + new_path
+        out.push(styled_line([span(" " + widgets::truncate(hdr, (width - 1).max(1)), cell_style(theme.amber, theme.surface, 0))], theme.surface))
+      }
+      i += 2
+      continue
+    }
+    if line.starts_with("@@") {
+      let s = [span(" " + line, cell_style(theme.muted, theme.surface, 0))]
+      for wl in wrap_spans(s, width, theme.surface, [], []) { out.push(wl) }
+    } else if line.starts_with("+") && !line.starts_with("+++") {
+      let s = [span(" " + line, cell_style(theme.teal, theme.diff_insert_bg, 0))]
+      for wl in wrap_spans(s, width, theme.diff_insert_bg, [], []) { out.push(wl) }
+    } else if line.starts_with("-") && !line.starts_with("---") {
+      let s = [span(" " + line, cell_style(theme.red, theme.diff_delete_bg, 0))]
+      for wl in wrap_spans(s, width, theme.diff_delete_bg, [], []) { out.push(wl) }
+    } else {
+      let s = [span(" " + line, cell_style(theme.text_dim, theme.surface, 0))]
+      for wl in wrap_spans(s, width, theme.surface, [], []) { out.push(wl) }
+    }
+    i += 1
+  }
+  out
 }

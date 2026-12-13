@@ -2,94 +2,447 @@ import "agent_core" as c
 import "widgets"
 import "cellbuf"
 
-fn State::overlay(self : State,screen : cellbuf::ScreenBuf) -> Unit {
-  let theme = self.theme
-  let area = cellbuf::Rect::new(0,0,self.width,self.height)
-  let normal = widgets::style(theme.text,theme.panel,0)
-  let accent = widgets::style(theme.accent,theme.panel,1)
-  if self.pending.length()>0 {
-    let request = self.pending[0]
-    let box = widgets::modal(screen,area,theme,"Approval required",76,10)
-    if box.empty() { return }
-    widgets::label(screen,box,0,c::text(request,"tool")+"  ·  "+self.pending.length().to_string()+" pending",accent)
-    let summary = c::text(request,"arguments_summary")
-    let lines = widgets::wrap(summary,box.w)
-    let room = (box.h-2).max(0)
-    self.approval_offset=self.approval_offset.min((lines.length()-room).max(0))
-    for i in 0..lines.length().min(room) {
-      let (a,b) = lines[i+self.approval_offset]
-      widgets::label(screen,box,i+1,widgets::slice(summary,a,b),normal)
-    }
-    let more = if lines.length()>room { "   PgUp/Dn scroll" } else { "" }
-    widgets::label(screen,box,box.h-1,"y once   s session   n deny   Esc cancel turn"+more,widgets::style(theme.warning_amber,theme.panel,1))
-    return
+fn draw_rounded_box(screen : cellbuf::ScreenBuf, rect : cellbuf::Rect, border_fg : Int, bg : Int) -> Unit {
+  if rect.w < 2 || rect.h < 2 { return }
+  let bstyle = cell_style(border_fg, bg, 0)
+  screen.fill(rect, cell_style(-1, bg, 0))
+  let horiz = widgets::repeat("─", rect.w - 2)
+  let _ = screen.draw(rect.x, rect.y, rect.right(), "╭" + horiz + "╮", bstyle)
+  for y in (rect.y + 1)..(rect.bottom() - 1) {
+    let _ = screen.draw(rect.x, y, rect.x + 1, "│", bstyle)
+    let _ = screen.draw(rect.right() - 1, y, rect.right(), "│", bstyle)
   }
-  match self.panel {
-    "Sessions" => {
-      let box = widgets::modal(screen,area,theme,"Sessions · Enter resume · Esc close",88,16)
-      if box.empty() { return }
-      let total = self.sessions.length()
-      if total==0 {
-        widgets::label(screen,box,0,if self.sessions_loaded { "No sessions yet" } else { "Loading sessions…" },normal)
-        return
-      }
-      self.list.offset=widgets::clamp(self.list.offset,(self.selected-box.h+1).max(0),self.selected)
-      let (start,end) = self.list.visible(total,box.h)
-      let options = []
-      for i in start..end {
-        let row = self.sessions[i]
-        let title = c::text(row,"title").replace("\n"," ")
-        options.push((if c::enabled(row,"running") { "* " } else { "  " })+c::text(row,"model")+"  "+
-          (if title=="" { c::text(row,"id") } else { title }))
-      }
-      widgets::picker(screen,box,theme,options,self.selected-start)
-    }
-    "Model" => {
-      let box = widgets::modal(screen,area,theme,"Model",56,6)
-      if box.empty() { return }
-      widgets::label(screen,box,0,"Current · "+self.model,normal)
-      self.model_input.draw(screen,cellbuf::Rect::new(box.x,box.y+1,box.w,1),theme)
-      widgets::label(screen,box,box.h-1,"Enter switch   Esc close",accent)
-    }
-    "Help" => {
-      let box = widgets::modal(screen,area,theme,"mar · Esc close",72,12)
-      let help = ["/new   /sessions   /resume <id>   /model [name]","/approval ask|auto|read_only   /compact   /cancel   /quit","",
-        "Enter send or steer   Ctrl+J newline   Alt+Enter toggle paste","Ctrl+Z undo   Ctrl+Y redo   Ctrl+E external editor",
-        "@ file   / command   Ctrl+P sessions   Tab details","PgUp/PgDn scroll   Esc close or cancel turn",
-        "Alt+M mouse   Alt+Z suspend   Ctrl+C disconnect"]
-      for i in 0..help.length() { widgets::label(screen,box,i,help[i],normal) }
-    }
-    "Opening" => widgets::toast(screen,area,theme,"Opening session…",false)
-    "Editor" => widgets::toast(screen,area,theme,"Editing draft…",false)
-    _ => {
-      let choices = self.composer.matches()
-      let h = choices.length().min(self.height-5)
-      if h<=0 { return }
-      let options = []
-      for option in choices { options.push(option.label) }
-      let box = cellbuf::Rect::new(0,self.height-4-h,self.width,h)
-      screen.fill(box,normal)
-      widgets::picker(screen,box,theme,options,self.composer.selected)
+  let _ = screen.draw(rect.x, rect.bottom() - 1, rect.right(), "╰" + horiz + "╯", bstyle)
+}
+
+fn State::draw_top_bar(self : State, screen : cellbuf::ScreenBuf, x : Int, y : Int, w : Int) -> Unit {
+  let t = self.theme
+  // Right side: context chip ("8.5K / 128K") with 5-stop gradient, or concise status.
+  let (right_text, right_fg) = if self.context_limit > 0L && self.context_used > 0L {
+    let pct = (self.context_used.to_double() * 100.0) / self.context_limit.to_double()
+    let chip = fmt_context_tokens(self.context_used) + " / " + fmt_context_tokens(self.context_limit)
+    (chip, context_color(t, pct))
+  } else if self.busy {
+    ("running", t.teal)
+  } else if self.session != "" {
+    ("ready", t.muted)
+  } else {
+    ("connecting", t.muted)
+  }
+  let right_w = widgets::columns(right_text)
+  let left_budget = (w - right_w - 2).max(0)
+
+  // Left side: abbreviated cwd + " │ " + "⎇ <branch>"
+  let mut cx = x
+  let branch_text = if self.git_branch != "" { "⎇ " + self.git_branch } else { "" }
+  let branch_w = if branch_text != "" { 3 + widgets::columns(branch_text) } else { 0 }
+  let path_budget = if branch_w > 0 && left_budget > branch_w + 4 {
+    left_budget - branch_w
+  } else {
+    left_budget
+  }
+  let path_str = if self.cwd != "" {
+    abbreviate_path(self.cwd, self.home, path_budget)
+  } else {
+    widgets::truncate("mar", path_budget)
+  }
+  if path_str != "" {
+    cx = screen.draw(cx, y, x + left_budget, path_str, cell_style(t.muted, t.base, 0))
+  }
+  if branch_text != "" && cx + 3 < x + left_budget {
+    cx = screen.draw(cx, y, x + left_budget, " │ ", cell_style(t.subtle, t.base, 0))
+    let _ = screen.draw(cx, y, x + left_budget, branch_text, cell_style(t.muted, t.base, 0))
+  }
+  if right_w <= w {
+    let _ = screen.draw(x + w - right_w, y, x + w, right_text, cell_style(right_fg, t.base, 0))
+  }
+}
+
+fn State::draw_turn_status(self : State, screen : cellbuf::ScreenBuf, x : Int, y : Int, w : Int) -> Unit {
+  let t = self.theme
+  let now = clock_monotonic_us() / 1000L
+  let turn_ms = if self.turn_started_ms > 0L { (now - self.turn_started_ms).max(0L) } else { 0L }
+  let phase_ms = if self.phase_started_ms > 0L { (now - self.phase_started_ms).max(0L) } else { turn_ms }
+
+  let ph = if self.phase != "" { self.phase } else { "Thinking…" }
+  let icon_fg = if ph == "Running…" {
+    t.teal
+  } else if ph.starts_with("Retrying") {
+    t.gold
+  } else if ph == "Cancelling…" {
+    t.red
+  } else {
+    t.text_dim
+  }
+  let phase_dur = format_duration(phase_ms)
+  let mut cx = x
+  cx = screen.draw(cx, y, x + w, spinner_glyph(self.spinner_frame), cell_style(icon_fg, t.base, 0))
+  cx = screen.draw(cx, y, x + w, " " + ph + " ", cell_style(t.text_dim, t.base, 0))
+  cx = screen.draw(cx, y, x + w, phase_dur, cell_style(t.muted, t.base, 0))
+
+  // Right side: turn timer + tokens + [stop], degrading gracefully on narrow widths.
+  let turn_dur = format_duration(turn_ms)
+  let tok_str = if self.turn_tokens > 0L { " ⇣" + format_turn_tokens(self.turn_tokens) } else { "" }
+  let stop_str = " [stop]"
+  let candidates = [
+    turn_dur + tok_str + stop_str,
+    turn_dur + stop_str,
+    "[stop]",
+  ]
+  for cand in candidates {
+    let cw = widgets::columns(cand)
+    if cx + 2 + cw <= x + w {
+      let _ = screen.draw(x + w - cw, y, x + w, cand, cell_style(t.muted, t.base, 0))
+      break
     }
   }
 }
 
-fn State::draw(self : State,screen : cellbuf::ScreenBuf) -> Unit {
+fn State::draw_prompt(self : State, screen : cellbuf::ScreenBuf) -> Unit {
+  let t = self.theme
+  let box = self.prompt_rect()
+  if box.w < 8 || box.h < 3 { return }
+  let focused = self.focused && self.panel == ""
+  let border_fg = if focused { t.highlight_high } else { t.highlight_med }
+  draw_rounded_box(screen, box, border_fg, t.base)
+
+  // Top border right-aligned session title: " {title} ", leaving 2 '─' before '╮'.
+  // Budget = box.w - 6; skip when budget < 6 (spec §3).
+  let title_budget = box.w - 6
+  let title_src = if self.session_title != "" { self.session_title } else { self.session }
+  if title_budget >= 6 && title_src != "" {
+    let clipped = widgets::truncate(title_src, title_budget - 2)
+    let label = " " + clipped + " "
+    let lw = widgets::columns(label)
+    let tx = box.right() - 3 - lw
+    if tx >= box.x + 2 {
+      let _ = screen.draw(tx, box.y, box.right() - 3, label, cell_style(chrome_caption_color(t, focused), t.base, 0))
+    }
+  }
+
+  // Content row: chrome_pad_left = 2 from border cell -> 1 blank cell then "❯ " (2 cols, NO bold).
+  let (disp, cursor_byte) = self.composer.display()
+  let mut pfx_fg = if disp.starts_with("!") { t.gold } else if focused { t.purple_bright } else { t.subtle }
+  if !focused { pfx_fg = blend_rgb(t.base, pfx_fg, 0.66) }
+  let content_y = box.y + 1
+  let _ = screen.draw(box.x + 2, content_y, box.x + 4, "❯ ", cell_style(pfx_fg, t.base, 0))
+
+  let text_x = box.x + 4
+  let text_end = box.right() - 2
+  let text_w = (text_end - text_x).max(1)
+
+  if disp == "" {
+    let ph_fg = if focused { t.muted } else { blend_rgb(t.base, t.muted, 0.66) }
+    let _ = screen.draw(text_x, content_y, text_end, widgets::truncate("Type a message…", text_w), cell_style(ph_fg, t.base, 0))
+  } else {
+    let clamped = cursor_byte.max(0).min(disp.length())
+    let mut line_start = clamped
+    while line_start > 0 && disp.code_unit_at(line_start - 1) != 10 { line_start -= 1 }
+    let mut line_end = clamped
+    while line_end < disp.length() && disp.code_unit_at(line_end) != 10 { line_end += 1 }
+    let line = disp.slice(line_start, line_end)
+    let base_fg = if focused { t.text } else { blend_rgb(t.base, t.text, 0.66) }
+
+    // Highlight registered /command token at start of prompt in PURPLE (spec §3).
+    let mut cmd_len = 0
+    if line_start == 0 && line.starts_with("/") {
+      let mut sp = 0
+      while sp < line.length() {
+        let ch = line.code_unit_at(sp)
+        if ch == 32 || (ch >= 9 && ch <= 13) { break }
+        sp += 1
+      }
+      let token = line.slice(0, sp)
+      if c::includes(commands(), token) || self.completing == "/" {
+        cmd_len = sp
+      }
+    }
+    if cmd_len > 0 {
+      let cmd_fg = if focused { t.purple } else { blend_rgb(t.base, t.purple, 0.66) }
+      let nx = screen.draw(text_x, content_y, text_end, line.slice(0, cmd_len), cell_style(cmd_fg, t.base, 0))
+      if cmd_len < line.length() && nx < text_end {
+        let _ = screen.draw(nx, content_y, text_end, line.slice(cmd_len, line.length()), cell_style(base_fg, t.base, 0))
+      }
+    } else {
+      let _ = screen.draw(text_x, content_y, text_end, line, cell_style(base_fg, t.base, 0))
+    }
+  }
+
+  // Bottom border right-aligned model caption: " {model} " landing 2 cells before '╯'.
+  if self.model != "" {
+    let cap_fg = chrome_caption_color(t, focused)
+    let total_budget = (box.w - 6).max(0)
+    if total_budget >= 4 {
+      let model_txt = widgets::truncate(self.model, total_budget - 2)
+      let label = " " + model_txt + " "
+      let total_w = widgets::columns(label)
+      let ix = box.right() - 3 - total_w
+      if ix >= box.x + 2 {
+        let _ = screen.draw(ix, box.bottom() - 1, box.right() - 3, label, cell_style(cap_fg, t.base, 0))
+      }
+    }
+  }
+}
+
+fn State::draw_dropdown(self : State, screen : cellbuf::ScreenBuf) -> Unit {
+  let choices = self.composer.matches()
+  if choices.length() == 0 { return }
+  let t = self.theme
+  let box = self.prompt_rect()
+  let max_rows = (box.y - 5).max(0).min(6)
+  if max_rows <= 0 { return }
+  let visible = choices.length().min(max_rows)
+  let total_h = visible + 2
+  let top_y = box.y - total_h
+  if top_y < 3 { return }
+
+  let rule = widgets::repeat("─", box.w)
+  let rule_style = cell_style(t.elevated, t.base, 0)
+  // Top rule with right-aligned match count 1 cell in from right corner.
+  let _ = screen.draw(box.x, top_y, box.right(), rule, rule_style)
+  let count_str = " " + choices.length().to_string() + " "
+  let cw = widgets::columns(count_str)
+  if cw + 2 <= box.w {
+    let _ = screen.draw(box.right() - 1 - cw, top_y, box.right() - 1, count_str, cell_style(t.muted, t.base, 0))
+  }
+
+  // Compute aligned label column (<= 60% width, hard cap 40).
+  let mut label_w = 0
+  for i in 0..visible {
+    let lw = widgets::columns(choices[i].label)
+    if lw > label_w { label_w = lw }
+  }
+  let cap = ((box.w * 6) / 10).min(40).max(8)
+  if label_w > cap { label_w = cap }
+
+  let query = match self.composer.completion_query() {
+    Some((p, q, _)) => p + q
+    None => ""
+  }
+  let scroll_start = if self.composer.selected >= visible { self.composer.selected - visible + 1 } else { 0 }
+
+  for i in 0..visible {
+    let idx = scroll_start + i
+    if idx >= choices.length() { break }
+    let item = choices[idx]
+    let sel = idx == self.composer.selected
+    let row_y = top_y + 1 + i
+    let row_bg = if sel { t.highlight_med } else { t.elevated }
+    screen.fill(cellbuf::Rect::new(box.x, row_y, box.w, 1), cell_style(-1, row_bg, 0))
+    let gutter = if sel { "❯ " } else { "  " }
+    let gutter_attrs = if sel { cellbuf::attr_bold } else { 0 }
+    let mut cx = screen.draw(box.x + 1, row_y, box.right(), gutter, cell_style(t.text, row_bg, gutter_attrs))
+
+    let clipped_label = widgets::truncate(item.label, label_w)
+    if sel {
+      // Selected row: label is bold TEXT on HIGHLIGHT_MED, NOT purple (spec §3).
+      let _ = screen.draw(cx, row_y, cx + label_w, clipped_label, cell_style(t.text, row_bg, cellbuf::attr_bold))
+    } else if query != "" && clipped_label.starts_with(query) {
+      let nx = screen.draw(cx, row_y, cx + label_w, query, cell_style(t.purple_bright, row_bg, 0))
+      let _ = screen.draw(nx, row_y, cx + label_w, clipped_label.slice(query.length(), clipped_label.length()), cell_style(t.text, row_bg, 0))
+    } else {
+      let _ = screen.draw(cx, row_y, cx + label_w, clipped_label, cell_style(t.text, row_bg, 0))
+    }
+    cx = box.x + 1 + 2 + label_w + 2
+    let desc = command_description(item.label)
+    if desc != "" && cx < box.right() - 1 {
+      let _ = screen.draw(cx, row_y, box.right() - 1, widgets::truncate(desc, box.right() - 1 - cx), cell_style(t.muted, row_bg, 0))
+    }
+  }
+  // Bottom rule.
+  let _ = screen.draw(box.x, top_y + 1 + visible, box.right(), rule, rule_style)
+}
+
+fn draw_rounded_modal(
+  screen : cellbuf::ScreenBuf,
+  area : cellbuf::Rect,
+  theme : Theme,
+  title : String,
+  max_w : Int,
+  max_h : Int,
+) -> cellbuf::Rect {
+  let w = max_w.min(area.w - 2)
+  let h = max_h.min(area.h - 2)
+  if w < 12 || h < 5 { return cellbuf::Rect::new(0, 0, 0, 0) }
+  let outer = cellbuf::Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
+  draw_rounded_box(screen, outer, theme.subtle, theme.surface)
+  if title != "" && w > 6 {
+    let label = " " + widgets::truncate(title, w - 6) + " "
+    let _ = screen.draw(outer.x + 2, outer.y, outer.right() - 2, label, cell_style(theme.text, theme.surface, cellbuf::attr_bold))
+  }
+  cellbuf::Rect::new(outer.x + 2, outer.y + 1, w - 4, h - 2)
+}
+
+fn State::overlay(self : State, screen : cellbuf::ScreenBuf) -> Unit {
+  let t = self.theme
+  let wtheme = widgets::Theme::{ ..t.to_widgets_theme(), panel: t.surface }
+  let area = cellbuf::Rect::new(0, 0, self.width, self.height)
+  let normal = cell_style(t.text, t.surface, 0)
+  let accent = cell_style(wtheme.accent, t.surface, cellbuf::attr_bold)
+  match self.panel {
+    "Sessions" => {
+      let box = draw_rounded_modal(screen, area, t, "Sessions · Enter resume · Esc close", 88, 16)
+      if box.empty() { return }
+      let total = self.sessions.length()
+      if total == 0 {
+        widgets::label(screen, box, 0, if self.sessions_loaded { "No sessions yet" } else { "Loading sessions…" }, normal)
+        return
+      }
+      self.list.offset = widgets::clamp(self.list.offset, (self.selected - box.h + 1).max(0), self.selected)
+      let (start, end) = self.list.visible(total, box.h)
+      let options = []
+      for i in start..end {
+        let row = self.sessions[i]
+        let title = c::text(row, "title").replace("\n", " ")
+        options.push((if c::enabled(row, "running") { "* " } else { "  " }) + c::text(row, "model") + "  " +
+          (if title == "" { c::text(row, "id") } else { title }))
+      }
+      widgets::picker(screen, box, wtheme, options, self.selected - start)
+    }
+    "Model" => {
+      let box = draw_rounded_modal(screen, area, t, "Model", 56, 6)
+      if box.empty() { return }
+      widgets::label(screen, box, 0, "Current · " + self.model, normal)
+      self.model_input.draw(screen, cellbuf::Rect::new(box.x, box.y + 1, box.w, 1), wtheme)
+      widgets::label(screen, box, box.h - 1, "Enter switch   Esc close", accent)
+    }
+    "Login" => {
+      let gold_bold = cell_style(t.gold, t.surface, cellbuf::attr_bold)
+      let muted_st = cell_style(t.muted, t.surface, 0)
+      let err_st = cell_style(t.red, t.surface, 0)
+      if self.login_stage == "device" {
+        let box = draw_rounded_modal(screen, area, t, "Sign in · " + self.login_provider, 72, 9)
+        if box.empty() { return }
+        widgets::label(screen, box, 0, "Open " + self.login_url, normal)
+        let cy = box.y + 2
+        if cy < box.bottom() {
+          let nx = screen.draw(box.x, cy, box.right(), "Code: ", normal)
+          let _ = screen.draw(nx, cy, box.right(), self.login_code, gold_bold)
+        }
+        if self.login_error != "" && box.h >= 5 {
+          widgets::label(screen, box, 4, self.login_error, err_st)
+        }
+        widgets::label(screen, box, box.h - 1, "Waiting for authorization…  Esc cancel", muted_st)
+      } else if self.login_stage == "codex" {
+        let box = draw_rounded_modal(screen, area, t, "Sign in · codex", 84, 12)
+        if box.empty() { return }
+        let url_text = "Open " + self.login_url
+        let lines = widgets::wrap(url_text, box.w)
+        let url_lines = lines.length().min(3)
+        for i in 0..url_lines {
+          let (s, e) = lines[i]
+          widgets::label(screen, box, i, url_text.slice(s, e), normal)
+        }
+        let hint = if self.login_loopback {
+          "Listening on localhost:1455 · or paste callback URL:"
+        } else {
+          "Paste callback URL or code:"
+        }
+        if url_lines + 1 < box.h - 1 {
+          widgets::label(screen, box, url_lines + 1, hint, muted_st)
+        }
+        if url_lines + 2 < box.h - 1 {
+          self.login_input.draw(screen, cellbuf::Rect::new(box.x, box.y + url_lines + 2, box.w, 1), wtheme)
+        }
+        if self.login_error != "" && url_lines + 4 < box.h - 1 {
+          widgets::label(screen, box, url_lines + 4, self.login_error, err_st)
+        }
+        let footer = if self.login_has_codex_cli {
+          "Enter submit   i import ~/.codex/auth.json   Esc cancel"
+        } else {
+          "Enter submit   Esc cancel"
+        }
+        widgets::label(screen, box, box.h - 1, footer, accent)
+      } else {
+        let box = draw_rounded_modal(screen, area, t, "Sign in · Enter select · Esc close", 66, 10)
+        if box.empty() { return }
+        if self.login_stage == "loading" || self.login_stage == "starting" {
+          let msg = if self.login_stage == "starting" {
+            "Starting " + self.login_provider + " sign-in…"
+          } else {
+            "Loading providers…"
+          }
+          widgets::label(screen, box, 0, msg, muted_st)
+        } else {
+          for i in 0..self.login_providers.length() {
+            if i >= box.h - 2 { break }
+            let row = self.login_providers[i]
+            let sel = i == self.login_selected
+            let row_bg = if sel { t.highlight_med } else { t.surface }
+            let row_y = box.y + i
+            screen.fill(cellbuf::Rect::new(box.x, row_y, box.w, 1), cell_style(t.text, row_bg, 0))
+            let gutter = if sel { "❯ " } else { "  " }
+            let title = c::text(row, "label") + " (" + c::text(row, "id") + ")"
+            let signed = c::enabled(row, "signed_in")
+            let badge = if signed { "● signed in" } else { "○ not signed in" }
+            let badge_w = widgets::columns(badge)
+            let badge_fg = if signed { t.teal } else { t.muted }
+            let title_budget = (box.w - badge_w - 4).max(4)
+            let title_st = cell_style(t.text, row_bg, if sel { cellbuf::attr_bold } else { 0 })
+            let _ = screen.draw(box.x, row_y, box.x + 2 + title_budget, gutter + widgets::truncate(title, title_budget), title_st)
+            if box.w > badge_w + 2 {
+              let _ = screen.draw(box.right() - badge_w, row_y, box.right(), badge, cell_style(badge_fg, row_bg, 0))
+            }
+          }
+        }
+        if self.login_error != "" && box.h >= 2 {
+          widgets::label(screen, box, box.h - 2, self.login_error, err_st)
+        }
+        widgets::label(screen, box, box.h - 1, "↑/↓ choose   Enter sign in   Esc close", accent)
+      }
+    }
+    "Opening" => widgets::toast(screen, area, wtheme, "Opening session…", false)
+    _ => self.draw_dropdown(screen)
+  }
+}
+
+fn State::draw(self : State, screen : cellbuf::ScreenBuf) -> Unit {
   let width = screen.cols
   let height = screen.rows
-  let theme = self.theme
-  let muted = widgets::style(theme.muted,-1,0)
-  if width<4 || height<6 { let _ = screen.draw(0,0,width,"Resize terminal",muted); return }
-  let status = if self.busy { "running" } else if self.session!="" { "ready" } else { "connecting" }
-  widgets::status_bar(screen,cellbuf::Rect::new(0,0,width,1),theme,"mar  ·  "+status+"  ·  "+self.model,self.session)
-  let history = cellbuf::Rect::new(1,1,width-2,height-5)
-  if self.log.entries.length()==0 && self.log.stream_id=="" {
-    widgets::label(screen,history,history.h-1,"Type a message, @ for files or / for commands",muted)
+  let t = self.theme
+  // Fill entire viewport with BASE canvas to eliminate terminal black mismatch.
+  screen.fill(cellbuf::Rect::new(0, 0, width, height), cell_style(t.text, t.base, 0))
+  if width < 12 || height < 8 {
+    let _ = screen.draw(0, 0, width, "Resize terminal", cell_style(t.muted, t.base, 0))
+    return
   }
-  self.log.draw(screen,history,self.expanded,theme)
-  self.composer.draw(screen,self.area(),theme,false)
-  let hint = if self.busy { "Enter steer   Esc cancel" } else { "Enter send   Ctrl+J newline" }
-  let footer = (if self.notice!="" { self.notice+"   ·   " } else { "" })+hint+"   Tab details   /help   Ctrl+C quit"
-  if self.panel!="Opening" && self.panel!="Editor" { let _ = screen.draw(1,height-1,width,footer,muted) }
+
+  let inner_x = 2
+  let inner_w = width - 4
+
+  // Row 0: blank (outer_vpad = 1)
+  // Row 1: sticky top status bar
+  self.draw_top_bar(screen, inner_x, 1, inner_w)
+
+  // Prompt box sits directly above row height-1 (outer_vpad = 1), with no persistent shortcut footer.
+  let prompt_box = self.prompt_rect()
+  let mut bottom_limit = prompt_box.y
+
+  if self.busy {
+    // 1 blank gap row between turn-status and prompt box, and 1 blank row above turn-status.
+    let status_y = prompt_box.y - 2
+    if status_y >= 3 {
+      self.draw_turn_status(screen, inner_x, status_y, inner_w)
+      bottom_limit = (status_y - 1).max(3)
+    }
+  } else if self.notice != "" && self.panel != "Opening" {
+    // Show non-empty idle notice cleanly in the turn-status slot with 1 blank row above and below.
+    let status_y = prompt_box.y - 2
+    if status_y >= 3 {
+      let _ = screen.draw(inner_x, status_y, inner_x + inner_w, widgets::truncate(self.notice, inner_w), cell_style(t.muted, t.base, 0))
+      bottom_limit = (status_y - 1).max(3)
+    }
+  }
+
+  // Row 2: blank breathing row between sticky top bar (row 1) and history (row 3..bottom_limit).
+  let hist_h = (bottom_limit - 3).max(0)
+  let history = cellbuf::Rect::new(inner_x, 3, inner_w, hist_h)
+  if !history.empty() {
+    self.log.draw(screen, history, self.expanded, t)
+  }
+
+  // Rounded 4-side prompt box
+  self.draw_prompt(screen)
+
   self.overlay(screen)
 }

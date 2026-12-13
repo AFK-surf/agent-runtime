@@ -46,7 +46,7 @@ pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegi
   if resume==(log.seq==0L) { log.close(); return Err("session identity mismatch") }
   let runner = Runner::{ports:ports,log:log,root:root,artifacts:c::text(params,"tmp_dir",root+"/"+id+"/artifacts"),
     registry:registry,catalog_revision:0L,cold_catalog_due:None,summary_range:None,execution:execution,options:if cold { c::remove_keys(params,["execution"]) } else { params },compact:"",background:false,seq:0L,recovered:json::Json::Null,
-    due:None,closing:false,shutdown_at:None,live:[],block_id:"",block_kind:"",step_execution:json::Json::Null,active_usage:c::obj(),approvals:c::obj(),grants:c::obj(),waiting:c::obj(),cancelling:c::obj()}
+    due:None,closing:false,shutdown_at:None,live:[],block_id:"",block_kind:"",step_execution:json::Json::Null,active_usage:c::obj(),waiting:c::obj(),cancelling:c::obj(),quiesce:c::quiesce_init(None)}
   if resume {
     match cold_recovery(runner) {
       Ok(recovered) => runner.recovered=recovered
@@ -70,7 +70,6 @@ pub fn open_session(ports : Ports,params : json::Json,registry : tools::ToolRegi
 pub fn Runner::status(self : Runner) -> json::Json {
   let mut status = c::status(self.log.state,self.recovered,self.seq)
   if c::enabled(self.options,"standalone") {
-    status=c::put(status,"approval_policy",c::str(c::text(self.options,"approval_policy","ask")))
     status=c::put(status,"no_agents_md",c::flag(c::enabled(self.options,"no_agents_md")))
     let mut counts = c::obj()
     for tool in c::keys(self.registry.servers) {
@@ -79,10 +78,7 @@ pub fn Runner::status(self : Runner) -> json::Json {
     }
     status=c::put(status,"mcp_tool_counts",counts)
   }
-  if c::keys(self.approvals).length()==0 { return status }
-  let pending : Array[json::Json] = []
-  for id in c::keys(self.approvals) { pending.push(approval_info(self,find_pending(self.log.state,id))) }
-  c::put(status,"pending_approvals",c::arr(pending))
+  status
 }
 
 fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,String] {
@@ -129,6 +125,7 @@ fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,St
   r.log.commit(events)?
   if !steer {
     r.active_usage=c::obj()
+    r.quiesce=c::quiesce_init(None)
     if compact { r.compact=c::text(params,"strategy","compaction") }
   }
   let ack = c::obj([("accepted",c::flag(true))])
@@ -136,7 +133,6 @@ fn begin(r : Runner,params : json::Json,method : String) -> Result[json::Json,St
 }
 
 pub fn Runner::retune(self : Runner,params : json::Json,registry : tools::ToolRegistry) -> Result[json::Json,String] {
-  if c::keys(self.approvals).length()>0 { return Err("resolve pending approvals before retuning") }
   let options = self.options.merge_object(params)?
   let execution = c::field(params,"execution")
   let config = if options.get("context").is_none() && options.get("context_cap").is_none() { self.log.state.context_config } else { context_config(options) }
@@ -152,9 +148,6 @@ pub fn Runner::retune(self : Runner,params : json::Json,registry : tools::ToolRe
   let update = c::obj([("selection",selection),("system_prompt",c::str(c::text(options,"system_prompt",self.log.state.system_prompt))),
     ("context_config",config),("reason",c::str(reason)),("updated_at_ms",c::num(self.ports.clock.now()))])
   self.log.commit([c::SessionEvent::ConfigUpdated(update)])?
-  if c::text(self.options,"approval_policy")!=c::text(options,"approval_policy") || !registry.policy.eq(self.registry.policy) || !c::field(options,"mcp_servers").eq(c::field(self.options,"mcp_servers")) {
-    self.grants=c::obj()
-  }
   self.execution=execution
   self.options=options
   self.registry=registry
@@ -166,7 +159,6 @@ pub fn Runner::rpc(self : Runner,req : c::Request) -> Result[json::Json,String] 
   let s = self.log.state
   match req.method {
     "status" => Ok(self.status())
-    "approve_tool" => approve(self,params)
     "prompt" => begin(self,params,req.method)
     "steer" => begin(self,params,req.method)
     "compact" => begin(self,params,req.method)

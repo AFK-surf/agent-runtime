@@ -1,0 +1,82 @@
+pub enum StopKind {
+  Interrupted
+  Yielded
+}
+
+pub enum ToolRecordState {
+  Recorded
+  Unrecorded
+}
+
+pub enum ToolContinuation {
+  KeepRecorded
+  MayHavePartlyRun
+}
+
+pub enum ResumeNotice {
+  NoNotice
+  InterruptedNotice
+}
+
+pub let UNFINISHED_TOOL_MESSAGE : String = "Execution interrupted while this tool was running, so it may have partly run. Check its effects before running it again."
+pub let RESUME_NOTICE_TEXT : String = "Resuming from unexpected session interruption."
+
+pub fn tool_continuation(recorded : ToolRecordState) -> ToolContinuation {
+  match recorded {
+    Recorded => ToolContinuation::KeepRecorded
+    Unrecorded => ToolContinuation::MayHavePartlyRun
+  }
+}
+
+pub fn resume_notice(stop : StopKind, already_told : Bool) -> ResumeNotice {
+  if already_told { return ResumeNotice::NoNotice }
+  match stop {
+    Interrupted => ResumeNotice::InterruptedNotice
+    Yielded => ResumeNotice::NoNotice
+  }
+}
+
+pub struct QuiesceState {
+  pub stop_at_ms : Option[Int64]
+  pub sent_first : Bool
+}
+
+pub enum StepBoundaryKind {
+  ConversationRequest
+  Compaction
+  Other
+}
+
+pub enum QuiesceDecision {
+  Proceed
+  Yield
+}
+
+pub fn quiesce_init(stop_at_ms : Option[Int64] = None) -> QuiesceState {
+  QuiesceState::{ stop_at_ms: stop_at_ms, sent_first: false }
+}
+
+pub fn quiesce_step(
+  state : QuiesceState,
+  now_ms : Int64,
+  stop_requested : Bool,
+  kind : StepBoundaryKind,
+) -> (QuiesceState, QuiesceDecision) {
+  match kind {
+    Compaction | Other => (state, QuiesceDecision::Proceed)
+    ConversationRequest => {
+      if !state.sent_first {
+        return (QuiesceState::{ stop_at_ms: state.stop_at_ms, sent_first: true }, QuiesceDecision::Proceed)
+      }
+      let past_deadline = match state.stop_at_ms {
+        Some(at) => now_ms >= at
+        None => false
+      }
+      if stop_requested || past_deadline {
+        (state, QuiesceDecision::Yield)
+      } else {
+        (state, QuiesceDecision::Proceed)
+      }
+    }
+  }
+}

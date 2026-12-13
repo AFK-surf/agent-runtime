@@ -72,12 +72,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          key: pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
           restore-keys: |
-            pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-
+            pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
             pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
 
-      - name: Run locked workspace, desktop host and CLI checks
+      - name: Run locked workspace and CLI checks
         run: bash scripts/check.sh
 
       - name: Save pinned Pion toolchain
@@ -99,7 +99,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          key: pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
 
       - name: Warn if job exceeded 60s budget
         if: always()
@@ -174,12 +174,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          key: pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
           restore-keys: |
-            pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-
+            pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
             pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-
 
-      - name: Run locked workspace, desktop host and CLI checks
+      - name: Run locked workspace and CLI checks
         run: bash scripts/check.sh
 
       - name: Save pinned Pion toolchain
@@ -201,7 +201,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          key: pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
 
       - name: Warn if job exceeded 60s budget
         if: always()

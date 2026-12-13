@@ -46,6 +46,7 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     let file = fs::create_new(w,log)?
     fs::close(w,file)?
     let base = if private_env { private_options(protection) } else { proc::spawn_options() }
+    if base.env_set.get("AI_AGENT").is_none() { base.env_set.set("AI_AGENT","mar") }
     let opts = proc::SpawnOptions::{..base,cwd:cwd,new_process_group:true,kill_group_on_reap:true,
       stdout:if private_env { proc::Stdio::Pipe } else { proc::Stdio::Append(log) },
       stderr:if private_env { proc::Stdio::Null } else { proc::Stdio::Append(log) },stdin:proc::Stdio::Null}

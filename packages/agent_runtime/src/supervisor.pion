@@ -139,7 +139,7 @@ fn cancel_discovery(w : World,active : Map[String,m::Cancellation]) -> Unit {
 fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mail,active : Map[String,m::Cancellation]) -> Result[Unit,String] {
   match mail {
     Host(line) => {
-      let req = match c::parse_request(line,c::enabled(r.options,"standalone") || c::text(r.options,"approval_policy")=="ask") {
+      let req = match c::parse_request(line,c::enabled(r.options,"standalone")) {
         Ok(req) => req
         Err(e) => { r.ports.send(c::response(c::field(c::decode(line).unwrap_or(c::obj()),"id"),Err(e))); return Ok(()) }
       }

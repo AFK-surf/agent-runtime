@@ -9,11 +9,10 @@ struct State {
   stopped : AtomicInt
   inbox : Channel[Notice]
   requests : Channel[Request]
-  inline : Bool
-  mut mouse : Bool
+  mut focused : Bool
   mut width : Int
   mut height : Int
-  mut theme : widgets::Theme
+  theme : Theme
   composer : widgets::Composer
   mut scanning : Bool
   mut files : Array[widgets::Completion]
@@ -24,277 +23,531 @@ struct State {
   list : widgets::VirtualList
   mut selected : Int
   model_input : widgets::TextInput
+  mut login_stage : String
+  mut login_providers : Array[json::Json]
+  mut login_selected : Int
+  mut login_provider : String
+  mut login_url : String
+  mut login_code : String
+  mut login_loopback : Bool
+  mut login_has_codex_cli : Bool
+  mut login_error : String
+  login_input : widgets::TextInput
   mut session : String
+  mut session_title : String
   mut model : String
+  mut cwd : String
+  mut home : String
+  mut git_branch : String
   mut busy : Bool
-  mut approval_offset : Int
-  mut pending : Array[json::Json]
+  mut turn_started_ms : Int64
+  mut phase_started_ms : Int64
+  mut phase : String
+  mut turn_tokens : Int64
+  mut context_used : Int64
+  mut context_limit : Int64
+  mut spinner_frame : Int
   mut notice : String
   mut failure : String
   mut expanded : Bool
   mut log : Transcript
 }
 
-fn State::new(inline : Bool) -> State {
-  // The editor can suspend the UI while the worker must keep reading.
-  State::{stopped:AtomicInt::new(0),inbox:Channel::new(0),requests:Channel::new(0),inline,mouse:!inline,width:80,height:24,
-    theme:widgets::Theme::dark(),composer:widgets::Composer::new(),files:[],scanning:false,completing:"",panel:"",
-    sessions_loaded:false,sessions:[],list:widgets::VirtualList::new(),selected:0,model_input:widgets::TextInput::new("New model name",false),
-    session:"",model:"",busy:false,approval_offset:0,pending:[],notice:"Connecting…",failure:"",expanded:false,log:Transcript::new()}
+fn State::new() -> State {
+  State::{
+    stopped: AtomicInt::new(0),
+    inbox: Channel::new(0),
+    requests: Channel::new(0),
+    focused: true,
+    width: 80,
+    height: 24,
+    theme: Theme::dark(),
+    composer: widgets::Composer::new(),
+    files: [],
+    scanning: false,
+    completing: "",
+    panel: "",
+    sessions_loaded: false,
+    sessions: [],
+    list: widgets::VirtualList::new(),
+    selected: 0,
+    model_input: widgets::TextInput::new("New model name", false),
+    login_stage: "",
+    login_providers: [],
+    login_selected: 0,
+    login_provider: "",
+    login_url: "",
+    login_code: "",
+    login_loopback: false,
+    login_has_codex_cli: false,
+    login_error: "",
+    login_input: widgets::TextInput::new("Paste callback URL or code", false),
+    session: "",
+    session_title: "",
+    model: "",
+    cwd: "",
+    home: "",
+    git_branch: "",
+    busy: false,
+    turn_started_ms: 0L,
+    phase_started_ms: 0L,
+    phase: "",
+    turn_tokens: 0L,
+    context_used: 0L,
+    context_limit: 0L,
+    spinner_frame: 0,
+    notice: "Connecting…",
+    failure: "",
+    expanded: false,
+    log: Transcript::new(),
+  }
 }
 
-fn State::send(self : State,req : Request) -> Unit {
-  if req is Open(_) { self.panel="Opening" }
+fn State::send(self : State, req : Request) -> Unit {
+  if req is Open(_) { self.panel = "Opening" }
   let _ = self.requests.send(req)
 }
 
-fn State::event(self : State,v : json::Json) -> Unit {
-  if c::text(v,"session_id")!=self.session { return }
-  match c::text(v,"event") {
-    "turn_started" => { self.busy=true; self.notice="" }
+fn State::set_phase(self : State, phase : String) -> Unit {
+  if self.phase != phase {
+    self.phase = phase
+    self.phase_started_ms = clock_monotonic_us() / 1000L
+  }
+}
+
+fn State::event(self : State, v : json::Json) -> Unit {
+  if c::text(v, "session_id") != self.session { return }
+  let now = clock_monotonic_us() / 1000L
+  match c::text(v, "event") {
+    "turn_started" => {
+      self.busy = true
+      self.notice = ""
+      self.turn_started_ms = now
+      self.phase_started_ms = now
+      self.phase = "Thinking…"
+      self.turn_tokens = 0L
+      self.spinner_frame = 0
+    }
     "turn_ended" => {
-      self.busy=false
-      self.log.stream_id=""
-      self.pending=[]
-      self.notice=(c::text(v,"outcome")+" "+c::text(v,"message")).trim()
+      self.busy = false
+      self.phase = ""
+      self.log.stream_id = ""
+      self.log.thinking_id = ""
+      self.notice = terminal_safe_line((c::text(v, "outcome") + " " + c::text(v, "message")).trim())
+    }
+    "usage" => {
+      let u = c::field(v, "usage")
+      let out_tok = c::count(u, "output_tokens")
+      if out_tok > 0L { self.turn_tokens += out_tok }
+      let ctx = c::count(u, "context_tokens", c::count(u, "input_tokens"))
+      if ctx > 0L { self.context_used = ctx }
+      let win = c::count(u, "context_window")
+      if win > 0L { self.context_limit = win }
     }
     "fault" => {
-      if c::enabled(v,"fatal") { self.busy=false; self.pending=[]; self.log.stream_id="" }
-      self.notice=c::text(v,"message")
+      if c::enabled(v, "fatal") {
+        self.busy = false
+        self.phase = ""
+        self.log.stream_id = ""
+        self.log.thinking_id = ""
+      }
+      self.notice = terminal_safe_line(c::text(v, "message"))
     }
-    "tools_lost" => self.notice=c::text(v,"why")
-    "live" => self.log.live(c::field(v,"live"))
-    "approval_required" => {
-      for a in self.pending { if c::text(a,"approval_id")==c::text(v,"approval_id") { return } }
-      if self.pending.length()==0 { self.approval_offset=0 }
-      self.pending.push(v)
-    }
-    "approval_resolved" => {
-      let keep = []
-      for a in self.pending { if c::text(a,"approval_id")!=c::text(v,"approval_id") { keep.push(a) } }
-      self.pending=keep
-      self.approval_offset=0
+    "tools_lost" => self.notice = terminal_safe_line(c::text(v, "why"))
+    "live" => {
+      let live = c::field(v, "live")
+      if c::text(live, "kind") == "start" {
+        match c::text(live, "step") {
+          "thinking" => self.set_phase("Thinking…")
+          "text" => self.set_phase("Responding…")
+          "tool" => self.set_phase("Running…")
+          _ => ()
+        }
+      }
+      self.log.live(live)
     }
     _ => ()
   }
 }
 
-fn State::receive(self : State,n : Notice,out : Array[app::Cmd]) -> Unit {
+fn first_title_line(text : String) -> String {
+  let clean = terminal_safe(text).trim()
+  let mut end = 0
+  while end < clean.length() && clean.code_unit_at(end) != 10 && clean.code_unit_at(end) != 13 {
+    end += 1
+  }
+  terminal_safe_line(clean.slice(0, end).trim())
+}
+
+fn State::receive(self : State, n : Notice, out : Array[app::Cmd]) -> Unit {
   match n {
-    Opened(id,model,busy) => {
-      if self.session!="" {
+    Opened(id, model, busy) => {
+      if self.session != "" {
         self.composer.reset()
-        self.completing=""
-        self.files=[]
-        self.scanning=false
+        self.completing = ""
+        self.files = []
+        self.scanning = false
       }
-      self.session=id
-      self.model=model
-      self.busy=busy
-      self.pending=[]
-      self.notice=""
-      self.panel=""
-      self.log=Transcript::new()
+      self.session = id
+      self.session_title = ""
+      self.model = model
+      self.busy = busy
+      let now = clock_monotonic_us() / 1000L
+      self.turn_started_ms = if busy { now } else { 0L }
+      self.phase_started_ms = if busy { now } else { 0L }
+      self.phase = if busy { "Running…" } else { "" }
+      self.turn_tokens = 0L
+      self.context_used = 0L
+      self.context_limit = 0L
+      self.notice = ""
+      self.panel = ""
+      self.log = Transcript::new()
+    }
+    Meta(cwd, home, branch, title) => {
+      self.cwd = terminal_safe_line(cwd)
+      self.home = terminal_safe_line(home)
+      self.git_branch = terminal_safe_line(branch)
+      if title != "" && self.session_title == "" { self.session_title = terminal_safe_line(title) }
+    }
+    Context(used, limit) => {
+      if used > 0L { self.context_used = used }
+      if limit > 0L { self.context_limit = limit }
     }
     Event(raw) => self.event(c::decode(raw).unwrap_or(c::obj()))
     History(raw) => {
-      let line = self.log.history(c::decode(raw).unwrap_or(c::obj()))
-      if self.inline && line!="" { out.push(app::Cmd::PrintLine(line)) }
+      let row = c::decode(raw).unwrap_or(c::obj())
+      if self.session_title == "" && c::text(row, "type") == "InputAppended" {
+        let prompt = c::text(c::field(row, "input"), "content")
+        self.session_title = first_title_line(prompt)
+      }
+      let _ = self.log.history(row)
     }
-    Listed(raw) => if self.panel=="Sessions" {
-      self.sessions_loaded=true
-      self.sessions=c::decode(raw).unwrap_or(c::arr([])).as_array().unwrap_or([])
-      self.selected=0
-      self.list.offset=0
+    Listed(raw) => if self.panel == "Sessions" {
+      self.sessions_loaded = true
+      self.sessions = c::decode(raw).unwrap_or(c::arr([])).as_array().unwrap_or([])
+      self.selected = 0
+      self.list.offset = 0
     }
-    Files(session,names) => if session==self.session {
-      self.scanning=false
-      self.files=[]
-      for name in names { self.files.push(widgets::Completion::{label:name,insert:"@"+name}) }
-      if self.completing=="@" { self.composer.completions(self.files) }
+    Files(session, names) => if session == self.session {
+      self.scanning = false
+      self.files = []
+      for name in names { self.files.push(widgets::Completion::{ label: name, insert: "@" + name }) }
+      if self.completing == "@" { self.composer.completions(self.files) }
     }
-    Model(name) => self.model=name
-    Info(text) => self.notice=text
-    Error(panel,text) => {
-      self.notice=text
-      if self.panel==panel { self.panel="" }
+    Model(name) => self.model = terminal_safe_line(name)
+    Info(text) => self.notice = terminal_safe_line(text)
+    Error(panel, text) => {
+      self.notice = terminal_safe_line(text)
+      if self.panel == panel { self.panel = "" }
     }
-    Disconnected(text) => { self.failure=text; out.push(app::Cmd::Quit) }
-    Editor(program,path) => out.push(app::Cmd::OpenEditor(editor_argv(program,path)))
-    Draft(text) => { self.panel=""; self.composer.replace(text); self.complete() }
+    LoginProviders(raw, has_codex_cli) => if self.panel == "Login" {
+      self.login_providers = c::decode(raw).unwrap_or(c::arr([])).as_array().unwrap_or([])
+      self.login_selected = 0
+      self.login_has_codex_cli = has_codex_cli
+      self.login_stage = "select"
+      self.login_error = ""
+    }
+    LoginDevice(provider, url, code) => if self.panel == "Login" {
+      self.login_provider = provider
+      self.login_url = url
+      self.login_code = code
+      self.login_stage = "device"
+      self.login_error = ""
+    }
+    LoginCodex(url, loopback, has_codex_cli) => if self.panel == "Login" {
+      self.login_provider = "codex"
+      self.login_url = url
+      self.login_loopback = loopback
+      self.login_has_codex_cli = has_codex_cli
+      self.login_input.text = ""
+      self.login_stage = "codex"
+      self.login_error = ""
+    }
+    LoginSucceeded(provider, model) => {
+      if self.panel == "Login" { self.panel = ""; self.login_stage = "" }
+      if model != "" { self.model = terminal_safe_line(model) }
+      self.notice = terminal_safe_line("Signed in · " + provider)
+    }
+    LoginFailed(text) => {
+      let clean = terminal_safe_line(text)
+      if self.panel == "Login" {
+        self.login_error = clean
+        if self.login_stage == "starting" { self.login_stage = "select" }
+      } else {
+        self.notice = clean
+      }
+    }
+    Disconnected(text) => { self.failure = terminal_safe_line(text); out.push(app::Cmd::Quit) }
   }
 }
 
 fn commands() -> Array[String] {
-  ["/new","/sessions","/resume","/model","/approval","/compact","/cancel","/help","/quit"]
+  ["/login", "/new", "/sessions", "/model", "/compact", "/quit"]
+}
+
+fn command_description(cmd : String) -> String {
+  match cmd {
+    "/login" => "Sign in to a subscription provider"
+    "/new" => "Start a new session"
+    "/sessions" => "Browse and resume sessions"
+    "/model" => "Switch active model"
+    "/compact" => "Compact conversation context"
+    "/quit" => "Disconnect from session"
+    _ => ""
+  }
 }
 
 fn State::complete(self : State) -> Unit {
   let prefix = match self.composer.completion_query() {
-    Some(("/",query,_)) if query.contains("/") => ""
-    Some((p,_,_)) => p
+    Some(("/", query, _)) if query.contains("/") => ""
+    Some((p, _, _)) => p
     None => ""
   }
-  if self.completing==prefix {
-    self.composer.selected=widgets::clamp(self.composer.selected,0,(self.composer.matches().length()-1).max(0))
+  if self.completing == prefix {
+    self.composer.selected = widgets::clamp(self.composer.selected, 0, (self.composer.matches().length() - 1).max(0))
     return
   }
-  self.completing=prefix
-  if prefix=="@" {
+  self.completing = prefix
+  if prefix == "@" {
     self.composer.completions(self.files)
-    if !self.scanning { self.scanning=true; self.send(Request::Files) }
+    if !self.scanning { self.scanning = true; self.send(Request::Files) }
   } else {
     let options = []
-    if prefix=="/" { for cmd in commands() { options.push(widgets::Completion::{label:cmd,insert:cmd}) } }
+    if prefix == "/" { for cmd in commands() { options.push(widgets::Completion::{ label: cmd, insert: cmd }) } }
     self.composer.completions(options)
   }
 }
 
 fn State::sessions_panel(self : State) -> Unit {
-  self.panel="Sessions"
-  self.sessions=[]
-  self.sessions_loaded=false
+  self.panel = "Sessions"
+  self.sessions = []
+  self.sessions_loaded = false
   self.send(Request::Sessions)
 }
 
-fn State::submit(self : State,line : String,out : Array[app::Cmd]) -> Unit {
-  self.notice=""
+fn State::login_panel(self : State, provider : String) -> Unit {
+  self.panel = "Login"
+  self.login_error = ""
+  self.login_url = ""
+  self.login_code = ""
+  self.login_input.text = ""
+  if provider != "" {
+    self.login_provider = provider
+    self.login_stage = "starting"
+    self.send(Request::LoginStart(provider))
+  } else {
+    self.login_providers = []
+    self.login_selected = 0
+    self.login_stage = "loading"
+    self.send(Request::LoginList)
+  }
+}
+
+fn State::submit(self : State, line : String, out : Array[app::Cmd]) -> Unit {
+  self.notice = ""
   let text = line.trim()
   let mut end = 0
-  while end<text.length() {
+  while end < text.length() {
     let ch = text.code_unit_at(end)
-    if ch==32 || (ch>=9 && ch<=13) { break }
-    end+=1
+    if ch == 32 || (ch >= 9 && ch <= 13) { break }
+    end += 1
   }
-  let head = text.slice(0,end)
-  let arg = text.slice(head.length(),text.length()).trim()
+  let head = text.slice(0, end)
+  let arg = text.slice(head.length(), text.length()).trim()
   match head {
+    "/login" => self.login_panel(arg)
     "/quit" => out.push(app::Cmd::Quit)
-    "/help" => self.panel="Help"
     "/new" => self.send(Request::Open(""))
     "/sessions" => self.sessions_panel()
-    "/resume" => if arg=="" { self.sessions_panel() } else { self.send(Request::Open(arg)) }
-    "/model" => if arg=="" { self.panel="Model"; self.model_input.text="" } else { self.send(Request::Model(arg)) }
-    "/approval" => self.send(Request::Policy(arg))
-    "/compact" => self.send(Request::Compact)
-    "/cancel" => self.send(Request::Cancel)
+    "/model" => if arg == "" { self.panel = "Model"; self.model_input.text = "" } else { self.send(Request::Model(arg)) }
+    "/compact" => {
+      self.set_phase("Compacting…")
+      self.send(Request::Compact)
+    }
     _ => {
-      if head.starts_with("/") && !head.slice(1,head.length()).contains("/") { self.notice="Unknown command · /help"; self.composer.replace(line); return }
+      if head.starts_with("/") && !head.slice(1, head.length()).contains("/") {
+        self.notice = "Unknown command: " + head
+        self.composer.replace(line)
+        return
+      }
       // ShellClient checks current status at dispatch time, including a turn
       // that started after this keypress.
       let message = if head.starts_with("//") {
         let slash = line.index_of("/")
-        line.slice(0,slash)+line.slice(slash+1,line.length())
+        line.slice(0, slash) + line.slice(slash + 1, line.length())
       } else { line }
+      if self.session_title == "" { self.session_title = first_title_line(message) }
       self.send(Request::Submit(message))
-      self.log.scroll=0
+      self.log.scroll = 0
     }
   }
 }
 
-fn State::approve(self : State,key : Int) -> Unit {
-  if key==input::KEY_PGUP { self.approval_offset=(self.approval_offset-1).max(0); return }
-  if key==input::KEY_PGDN { self.approval_offset+=1; return }
-  if key==input::KEY_ESC { self.send(Request::Cancel); return }
-  let decision = if key=='y'.to_int() { "allow_once" } else if key=='s'.to_int() { "allow_session" }
-  else if key=='n'.to_int() { "deny" } else { return }
-  self.send(Request::Answer(c::text(self.pending[0],"approval_id"),decision))
-}
-
-fn State::panel_key(self : State,key : Int,event : input::Event) -> Unit {
-  if self.panel=="Editor" || self.panel=="Opening" { return }
-  if key==input::KEY_ESC { self.panel=""; return }
-  if self.panel=="Model" {
-    if key==input::KEY_ENTER {
+fn State::panel_key(self : State, key : Int, event : input::Event) -> Unit {
+  if self.panel == "Opening" { return }
+  if key == input::KEY_ESC {
+    if self.panel == "Login" {
+      self.send(Request::LoginCancel)
+      self.login_stage = ""
+    }
+    self.panel = ""
+    return
+  }
+  if self.panel == "Login" {
+    if self.login_stage == "select" && self.login_providers.length() > 0 {
+      let total = self.login_providers.length()
+      if key == input::KEY_ENTER {
+        let id = c::text(self.login_providers[self.login_selected], "id")
+        if id != "" {
+          self.login_provider = id
+          self.login_stage = "starting"
+          self.login_error = ""
+          self.send(Request::LoginStart(id))
+        }
+        return
+      }
+      let delta = if key == input::KEY_UP { -1 } else if key == input::KEY_DOWN { 1 } else { 0 }
+      self.login_selected = widgets::clamp(self.login_selected + delta, 0, total - 1)
+    } else if self.login_stage == "codex" {
+      if key == input::KEY_ENTER {
+        let raw = self.login_input.text.trim()
+        if raw != "" {
+          self.login_error = ""
+          self.send(Request::LoginCallback(raw))
+        }
+      } else if key == 'i'.to_int() && self.login_has_codex_cli && self.login_input.text == "" {
+        self.login_error = ""
+        self.send(Request::LoginImportCodex)
+      } else {
+        self.login_input.handle(event)
+      }
+    }
+    return
+  }
+  if self.panel == "Model" {
+    if key == input::KEY_ENTER {
       let name = self.model_input.text.trim()
-      if name!="" { self.send(Request::Model(name)) }
-      self.panel=""
+      if name != "" { self.send(Request::Model(name)) }
+      self.panel = ""
     } else { self.model_input.handle(event) }
-  } else if self.panel=="Sessions" && self.sessions.length()>0 {
+  } else if self.panel == "Sessions" && self.sessions.length() > 0 {
     let total = self.sessions.length()
-    if key==input::KEY_ENTER {
-      self.send(Request::Open(c::text(self.sessions[self.selected],"id")))
+    if key == input::KEY_ENTER {
+      self.send(Request::Open(c::text(self.sessions[self.selected], "id")))
       return
     }
-    let delta = if key==input::KEY_UP { -1 } else if key==input::KEY_DOWN { 1 }
-    else if key==input::KEY_PGUP { -8 } else if key==input::KEY_PGDN { 8 } else { 0 }
-    self.selected=widgets::clamp(self.selected+delta,0,total-1)
+    let delta = if key == input::KEY_UP { -1 }
+    else if key == input::KEY_DOWN { 1 }
+    else if key == input::KEY_PGUP { -8 }
+    else if key == input::KEY_PGDN { 8 }
+    else { 0 }
+    self.selected = widgets::clamp(self.selected + delta, 0, total - 1)
   }
 }
 
-fn State::edit(self : State,event : input::Event,out : Array[app::Cmd]) -> Unit {
-  match self.composer.handle(event,(self.width-3).max(1)) {
-    Send(text) => self.submit(text,out)
-    OpenExternalEditor(text) => { self.panel="Editor"; self.send(Request::Edit(text)) }
+fn State::prompt_text_width(self : State) -> Int {
+  // outer_hpad 2 each side (4) + chrome_pad_left (2) + chrome_pad_right (2) + prefix "❯ " (2) = 10
+  (self.width - 10).max(1)
+}
+
+fn State::edit(self : State, event : input::Event, out : Array[app::Cmd]) -> Unit {
+  match self.composer.handle(event, self.prompt_text_width()) {
+    Send(text) => self.submit(text, out)
     _ => ()
   }
   self.complete()
 }
 
-fn State::key(self : State,key : Int,mods : Int,kind : Int,out : Array[app::Cmd]) -> Unit {
-  if kind==input::KIND_RELEASE { return }
-  if mods==input::MOD_CTRL && key=='c'.to_int() { self.stopped.store(1); out.push(app::Cmd::Quit); return }
-  if mods==input::MOD_ALT && key=='z'.to_int() { out.push(app::Cmd::Suspend); return }
-  if mods==input::MOD_ALT && key=='m'.to_int() {
-    self.mouse=!self.mouse
-    out.push(app::Cmd::SetMouse(self.mouse))
-    return
-  }
-  let event = input::Event::Key(key,mods,kind)
-  if self.pending.length()>0 {
-    if kind==input::KIND_PRESS && mods==0 { self.approve(key) }
-    return
-  }
-  if self.panel!="" { self.panel_key(key,event); return }
-  if mods==input::MOD_CTRL && key=='p'.to_int() { self.sessions_panel(); return }
-  if mods==0 {
-    if key==input::KEY_PGUP || key==input::KEY_PGDN {
-      self.log.scroll=(self.log.scroll+(if key==input::KEY_PGUP { 1 } else { -1 })*(self.height-6).max(1)).max(0)
+fn State::key(self : State, key : Int, mods : Int, kind : Int, out : Array[app::Cmd]) -> Unit {
+  if kind == input::KIND_RELEASE { return }
+  if mods == input::MOD_CTRL && key == 'c'.to_int() { self.stopped.store(1); out.push(app::Cmd::Quit); return }
+  let event = input::Event::Key(key, mods, kind)
+  if self.panel != "" { self.panel_key(key, event); return }
+  if mods == input::MOD_CTRL && key == 'p'.to_int() { self.sessions_panel(); return }
+  if mods == 0 {
+    if key == input::KEY_PGUP || key == input::KEY_PGDN {
+      self.log.scroll = (self.log.scroll + (if key == input::KEY_PGUP { 1 } else { -1 }) * (self.height - 8).max(1)).max(0)
       return
     }
-    if key==input::KEY_ESC && self.composer.matches().length()==0 {
-      if self.busy { self.send(Request::Cancel) } else { self.notice="" }
+    if key == input::KEY_ESC && self.composer.matches().length() == 0 {
+      if self.busy { self.set_phase("Cancelling…"); self.send(Request::Cancel) } else { self.notice = "" }
       return
     }
-    if key==input::KEY_TAB && self.composer.matches().length()==0 { self.expanded=!self.expanded; return }
+    if key == input::KEY_TAB && self.composer.matches().length() == 0 { self.expanded = !self.expanded; return }
     // Exact commands execute on the first Enter, prefixes still complete.
-    if key==input::KEY_ENTER && c::includes(commands(),self.composer.text()) {
+    if key == input::KEY_ENTER && c::includes(commands(), self.composer.text()) {
       self.composer.completions([])
     }
   }
-  self.edit(event,out)
+  self.edit(event, out)
 }
 
-fn State::area(self : State) -> cellbuf::Rect {
-  cellbuf::Rect::new(0,self.height-4,self.width,3)
+fn State::prompt_rect(self : State) -> cellbuf::Rect {
+  // outer_hpad = 2 each side, outer_vpad = 1 bottom -> prompt sits directly at height - 4..height - 1.
+  cellbuf::Rect::new(2, self.height - 4, (self.width - 4).max(0), 3)
 }
 
-fn State::update(self : State,event : app::Event) -> Array[app::Cmd] {
+fn State::prompt_cursor(self : State) -> Option[(Int, Int)] {
+  if !self.focused || self.panel != "" || self.width < 12 || self.height < 8 {
+    return None
+  }
+  let box = self.prompt_rect()
+  let text_w = self.prompt_text_width()
+  let (disp, byte_pos) = self.composer.display()
+  let clamped = byte_pos.max(0).min(disp.length())
+  let before = disp.slice(0, clamped)
+  // Find the active line (after last newline) so multiline input tracks cursor on current line.
+  let mut line_start = before.length()
+  while line_start > 0 && before.code_unit_at(line_start - 1) != 10 { line_start -= 1 }
+  let line_before = before.slice(line_start, before.length())
+  let col = widgets::columns(line_before)
+  let x = (box.x + 4 + col).min(box.x + 4 + text_w - 1)
+  Some((x, box.y + 1))
+}
+
+fn State::progress_state(self : State) -> ProgressState {
+  if self.panel == "Login" && (self.login_stage == "device" || self.login_stage == "codex") {
+    return ProgressState::Blocked
+  }
+  if self.busy { return ProgressState::Working }
+  if self.failure != "" { return ProgressState::Error }
+  ProgressState::Clear
+}
+
+fn State::update(self : State, event : app::Event) -> Array[app::Cmd] {
   let out : Array[app::Cmd] = []
   match event {
-    Resize(width,height) => { self.width=width; self.height=height }
+    Resize(width, height) => { self.width = width; self.height = height }
+    Focus(focused) => self.focused = focused
+    Tick => {
+      if self.busy {
+        self.spinner_frame = (self.spinner_frame + 1) % 8
+      }
+    }
     Wake => {
       let batch = []
-      while self.inbox.try_drain(batch,256) is Ok(count) && count>0 {
-        for n in batch { self.receive(n,out) }
+      while self.inbox.try_drain(batch, 256) is Ok(count) && count > 0 {
+        for n in batch { self.receive(n, out) }
         batch.clear()
       }
     }
-    Key(key,mods,kind) => self.key(key,mods,kind,out)
-    Paste(bytes) => if self.pending.length()==0 {
-      if self.panel=="Model" { self.model_input.handle(input::Event::Paste(bytes)) }
-      else if self.panel=="" { self.edit(input::Event::Paste(bytes),out) }
+    Key(key, mods, kind) => self.key(key, mods, kind, out)
+    Paste(bytes) => {
+      if self.panel == "Model" { self.model_input.handle(input::Event::Paste(bytes)) }
+      else if self.panel == "Login" && self.login_stage == "codex" { self.login_input.handle(input::Event::Paste(bytes)) }
+      else if self.panel == "" { self.edit(input::Event::Paste(bytes), out) }
     }
-    EditorClosed(ok) => self.send(Request::ReadDraft(ok))
-    Mouse(button,_,_,false) => if self.panel=="" && self.pending.length()==0 {
-      if button==64 { self.log.scroll+=3 }
-      if button==65 { self.log.scroll=(self.log.scroll-3).max(0) }
+    Mouse(button, _, _, false) => if self.panel == "" {
+      if button == 64 { self.log.scroll += 3 }
+      if button == 65 { self.log.scroll = (self.log.scroll - 3).max(0) }
     }
     _ => ()
   }
-  let cursor = if self.pending.length()==0 && self.panel=="" && self.width>=4 && self.height>=6 {
-    self.composer.cursor_position(self.area())
-  } else { None }
-  out.push(app::Cmd::SetCursor(cursor))
+  out.push(app::Cmd::SetCursor(self.prompt_cursor()))
+  if self.busy {
+    out.push(app::Cmd::SetDeadline(133))
+  } else {
+    out.push(app::Cmd::ClearDeadline)
+  }
   out
 }

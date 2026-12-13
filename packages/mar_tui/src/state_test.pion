@@ -5,261 +5,530 @@ import "json"
 import "cellbuf"
 
 // Keep these checks active under pionc test --release too.
-fn require(ok : Bool,message : String) -> Unit {
+fn require(ok : Bool, message : String) -> Unit {
   if !ok { panic(message) }
 }
 
 fn state() -> State {
-  let s = State::new(false)
-  s.receive(Notice::Opened("one","alpha",true),[])
+  let s = State::new()
+  s.receive(Notice::Opened("one", "alpha", true), [])
   s
 }
 
-fn key(s : State,k : Int,mods : Int = 0) -> Unit {
-  let _ = s.update(app::Event::Key(k,mods,input::KIND_PRESS))
+fn key(s : State, k : Int, mods : Int = 0) -> Unit {
+  let _ = s.update(app::Event::Key(k, mods, input::KIND_PRESS))
 }
 
-fn paste(s : State,text : String) -> Unit {
+fn paste(s : State, text : String) -> Unit {
   let _ = s.update(app::Event::Paste(text.to_bytes()))
 }
 
-fn notify(s : State,value : json::Json) -> Unit {
-  let v = c::put(value,"session_id",c::str("one"))
+fn notify(s : State, value : json::Json) -> Unit {
+  let v = c::put(value, "session_id", c::str("one"))
   let _ = s.inbox.send(Notice::Event(c::encode(v)))
   let _ = s.update(app::Event::Wake)
 }
 
+fn row_string(screen : cellbuf::ScreenBuf, y : Int) -> String {
+  let mut s = ""
+  for x in 0..screen.cols { s += screen.cell(x, y).glyph }
+  s
+}
+
 test "live Markdown joins deltas and hands off to durable history once" {
   let s = state()
-  for part in ["","**bo","ld**"] {
-    let live = c::obj([("kind",c::str(if part=="" { "start" } else { "delta" })),("id",c::str("step-7")),("step",c::str("text")),("text",c::str(part))])
-    notify(s,c::obj([("event",c::str("live")),("live",live)]))
+  for part in ["", "**bo", "ld**"] {
+    let live = c::obj([("kind", c::str(if part == "" { "start" } else { "delta" })), ("id", c::str("step-7")), ("step", c::str("text")), ("text", c::str(part))])
+    notify(s, c::obj([("event", c::str("live")), ("live", live)]))
   }
-  require(s.log.stream.body=="**bold**","stream")
-  let screen = cellbuf::ScreenBuf::new(80,24)
+  require(s.log.stream.body == "**bold**", "stream")
+  let screen = cellbuf::ScreenBuf::new(80, 24)
   s.draw(screen)
-  require(screen.cell(1,19).glyph=="b" && (screen.cell(1,19).style.attrs & 1)!=0,"styled live text")
-  let row = c::obj([("type",c::str("StepCompleted")),("step_id",c::str("step")),("purpose",c::str("Conversation")),("assistant_text",c::str("**bold**"))])
-  s.receive(Notice::History(c::encode(row)),[])
-  require(s.log.entries.length()==1 && s.log.stream_id=="","deduplicated")
+  // Row 20..22 = prompt, row 19 = gap, row 18 = turn status, row 17 = gap, history bottom = row 16
+  require(screen.cell(4, 16).glyph == "b" && (screen.cell(4, 16).style.attrs & 1) != 0, "styled live text")
+  require(row_string(screen, 2).trim() == "" && screen.cell(2, 2).style.bg == s.theme.base, "blank row below top bar")
+  require(row_string(screen, 17).trim() == "" && screen.cell(2, 17).style.bg == s.theme.base, "blank row above turn status")
+  let row = c::obj([("type", c::str("StepCompleted")), ("step_id", c::str("step")), ("purpose", c::str("Conversation")), ("assistant_text", c::str("**bold**"))])
+  s.receive(Notice::History(c::encode(row)), [])
+  require(s.log.entries.length() == 1 && s.log.stream_id == "", "deduplicated")
 }
 
 test "fold and unfold edit diff, shell and read results" {
   let s = state()
-  let args = c::obj([("path",c::str("a.txt")),("old",c::str("before\n")),("new",c::str("after\n"))])
-  let inv = c::obj([("tool",c::str("file.edit")),("arguments",args)])
+  let args = c::obj([("path", c::str("a.txt")), ("old", c::str("before\n")), ("new", c::str("after\n"))])
+  let inv = c::obj([("tool", c::str("file.edit")), ("arguments", args)])
   let card = tool_entry(inv)
   s.log.entries.push(card)
-  require(card.lines(60,s.expanded,s.theme).length()==1,"folded")
-  key(s,input::KEY_TAB)
-  require(card.lines(60,s.expanded,s.theme).length()>=4 && card.body.contains("+after"),"diff")
-  key(s,input::KEY_TAB)
-  require(!s.expanded,"fold again")
-  let shell = tool_entry(c::obj([("tool",c::str("shell.run")),("arguments",c::obj([("command",c::str("echo ok"))]))]))
-  shell.finish(c::obj([("data",c::obj([("exit_code",c::num(0L)),("tail",c::str("ok"))]))]))
-  require(shell.title.contains("echo ok") && shell.result=="exit 0\nok","shell summary")
-  let read = tool_entry(c::put(inv,"tool",c::str("file.read")))
-  read.finish(c::obj([("data",c::obj([("content",c::str("sample"))]))]))
-  require(read.result=="sample","read content")
+  require(card.lines(60, s.expanded, s.theme).length() == 1, "folded")
+  key(s, input::KEY_TAB)
+  require(card.lines(60, s.expanded, s.theme).length() >= 4 && card.body.contains("+after"), "diff")
+  key(s, input::KEY_TAB)
+  require(!s.expanded, "fold again")
+  let shell = tool_entry(c::obj([("tool", c::str("shell.run")), ("arguments", c::obj([("command", c::str("echo ok"))]))]))
+  shell.finish(c::obj([("data", c::obj([("exit_code", c::num(0L)), ("tail", c::str("ok"))]))]))
+  require(shell.title.contains("echo ok") && shell.result == "exit 0\nok", "shell summary")
+  let read = tool_entry(c::put(inv, "tool", c::str("file.read")))
+  read.finish(c::obj([("data", c::obj([("content", c::str("sample"))]))]))
+  require(read.result == "sample", "read content")
 }
 
 test "slash and file completion consume escape before turn cancellation" {
   let s = state()
-  paste(s,"/ses")
-  require(s.composer.matches().length()==1,"commands")
-  key(s,input::KEY_TAB)
-  require(s.composer.text()=="/sessions ","command completed")
+  paste(s, "/ses")
+  require(s.composer.matches().length() == 1, "commands")
+  key(s, input::KEY_TAB)
+  require(s.composer.text() == "/sessions ", "command completed")
   s.composer.replace("")
-  paste(s,"look @src")
-  require(s.requests.try_recv() is Ok(Some(Request::Files)),"workspace lookup")
-  s.receive(Notice::Files("one",["src/main.pion","other.txt"].to_imm()),[])
-  key(s,input::KEY_TAB)
-  require(s.composer.text()=="look @src/main.pion ","file completed")
-  paste(s,"@m")
+  paste(s, "look @src")
+  require(s.requests.try_recv() is Ok(Some(Request::Files)), "workspace lookup")
+  s.receive(Notice::Files("one", ["src/main.pion", "other.txt"].to_imm()), [])
+  key(s, input::KEY_TAB)
+  require(s.composer.text() == "look @src/main.pion ", "file completed")
+  paste(s, "@m")
   let _ = s.requests.try_recv()
-  key(s,input::KEY_ESC)
-  require(s.requests.try_recv().is_err() && s.composer.matches().length()==0,"escape closes menu")
-  key(s,input::KEY_ESC)
-  require(s.requests.try_recv() is Ok(Some(Request::Cancel)),"escape interrupts")
+  key(s, input::KEY_ESC)
+  require(s.requests.try_recv().is_err() && s.composer.matches().length() == 0, "escape closes menu")
+  key(s, input::KEY_ESC)
+  require(s.requests.try_recv() is Ok(Some(Request::Cancel)), "escape interrupts")
 }
 
 test "busy composer sends steer text including multiline and folded paste" {
   let s = state()
-  paste(s,"first")
-  key(s,'j'.to_int(),input::MOD_CTRL)
-  paste(s,"1\n2\n3\n4\n5\n6")
-  require(s.composer.display().0.contains("Pasted"),"fold")
-  key(s,'z'.to_int(),input::MOD_CTRL)
-  require(s.composer.text()=="first\n","undo")
-  key(s,'y'.to_int(),input::MOD_CTRL)
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Submit("first\n1\n2\n3\n4\n5\n6"))),"busy submit")
-}
-
-test "approval decisions retain identity until the broadcast arrives" {
-  let s = state()
-  for id in ["a","b","a"] {
-    notify(s,c::obj([("event",c::str("approval_required")),("approval_id",c::str(id))]))
-  }
-  key(s,'s'.to_int())
-  require(s.requests.try_recv() is Ok(Some(Request::Answer("a","allow_session"))) && s.pending.length()==2,"answer")
-  notify(s,c::obj([("event",c::str("approval_resolved")),("approval_id",c::str("a"))]))
-  key(s,'n'.to_int())
-  require(s.requests.try_recv() is Ok(Some(Request::Answer("b","deny"))),"next")
-  key(s,input::KEY_ESC)
-  require(s.requests.try_recv() is Ok(Some(Request::Cancel)),"abort")
-  notify(s,c::obj([("event",c::str("approval_resolved")),("approval_id",c::str("b"))]))
-  require(s.pending.length()==0,"external resolution")
+  paste(s, "first")
+  key(s, 'j'.to_int(), input::MOD_CTRL)
+  paste(s, "1\n2\n3\n4\n5\n6")
+  require(s.composer.display().0.contains("Pasted"), "fold")
+  key(s, 'z'.to_int(), input::MOD_CTRL)
+  require(s.composer.text() == "first\n", "undo")
+  key(s, 'y'.to_int(), input::MOD_CTRL)
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Submit("first\n1\n2\n3\n4\n5\n6"))), "busy submit")
 }
 
 test "session picker and model panel route commands without losing a draft" {
   let s = state()
-  paste(s,"draft")
-  key(s,'p'.to_int(),input::MOD_CTRL)
-  require(s.requests.try_recv() is Ok(Some(Request::Sessions)),"list")
-  key(s,input::KEY_ESC)
-  require(s.requests.try_recv().is_err() && s.composer.text()=="draft","overlay first")
-  key(s,'p'.to_int(),input::MOD_CTRL)
+  paste(s, "draft")
+  key(s, 'p'.to_int(), input::MOD_CTRL)
+  require(s.requests.try_recv() is Ok(Some(Request::Sessions)), "list")
+  key(s, input::KEY_ESC)
+  require(s.requests.try_recv().is_err() && s.composer.text() == "draft", "overlay first")
+  key(s, 'p'.to_int(), input::MOD_CTRL)
   let _ = s.requests.try_recv()
-  s.receive(Notice::Listed("[{\"id\":\"one\"},{\"id\":\"two\"}]"),[])
-  key(s,input::KEY_DOWN)
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Open("two"))),"attach")
-  s.receive(Notice::Opened("two","beta",false),[])
-  paste(s,"/model")
-  key(s,input::KEY_ENTER)
-  paste(s,"next")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Model("next"))),"retune")
-  s.receive(Notice::Model("next"),[])
-  require(s.model=="next" && s.session=="two","switched")
+  s.receive(Notice::Listed("[{\"id\":\"one\"},{\"id\":\"two\"}]"), [])
+  key(s, input::KEY_DOWN)
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Open("two"))), "attach")
+  s.receive(Notice::Opened("two", "beta", false), [])
+  paste(s, "/model")
+  key(s, input::KEY_ENTER)
+  paste(s, "next")
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Model("next"))), "retune")
+  s.receive(Notice::Model("next"), [])
+  require(s.model == "next" && s.session == "two", "switched")
 }
 
 test "terminal commands retain the IME cursor and disconnect without cancel" {
   let s = state()
-  paste(s,"界")
-  let resize = s.update(app::Event::Resize(40,12))
-  require(resize[0] is app::Cmd::SetCursor(Some((3,8))),"wide glyph cursor")
-  let mouse = s.update(app::Event::Key('m'.to_int(),input::MOD_ALT,input::KIND_PRESS))
-  require(mouse[0] is app::Cmd::SetMouse(false),"toggle mouse")
-  let pause = s.update(app::Event::Key('z'.to_int(),input::MOD_ALT,input::KIND_PRESS))
-  require(pause[0] is app::Cmd::Suspend,"suspend")
-  let quit = s.update(app::Event::Key('c'.to_int(),input::MOD_CTRL,input::KIND_PRESS))
-  require(quit[0] is app::Cmd::Quit && s.requests.try_recv().is_err(),"disconnect")
+  paste(s, "界")
+  let resize = s.update(app::Event::Resize(40, 12))
+  // Prompt sits at y = 8..10 (outer_vpad = 1 at y = 11), content row y = 9, "界" is 2 cols -> x = 8
+  require(resize[0] is app::Cmd::SetCursor(Some((8, 9))), "wide glyph cursor")
+  let quit = s.update(app::Event::Key('c'.to_int(), input::MOD_CTRL, input::KIND_PRESS))
+  require(quit[0] is app::Cmd::Quit && s.requests.try_recv().is_err(), "disconnect")
 }
 
-test "late completions and old-session approvals cannot cross an attach" {
+test "late completions cannot cross an attach" {
   let s = state()
-  s.receive(Notice::Opened("two","model",false),[])
-  s.receive(Notice::Files("one",["hidden"].to_imm()),[])
-  notify(s,c::obj([("event",c::str("approval_required")),("approval_id",c::str("old"))]))
-  require(s.files.length()==0 && s.pending.length()==0,"stale events")
-  paste(s,"/compact")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Compact)),"compact")
-  paste(s,"/new")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Open(""))),"new session")
+  s.receive(Notice::Opened("two", "model", false), [])
+  s.receive(Notice::Files("one", ["hidden"].to_imm()), [])
+  require(s.files.length() == 0, "stale events")
+  paste(s, "/compact")
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Compact)), "compact")
+  paste(s, "/new")
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Open(""))), "new session")
 }
 
-test "one wake drains the entire editor backlog in order" {
+test "one wake drains the entire inbox backlog in order" {
   let s = state()
-  s.panel="Editor"
+  s.panel = "Opening"
   for i in 0..600 {
-    require(s.inbox.send(Notice::Info(i.to_string())),"enqueue")
+    require(s.inbox.send(Notice::Info(i.to_string())), "enqueue")
   }
   let _ = s.update(app::Event::Wake)
-  require(s.notice=="599" && s.inbox.try_recv().is_err(),"drain all batches")
-}
-
-test "editor settings prefer nonblank VISUAL and pass the path as data" {
-  require(editor_program("","")=="vi" && editor_program(" \t","  ")=="vi","blank fallback")
-  require(editor_program(" "," vim -u NONE ")=="vim -u NONE","editor fallback")
-  require(editor_program(" code --wait ","vi")=="code --wait","visual priority")
-  let path = "a draft '$HOME'.md"
-  let direct = editor_argv("vi",path)
-  require(direct.length()==2 && direct[0]=="vi" && direct[1]==path,"direct editor")
-  let args = editor_argv("code --wait",path)
-  require(args.length()==5 && args[0]=="/bin/sh" && args[1]=="-c" &&
-    args[2]=="exec code --wait \"$1\"" && args[3]=="sh" && args[4]==path,"editor argv")
+  require(s.notice == "599" && s.inbox.try_recv().is_err(), "drain all batches")
 }
 
 test "file completion skips empty workspaces and stops on disconnect" (w : World) {
   let s = state()
-  require(files(w,"",s.stopped).length()==0,"empty workspace")
-  key(s,'c'.to_int(),input::MOD_CTRL)
-  require(s.stopped.load()==1 && files(w,".",s.stopped).length()==0,"scan cancelled")
+  require(files(w, "", s.stopped).length() == 0, "empty workspace")
+  key(s, 'c'.to_int(), input::MOD_CTRL)
+  require(s.stopped.load() == 1 && files(w, ".", s.stopped).length() == 0, "scan cancelled")
 }
 
 test "only a matching error releases a pending panel" {
   let s = state()
-  for panel in ["Editor","Opening"] {
-    s.panel=panel
-    s.receive(Notice::Error("","unrelated failure"),[])
-    paste(s,"ignored")
-    require(s.panel==panel && s.composer.text()=="","still locked")
-    s.receive(Notice::Error(panel,"operation failed"),[])
-    require(s.panel=="" && s.notice=="operation failed","unlock")
-  }
+  s.panel = "Opening"
+  s.receive(Notice::Error("", "unrelated failure"), [])
+  paste(s, "ignored")
+  require(s.panel == "Opening" && s.composer.text() == "", "still locked")
+  s.receive(Notice::Error("Opening", "operation failed"), [])
+  require(s.panel == "" && s.notice == "operation failed", "unlock")
 }
 
 test "empty session list replaces loading text" {
   let s = state()
   s.sessions_panel()
-  for label in ["Loading sessions…","No sessions yet"] {
-    let screen = cellbuf::ScreenBuf::new(80,24)
+  for label in ["Loading sessions…", "No sessions yet"] {
+    let screen = cellbuf::ScreenBuf::new(80, 24)
     s.draw(screen)
     let mut text = ""
     for y in 0..24 {
-      for x in 0..80 { text+=screen.cell(x,y).glyph }
+      for x in 0..80 { text += screen.cell(x, y).glyph }
     }
-    require(text.contains(label),label)
-    s.receive(Notice::Listed("[]"),[])
+    require(text.contains(label), label)
+    s.receive(Notice::Listed("[]"), [])
   }
 }
 
 test "absolute paths and escaped commands submit literally, commands split on whitespace" {
   let s = state()
-  paste(s,"/etc/hosts")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Submit("/etc/hosts"))),"absolute path")
-  paste(s,"//help")
-  require(s.composer.matches().length()==0,"escaped command has no menu")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Submit("/help"))),"escape")
-  paste(s,"/model\nnext")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Model("next"))),"newline")
-  paste(s,"/resume\tother")
-  key(s,input::KEY_ENTER)
-  require(s.requests.try_recv() is Ok(Some(Request::Open("other"))),"tab")
+  paste(s, "/etc/hosts")
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Submit("/etc/hosts"))), "absolute path")
+  paste(s, "//model")
+  require(s.composer.matches().length() == 0, "escaped command has no menu")
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Submit("/model"))), "escape")
+  paste(s, "/model\nnext")
+  key(s, input::KEY_ENTER)
+  require(s.requests.try_recv() is Ok(Some(Request::Model("next"))), "newline")
 }
 
-fn block(log : Transcript,id : String,kind : String,text : String) -> Unit {
-  log.live(c::obj([("kind",c::str("start")),("id",c::str(id)),("step",c::str(kind))]))
-  log.live(c::obj([("kind",c::str("delta")),("id",c::str(id)),("text",c::str(text))]))
-  log.live(c::obj([("kind",c::str("end")),("id",c::str(id))]))
+fn block(log : Transcript, id : String, kind : String, text : String) -> Unit {
+  log.live(c::obj([("kind", c::str("start")), ("id", c::str(id)), ("step", c::str(kind))]))
+  log.live(c::obj([("kind", c::str("delta")), ("id", c::str(id)), ("text", c::str(text))]))
+  log.live(c::obj([("kind", c::str("end")), ("id", c::str(id))]))
 }
 
 test "stream spans text blocks in one step and clears on terminal events" {
-  for event in ["turn_ended","fault"] {
+  for event in ["turn_ended", "fault"] {
     let s = state()
-    block(s.log,"step-one-1","text","alpha")
-    block(s.log,"step-one-2","thinking","hidden")
-    block(s.log,"step-one-3","text"," beta")
-    require(s.log.stream.body=="alpha beta","same step")
-    block(s.log,"step-two-4","text","new")
-    require(s.log.stream.body=="new" && s.log.stream_id=="step-two-4","different step")
-    notify(s,c::obj([("event",c::str(event)),("fatal",c::flag(true))]))
-    require(!s.busy && s.log.stream_id=="","terminal event")
+    block(s.log, "step-one-1", "text", "alpha")
+    block(s.log, "step-one-2", "thinking", "hidden")
+    block(s.log, "step-one-3", "text", " beta")
+    require(s.log.stream.body == "alpha beta", "same step")
+    block(s.log, "step-two-4", "text", "new")
+    require(s.log.stream.body == "new" && s.log.stream_id == "step-two-4", "different step")
+    notify(s, c::obj([("event", c::str(event)), ("fatal", c::flag(true))]))
+    require(!s.busy && s.log.stream_id == "", "terminal event")
   }
 }
 
 test "failed shell commands retain exit code and final output" {
-  for reason in ["TimedOut","Cancelled"] {
-    let shell = tool_entry(c::obj([("tool",c::str("shell.run"))]))
-    let data = c::obj([("error",c::str(reason)),("exit_code",c::num(143L)),("tail",c::str("partial"))])
-    shell.finish(c::obj([("data",data)]))
-    require(shell.result==reason+"\nexit 143\npartial","failed shell summary")
+  for reason in ["TimedOut", "Cancelled"] {
+    let shell = tool_entry(c::obj([("tool", c::str("shell.run"))]))
+    let data = c::obj([("error", c::str(reason)), ("exit_code", c::num(143L)), ("tail", c::str("partial"))])
+    shell.finish(c::obj([("data", data)]))
+    require(shell.result == reason + "\nexit 143\npartial", "failed shell summary")
   }
+}
+
+test "dark palette byte values and blend_rgb" {
+  let t = Theme::dark()
+  require(t.base == 0x030304 && t.surface == 0x040507 && t.elevated == 0x0F1216 && t.panel == 0x040406, "canvas")
+  require(t.text == 0xE4E4E4 && t.text_dim == 0xBEBEBE && t.muted == 0x81868F && t.subtle == 0x5E646C, "text")
+  require(t.gold == 0xEBD96E && t.red == 0xDC5A64 && t.teal == 0x50B48C && t.amber == 0xF1BD00, "semantic")
+  require(t.purple == 0x9B7ECE && t.purple_dim == 0x6E5A9A && t.purple_bright == 0xC4A7E7 && t.cyan == 0x7DCFDF, "accents")
+  require(t.highlight_low == 0x12101C && t.highlight_med == 0x242034 && t.highlight_high == 0x343048, "highlights")
+  require(t.diff_delete_bg == 0x2D0F19 && t.diff_insert_bg == 0x0A231E, "diff bgs")
+  require(t.syn_comment == 0x51597D && t.syn_keyword == 0xBB9AF7 && t.syn_function == 0x7AA2F7 && t.syn_variable == 0xC8C8C8, "syn 1")
+  require(t.syn_string == 0x9ECE6A && t.syn_number == 0xFF9E64 && t.syn_type == 0x0DB9D7 && t.syn_operator == 0x89DDFF && t.syn_punctuation == 0x9ABDF5, "syn 2")
+  require(chrome_caption_color(t, true) == 0x737374 && chrome_caption_color(t, false) == 0x4E4E4E, "caption blend")
+  require(commands().length() == 6, "6 minimal slash commands")
+}
+
+test "markdown hides hashes, styles 6 headings, inline code without bg, 3-char hr and 9-color code" {
+  let t = Theme::dark()
+  let md_src = "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nUse `mar` now.\n\n---\n\n```rust\n// comment\nfn main() -> Int { 42 }\n```\n"
+  let lines = render_markdown(md_src, 80, t)
+  let mut found_h1 = false
+  let mut found_h2 = false
+  let mut found_h3 = false
+  let mut found_h4 = false
+  let mut found_h5 = false
+  let mut found_h6 = false
+  let mut found_inline = false
+  let mut found_hr = false
+  let mut found_comment = false
+  let mut found_kw = false
+  let mut found_num = false
+  for line in lines {
+    let txt = line.plain_text()
+    require(!txt.contains("#") && !txt.contains("```") && !txt.contains("rust"), "hidden markers: " + txt)
+    if txt == "One" && line.spans[0].style.fg == t.text && (line.spans[0].style.attrs & cellbuf::attr_bold) != 0 { found_h1 = true }
+    if txt == "Two" && line.spans[0].style.fg == t.purple_bright && (line.spans[0].style.attrs & cellbuf::attr_bold) != 0 { found_h2 = true }
+    if txt == "Three" && line.spans[0].style.fg == t.purple && (line.spans[0].style.attrs & cellbuf::attr_bold) != 0 { found_h3 = true }
+    if txt == "Four" && line.spans[0].style.fg == t.teal && (line.spans[0].style.attrs & (cellbuf::attr_bold | cellbuf::attr_italic)) == (cellbuf::attr_bold | cellbuf::attr_italic) { found_h4 = true }
+    if txt == "Five" && line.spans[0].style.fg == t.gold && (line.spans[0].style.attrs & cellbuf::attr_bold) != 0 { found_h5 = true }
+    if txt == "Six" && line.spans[0].style.fg == t.cyan && (line.spans[0].style.attrs & cellbuf::attr_bold) != 0 { found_h6 = true }
+    if txt == "───" && line.spans[0].style.fg == t.muted { found_hr = true }
+    for sp in line.spans {
+      if sp.text == "mar" && sp.style.fg == t.cyan && sp.style.bg == -1 && (sp.style.attrs & cellbuf::attr_bold) != 0 { found_inline = true }
+      if sp.text.contains("comment") && sp.style.fg == t.syn_comment && line.bg == t.surface { found_comment = true }
+      if sp.text == "fn" && sp.style.fg == t.syn_keyword && line.bg == t.surface { found_kw = true }
+      if sp.text == "42" && sp.style.fg == t.syn_number && line.bg == t.surface { found_num = true }
+    }
+  }
+  require(found_h1 && found_h2 && found_h3 && found_h4 && found_h5 && found_h6, "all 6 heading levels")
+  require(found_inline, "inline code cyan bold no bg")
+  require(found_hr, "3-char thematic break")
+  require(found_comment && found_kw && found_num, "9-color syntax on surface")
+}
+
+test "user band, tool rail, diff backgrounds, padding and noise suppression" {
+  let t = Theme::dark()
+  let u = entry(EntryKind::User, "You", "hello world")
+  let ulines = u.lines(60, false, t)
+  require(ulines.length() == 3 && ulines[0].bg == t.elevated && ulines[1].bg == t.elevated && ulines[2].bg == t.elevated, "user elevated band with top/bottom blank")
+  require(ulines[1].spans[1].text == "❯ " && ulines[1].spans[1].style.fg == t.purple_bright && ulines[1].spans[1].style.attrs == 0, "user prompt unbold purple_bright")
+
+  let args = c::obj([("path", c::str("src/a.pion")), ("old", c::str("old")), ("new", c::str("new"))])
+  let tool = tool_entry(c::obj([("tool", c::str("file.edit")), ("arguments", args)]))
+  let running = tool.lines(60, false, t)
+  require(running[0].spans[0].text == "┃  " && running[0].spans[0].style.fg == t.purple_dim, "running rail purple_dim")
+  tool.finish(c::obj([("outcome", c::str("Succeeded")), ("data", c::obj([("bytes", c::num(0L))]))]))
+  require(tool.result == "", "no 0 bytes noise")
+  let done = tool.lines(60, true, t)
+  require(done[0].spans[0].style.fg == t.teal && done[0].spans[1].text == "◆ ", "succeeded rail teal + diamond")
+  let mut saw_del = false
+  let mut saw_ins = false
+  for l in done {
+    let txt = l.plain_text()
+    require(!txt.contains("src/a.pion → src/a.pion") && !txt.contains("0 bytes") && !txt.contains("No newline at end of file"), "clean diff: " + txt)
+    if txt.contains(" -old") && l.bg == t.diff_delete_bg { saw_del = true }
+    if txt.contains(" +new") && l.bg == t.diff_insert_bg { saw_ins = true }
+  }
+  require(saw_del && saw_ins, "diff backgrounds and 1-col padding")
+}
+
+test "minimal prompt chrome, turn status, idle notice, context gradient and dropdown" {
+  let t = Theme::dark()
+  require(format_duration(5200L) == "5.2s" && format_duration(32000L) == "32s" && format_duration(125000L) == "2m5s", "duration format")
+  require(format_turn_tokens(842L) == "842" && format_turn_tokens(8420L) == "8.42k" && format_turn_tokens(10100L) == "10.1k", "turn tokens")
+  require(fmt_context_tokens(8500L) == "8.5K" && fmt_context_tokens(128000L) == "128K" && fmt_context_tokens(1000000L) == "1.0M", "context tokens")
+  require(context_color(t, 0.0) == t.text && context_color(t, 50.0) == t.purple_bright && context_color(t, 75.0) == t.gold && context_color(t, 95.0) == t.red, "context gradient")
+
+  let s = State::new()
+  s.receive(Notice::Opened("one", "alpha", true), [])
+  s.receive(Notice::Meta("/work/dev/Projects/agent-runtime", "/work/dev", "main", "Build TUI"), [])
+  s.receive(Notice::Context(8500L, 128000L), [])
+  s.turn_tokens = 8420L
+  s.phase = "Responding…"
+  let screen = cellbuf::ScreenBuf::new(80, 24)
+  s.draw(screen)
+  // Row 0 and Row 23 are blank outer_vpad = 1 with BASE canvas; prompt sits directly at rows 20..22.
+  require(screen.cell(0, 0).style.bg == t.base && screen.cell(0, 23).style.bg == t.base && row_string(screen, 23).trim() == "", "base canvas vpad with no footer")
+  let top = row_string(screen, 1)
+  require(top.contains("~/Projects/agent-runtime") && top.contains("⎇ main") && top.contains("8.5K / 128K"), "sticky top bar: " + top)
+  require(row_string(screen, 2).trim() == "", "blank row below top bar")
+  let status = row_string(screen, 18)
+  require(status.contains("Responding…") && status.contains("⇣8.42k") && status.contains("[stop]"), "turn status: " + status)
+  require(row_string(screen, 19).trim() == "", "blank row between turn status and prompt")
+  let prompt_top = row_string(screen, 20)
+  require(prompt_top.contains("╭") && prompt_top.contains(" Build TUI ──╮"), "prompt top title: " + prompt_top)
+  let prompt_mid = row_string(screen, 21)
+  require(screen.cell(2, 21).glyph == "│" && screen.cell(3, 21).glyph == " " && screen.cell(4, 21).glyph == "❯" && prompt_mid.contains("Type a message…"), "prompt mid: " + prompt_mid)
+  let prompt_bot = row_string(screen, 22)
+  require(prompt_bot.contains("╰") && prompt_bot.contains(" alpha ──╯"), "prompt bottom info: " + prompt_bot)
+
+  // Idle notice renders cleanly in the turn-status slot (row 18).
+  s.busy = false
+  s.notice = "completed"
+  let screen_idle = cellbuf::ScreenBuf::new(80, 24)
+  s.draw(screen_idle)
+  require(row_string(screen_idle, 18).contains("completed"), "idle notice in status slot")
+
+  // Dropdown panel
+  paste(s, "/mo")
+  let screen2 = cellbuf::ScreenBuf::new(80, 24)
+  s.draw(screen2)
+  let mut saw_dropdown = false
+  for y in 0..24 {
+    let r = row_string(screen2, y)
+    if r.contains("/model") && screen2.cell(2, y).style.bg == t.highlight_med { saw_dropdown = true }
+  }
+  require(saw_dropdown, "completion dropdown highlighted row")
+}
+
+fn drain_requests(s : State) -> Array[Request] {
+  let out : Array[Request] = []
+  while s.requests.try_recv() is Ok(Some(req)) { out.push(req) }
+  out
+}
+
+test "login panel select, device code, codex paste/import and completion" {
+  let s = State::new()
+  s.receive(Notice::Opened("one", "gpt-4.1", false), [])
+
+  // Submit /login -> opens Login panel and requests LoginList
+  paste(s, "/login")
+  let _ = s.update(app::Event::Key(input::KEY_ENTER, 0, input::KIND_PRESS))
+  require(s.panel == "Login" && s.login_stage == "loading", "login panel loading")
+  require(drain_requests(s).length() == 1, "sent LoginList")
+
+  // Receive provider list -> renders 4 providers with signed-in badges
+  let rows = c::encode(c::arr([
+    c::obj([("id", c::str("codex")), ("label", c::str("ChatGPT Plus / Pro")), ("flow", c::str("pkce")), ("signed_in", c::flag(true))]),
+    c::obj([("id", c::str("copilot")), ("label", c::str("GitHub Copilot")), ("flow", c::str("device")), ("signed_in", c::flag(false))]),
+    c::obj([("id", c::str("opencode-go")), ("label", c::str("OpenCode Go")), ("flow", c::str("device")), ("signed_in", c::flag(false))]),
+    c::obj([("id", c::str("kimi")), ("label", c::str("Kimi Code")), ("flow", c::str("device")), ("signed_in", c::flag(false))]),
+  ]))
+  s.receive(Notice::LoginProviders(rows, true), [])
+  let scr_sel = cellbuf::ScreenBuf::new(80, 24)
+  s.draw(scr_sel)
+  let mut saw_signed = false
+  let mut saw_unsigned = false
+  for y in 0..24 {
+    let r = row_string(scr_sel, y)
+    if r.contains("ChatGPT Plus / Pro") && r.contains("● signed in") { saw_signed = true }
+    if r.contains("GitHub Copilot") && r.contains("○ not signed in") { saw_unsigned = true }
+  }
+  require(saw_signed && saw_unsigned, "provider select modal renders status badges")
+
+  // Down + Enter starts copilot device code flow
+  let _ = s.update(app::Event::Key(input::KEY_DOWN, 0, input::KIND_PRESS))
+  let _ = s.update(app::Event::Key(input::KEY_ENTER, 0, input::KIND_PRESS))
+  let reqs1 = drain_requests(s)
+  require(reqs1.length() == 1 && reqs1[0] is LoginStart("copilot"), "started copilot login")
+
+  // Receive device code -> renders URL and bold gold code
+  s.receive(Notice::LoginDevice("copilot", "https://github.com/login/device", "ABCD-1234"), [])
+  let scr_dev = cellbuf::ScreenBuf::new(80, 24)
+  s.draw(scr_dev)
+  let mut saw_url = false
+  let mut saw_code = false
+  let mut saw_wait = false
+  for y in 0..24 {
+    let r = row_string(scr_dev, y)
+    if r.contains("Open https://github.com/login/device") { saw_url = true }
+    if r.contains("Code: ABCD-1234") { saw_code = true }
+    if r.contains("Waiting for authorization…") && r.contains("Esc cancel") { saw_wait = true }
+  }
+  require(saw_url && saw_code && saw_wait, "device code modal rendered")
+
+  // Receive Codex PKCE notice -> renders rounded modal, wrapped long URL, paste input and ~/.codex/auth.json import hint
+  let long_url = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_test&redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&code_challenge=xyz_challenge_tail&code_challenge_method=S256"
+  s.receive(Notice::LoginCodex(long_url, true, true), [])
+  s.width = 104
+  s.height = 30
+  let scr_cdx = cellbuf::ScreenBuf::new(104, 30)
+  s.draw(scr_cdx)
+  let mut saw_lb = false
+  let mut saw_imp = false
+  let mut saw_wrapped = false
+  let mut saw_rounded = false
+  for y in 0..30 {
+    let r = row_string(scr_cdx, y)
+    if r.contains("╭") && r.contains("Sign in · codex") { saw_rounded = true }
+    if r.contains("code_challenge=xyz_challenge_tail") { saw_wrapped = true }
+    if r.contains("localhost:1455") { saw_lb = true }
+    if r.contains("i import ~/.codex/auth.json") { saw_imp = true }
+  }
+  require(saw_rounded && saw_wrapped && saw_lb && saw_imp, "codex rounded modal with wrapped long URL")
+
+  // Pressing 'i' when input is empty triggers LoginImportCodex
+  let _ = s.update(app::Event::Key('i'.to_int(), 0, input::KIND_PRESS))
+  let reqs_imp = drain_requests(s)
+  require(reqs_imp.length() == 1 && reqs_imp[0] is LoginImportCodex, "i triggers codex cli import")
+
+  // Pasting callback URL + Enter triggers LoginCallback
+  let _ = s.update(app::Event::Paste("http://localhost:1455/auth/callback?code=abc".to_bytes()))
+  let _ = s.update(app::Event::Key(input::KEY_ENTER, 0, input::KIND_PRESS))
+  let reqs_cb = drain_requests(s)
+  require(reqs_cb.length() == 1 && reqs_cb[0] is LoginCallback("http://localhost:1455/auth/callback?code=abc"), "paste + enter submits callback")
+
+  // Completion closes panel, updates model and shows notice
+  s.receive(Notice::LoginSucceeded("copilot", "gpt-4.1"), [])
+  require(s.panel == "" && s.model == "gpt-4.1" && s.notice == "Signed in · copilot", "login succeeded updates state")
+
+  // Esc cancels active Login panel
+  s.login_panel("kimi")
+  let _ = drain_requests(s)
+  let _ = s.update(app::Event::Key(input::KEY_ESC, 0, input::KIND_PRESS))
+  let reqs_esc = drain_requests(s)
+  require(s.panel == "" && reqs_esc.length() == 1 && reqs_esc[0] is LoginCancel, "esc cancels login")
+}
+
+fn empty_term_env() -> TermEnv {
+  TermEnv::{
+    term: "",
+    term_program: "",
+    term_program_version: "",
+    lc_terminal: "",
+    lc_terminal_version: "",
+    wt_session: "",
+    conemu_ansi: "",
+    kitty_window_id: "",
+    wezterm_executable: "",
+    vte_version: "",
+    tmux: "",
+    sty: "",
+    zellij: "",
+  }
+}
+
+test "terminal_safe_and_osc_9_4_progress" {
+  // Strip CSI, OSC (BEL & ST), DCS, 2-byte ESC, lone ESC, C0 (except \n/\t), UTF-8 C1; keep UTF-8 Chinese
+  let dirty = "\u{001b}[31m你好\u{001b}[0m，\u{001b}]0;evil\u{0007}\u{001b}]52;c;abc\u{001b}\\\u{001b}Pdcs\u{001b}\\\u{001b}c世界\r\n\t\u{0000}\u{0085}\u{009b}OK\u{001b}"
+  require(terminal_safe(dirty) == "你好，世界\n\tOK", "terminal_safe strips escapes and keeps utf8/newline/tab")
+  require(terminal_safe_line(dirty) == "你好，世界  OK", "terminal_safe_line flattens newline and tab")
+
+  // Progress sequence exact bytes
+  require(progress_sequence(ProgressState::Clear) == "\u{001b}]9;4;0;0\u{001b}\\", "clear seq")
+  require(progress_sequence(ProgressState::Working) == "\u{001b}]9;4;3;0\u{001b}\\", "working seq")
+  require(progress_sequence(ProgressState::Blocked) == "\u{001b}]9;4;4;100\u{001b}\\", "blocked seq")
+  require(progress_sequence(ProgressState::Error) == "\u{001b}]9;4;2;100\u{001b}\\", "error seq")
+
+  // progress_supported matrix
+  let base = empty_term_env()
+  require(!progress_supported(base), "empty env unsupported")
+  require(progress_supported(TermEnv::{ ..base, term_program: "ghostty" }), "ghostty empty version")
+  require(progress_supported(TermEnv::{ ..base, term_program: "ghostty", term_program_version: "tip" }), "ghostty dev")
+  require(progress_supported(TermEnv::{ ..base, term_program: "ghostty", term_program_version: "1.2.0" }), "ghostty 1.2.0")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", term_program_version: "1.1.9" }), "ghostty 1.1.9")
+  require(progress_supported(TermEnv::{ ..base, term_program: "iTerm.app", term_program_version: "3.6.6" }), "iterm 3.6.6")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "iTerm.app", term_program_version: "3.6.5" }), "iterm 3.6.5")
+  require(progress_supported(TermEnv::{ ..base, term_program: "vscode" }), "vscode")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "Apple_Terminal" }), "apple terminal")
+  require(progress_supported(TermEnv::{ ..base, wt_session: "wt-1" }), "windows terminal")
+  require(progress_supported(TermEnv::{ ..base, conemu_ansi: "ON" }), "conemu")
+  require(progress_supported(TermEnv::{ ..base, kitty_window_id: "1" }), "kitty")
+  require(progress_supported(TermEnv::{ ..base, wezterm_executable: "/usr/bin/wezterm" }), "wezterm")
+  require(progress_supported(TermEnv::{ ..base, vte_version: "7900" }), "vte 7900")
+  require(!progress_supported(TermEnv::{ ..base, vte_version: "7800" }), "vte 7800")
+  require(progress_supported(TermEnv::{ ..base, term: "xterm-ghostty" }), "xterm-ghostty")
+  require(progress_supported(TermEnv::{ ..base, lc_terminal: "iTerm2", lc_terminal_version: "3.6.6" }), "lc_terminal iterm2")
+  // Multiplexers and dumb always false even with ghostty
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", term: "dumb" }), "dumb false")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", term: "tmux-256color" }), "tmux term false")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", term: "screen-256color" }), "screen term false")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", tmux: "/tmp/tmux" }), "TMUX env false")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", sty: "1234.pts" }), "STY env false")
+  require(!progress_supported(TermEnv::{ ..base, term_program: "ghostty", zellij: "0" }), "ZELLIJ env false")
+
+  // State progress derivation
+  let st = State::new()
+  require(st.progress_state() is Clear, "idle is Clear")
+  st.busy = true
+  require(st.progress_state() is Working, "busy is Working")
+  st.panel = "Login"
+  st.login_stage = "device"
+  require(st.progress_state() is Blocked, "login device is Blocked")
+  st.panel = ""
+  st.busy = false
+  st.failure = "boom"
+  require(st.progress_state() is Error, "failure is Error")
 }

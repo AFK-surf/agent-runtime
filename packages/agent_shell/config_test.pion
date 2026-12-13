@@ -7,7 +7,7 @@ fn require(ok : Bool,msg : String) -> Unit {
 }
 
 fn config_case(w : World,dir : String) -> Result[Unit,String] {
-  let raw = "default_provider='fixture'\napproval_policy='read_only'\ncontext_window=5000\nmax_output_tokens=500\n"+
+  let raw = "default_provider='fixture'\nlegacy_option='ignored'\ncontext_window=5000\nmax_output_tokens=500\n"+
   "[providers.fixture]\nprotocol='openai_chat'\nbase_url='http://127.0.0.1'\ndefault_model='local'\nheaders={X='test'}\n"+
   "[mcp.editor]\ntransport='stdio'\ncommand='editor'\nargs=['serve']\nenv={EDITOR_MODE='test'}\nenv_passthrough=['PATH']\ntimeout_ms=20000\n"
   fs::write_file(w,dir+"/config.toml",raw.to_bytes())?

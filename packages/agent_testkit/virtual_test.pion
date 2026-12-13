@@ -85,6 +85,35 @@ test "virtual_crash_replay" {
   }
 }
 
+fn quiesce_and_repair_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  require(v.models.length()==1,"first conversation request started")
+  // Request graceful shutdown (grace_ms > 0) while first step is in flight
+  let _ = r.rpc(c::Request::{method:"shutdown",id:c::num(2L),params:c::obj([("grace_ms",c::num(5000L))])})?
+  // Model returns a builtin tool call with string int + autolink path + null optional
+  let bad_args = c::obj([("path",c::str("<src/a.pion>")),("offset",json::Json::Null),("limit",c::str("10"))])
+  reply(r,Ok(answer("file.read",bad_args,60L)))?
+  require(v.jobs.length()==1,"repaired tool dispatched")
+  let inv = c::field(v.jobs[0],"inv")
+  let dispatched_args = c::field(inv,"arguments")
+  require(c::text(dispatched_args,"path")=="src/a.pion","runner repaired autolink path")
+  require(c::count(dispatched_args,"limit")==10L,"runner repaired string limit")
+  require(dispatched_args.get("offset").is_none(),"runner stripped null optional")
+  // Finish tool -> drive() should yield at quiesce boundary without starting a 2nd model request
+  r.tool_done(tools::terminal(inv,"Succeeded",c::obj([("content",c::str("ok"))]),r.ports.clock.now()))?
+  r.drive()?
+  require(v.models.length()==1,"quiesce yielded without extra model call")
+  require(r.log.state.active_turn.is_null(),"turn finished gracefully")
+  r.log.close()
+  Ok(())
+}
+
+test "quiesce_graceful_shutdown_and_runner_tool_arg_repair" {
+  if quiesce_and_repair_case() is Err(e) { panic(e) }
+}
+
 fn wait_case() -> Result[Unit,String] {
   let v = virtual()
   let r = open(v,"")?

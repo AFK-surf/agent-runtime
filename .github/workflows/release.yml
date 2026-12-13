@@ -106,14 +106,6 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.verify-tag.outputs.sha }}
 
-      # GTK4, EGL/GLES3 (epoxy), Wayland and Pango/Cairo for the invar Linux host.
-      - name: Install desktop build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends \
-            libgtk-4-dev libepoxy-dev libwayland-dev libgraphene-1.0-dev zlib1g-dev
-
       - name: Read the pinned Pion toolchain
         id: pin
         run: |
@@ -156,9 +148,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          key: pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
           restore-keys: |
-            pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-
+            pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
             pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-
 
       - name: Build and check mar
@@ -170,16 +162,9 @@ jobs:
           sh scripts/check-cli-links.sh dist/bin/mar
           ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
 
-      - name: Build mar-gui
-        run: |
-          eval "$(sh scripts/ensure-pionc.sh --env)"
-          pionc build --release --locked apps/mar_gui_app -o dist/bin/mar-gui
-          test -x dist/bin/mar-gui
-
       - name: Package
         run: |
           tar -czf "dist/mar-$TAG-$PLATFORM.tar.gz" -C dist/bin mar
-          tar -czf "dist/mar-gui-$TAG-$PLATFORM.tar.gz" -C dist/bin mar-gui
           ls -l dist
 
       - uses: actions/upload-artifact@v4
@@ -225,19 +210,16 @@ jobs:
           cp scripts/install.sh dist/install.sh
           cd dist
           for platform in darwin-arm64 linux-x64 linux-arm64; do
-            for name in mar mar-gui; do
-              test -f "$name-$TAG-$platform.tar.gz" || { echo "missing $name-$TAG-$platform.tar.gz" >&2; exit 1; }
-            done
+            test -f "mar-$TAG-$platform.tar.gz" || { echo "missing mar-$TAG-$platform.tar.gz" >&2; exit 1; }
           done
           find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
           cat SHA256SUMS
 
-      - name: Install the Linux x64 archives with install.sh
+      - name: Install the Linux x64 archive with install.sh
         run: |
-          sh scripts/install.sh --from-dir dist --version "$TAG" --dir "$RUNNER_TEMP/bin" --with-gui
+          sh scripts/install.sh --from-dir dist --version "$TAG" --dir "$RUNNER_TEMP/bin"
           "$RUNNER_TEMP/bin/mar" --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
-          test -x "$RUNNER_TEMP/bin/mar-gui"
 
       - uses: actions/upload-artifact@v4
         with:

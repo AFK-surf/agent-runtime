@@ -1,0 +1,265 @@
+import "os"
+
+/// Strip dangerous terminal escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC,
+/// lone ESC, C0 control bytes except `\n`/`\t`, DEL, and UTF-8 C1 U+0080..U+009F)
+/// while preserving all printable ASCII and valid UTF-8 text.
+pub fn terminal_safe(raw : String) -> String {
+  let bytes = raw.to_bytes()
+  let n = bytes.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int()
+    if b == 27 {
+      // ESC
+      i += 1
+      if i >= n { break }
+      let next = bytes[i].to_int()
+      if next == 91 {
+        // CSI: ESC [ params(0x30..0x3F)* intermediates(0x20..0x2F)* final(0x40..0x7E)
+        i += 1
+        while i < n {
+          let c = bytes[i].to_int()
+          if c >= 48 && c <= 63 { i += 1 } else { break }
+        }
+        while i < n {
+          let c = bytes[i].to_int()
+          if c >= 32 && c <= 47 { i += 1 } else { break }
+        }
+        if i < n {
+          let c = bytes[i].to_int()
+          if c >= 64 && c <= 126 { i += 1 }
+        }
+      } else if next == 93 {
+        // OSC: ESC ] ... (BEL 0x07 or ST ESC \)
+        i += 1
+        while i < n {
+          let c = bytes[i].to_int()
+          if c == 7 { i += 1; break }
+          if c == 27 && i + 1 < n && bytes[i + 1].to_int() == 92 { i += 2; break }
+          i += 1
+        }
+      } else if next == 80 || next == 88 || next == 94 || next == 95 {
+        // DCS (P), SOS (X), PM (^), APC (_): ... ST (ESC \)
+        i += 1
+        while i < n {
+          let c = bytes[i].to_int()
+          if c == 27 && i + 1 < n && bytes[i + 1].to_int() == 92 { i += 2; break }
+          i += 1
+        }
+      } else if next >= 32 && next <= 47 {
+        // nF escape sequence: intermediates 0x20..0x2F + final 0x30..0x7E
+        while i < n {
+          let c = bytes[i].to_int()
+          if c >= 32 && c <= 47 { i += 1 } else { break }
+        }
+        if i < n {
+          let c = bytes[i].to_int()
+          if c >= 48 && c <= 126 { i += 1 }
+        }
+      } else if next >= 48 && next <= 126 {
+        // 2-byte ESC sequence
+        i += 1
+      }
+      continue
+    }
+    if b == 194 && i + 1 < n {
+      let b2 = bytes[i + 1].to_int()
+      if b2 >= 128 && b2 <= 159 {
+        // UTF-8 C1 control code U+0080..U+009F
+        i += 2
+        continue
+      }
+    }
+    if b == 10 || b == 9 {
+      sb.write_byte(bytes[i])
+      i += 1
+      continue
+    }
+    if b < 32 || b == 127 {
+      i += 1
+      continue
+    }
+    sb.write_byte(bytes[i])
+    i += 1
+  }
+  sb.to_string()
+}
+
+/// Sanitize text for single-line UI slots by stripping control sequences and
+/// flattening `\n` and `\t` to single spaces.
+pub fn terminal_safe_line(raw : String) -> String {
+  let clean = terminal_safe(raw)
+  let bytes = clean.to_bytes()
+  let n = bytes.length()
+  let sb = StringBuilder::with_capacity(n)
+  let mut i = 0
+  while i < n {
+    let b = bytes[i].to_int()
+    if b == 10 || b == 9 {
+      sb.write_byte((32).to_byte())
+    } else {
+      sb.write_byte(bytes[i])
+    }
+    i += 1
+  }
+  sb.to_string()
+}
+
+pub enum ProgressState {
+  Clear
+  Working
+  Blocked
+  Error
+}
+
+pub fn progress_eq(a : ProgressState, b : ProgressState) -> Bool {
+  match (a, b) {
+    (Clear, Clear) => true
+    (Working, Working) => true
+    (Blocked, Blocked) => true
+    (Error, Error) => true
+    _ => false
+  }
+}
+
+pub struct TermEnv {
+  pub term : String
+  pub term_program : String
+  pub term_program_version : String
+  pub lc_terminal : String
+  pub lc_terminal_version : String
+  pub wt_session : String
+  pub conemu_ansi : String
+  pub kitty_window_id : String
+  pub wezterm_executable : String
+  pub vte_version : String
+  pub tmux : String
+  pub sty : String
+  pub zellij : String
+}
+
+pub fn read_term_env(w : World) -> TermEnv {
+  TermEnv::{
+    term: env_get(w, "TERM").unwrap_or("").trim(),
+    term_program: env_get(w, "TERM_PROGRAM").unwrap_or("").trim(),
+    term_program_version: env_get(w, "TERM_PROGRAM_VERSION").unwrap_or("").trim(),
+    lc_terminal: env_get(w, "LC_TERMINAL").unwrap_or("").trim(),
+    lc_terminal_version: env_get(w, "LC_TERMINAL_VERSION").unwrap_or("").trim(),
+    wt_session: env_get(w, "WT_SESSION").unwrap_or("").trim(),
+    conemu_ansi: env_get(w, "ConEmuANSI").unwrap_or("").trim(),
+    kitty_window_id: env_get(w, "KITTY_WINDOW_ID").unwrap_or("").trim(),
+    wezterm_executable: env_get(w, "WEZTERM_EXECUTABLE").unwrap_or("").trim(),
+    vte_version: env_get(w, "VTE_VERSION").unwrap_or("").trim(),
+    tmux: env_get(w, "TMUX").unwrap_or("").trim(),
+    sty: env_get(w, "STY").unwrap_or("").trim(),
+    zellij: env_get(w, "ZELLIJ").unwrap_or("").trim(),
+  }
+}
+
+fn lower_ascii(s : String) -> String {
+  let bytes = s.to_bytes()
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    if b >= 65 && b <= 90 { bytes[i] = (b + 32).to_byte() }
+  }
+  bytes.to_string()
+}
+
+fn parse_uint_prefix(s : String) -> Option[Int] {
+  let n = s.length()
+  if n == 0 { return None }
+  let first = s.code_unit_at(0)
+  if first < 48 || first > 57 { return None }
+  let mut acc = 0
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 { break }
+    if acc > 100000000 { return Some(acc) }
+    acc = acc * 10 + (c - 48)
+    i += 1
+  }
+  Some(acc)
+}
+
+fn parse_semver(raw : String) -> Option[(Int, Int, Int)] {
+  let s = raw.trim()
+  if s == "" { return None }
+  let parts = s.split(".")
+  let maj = match parse_uint_prefix(parts[0]) {
+    Some(v) => v
+    None => return None
+  }
+  let min = if parts.length() > 1 { parse_uint_prefix(parts[1]).unwrap_or(0) } else { 0 }
+  let pat = if parts.length() > 2 { parse_uint_prefix(parts[2]).unwrap_or(0) } else { 0 }
+  Some((maj, min, pat))
+}
+
+fn semver_ge(v : (Int, Int, Int), maj : Int, min : Int, pat : Int) -> Bool {
+  if v.0 != maj { return v.0 > maj }
+  if v.1 != min { return v.1 > min }
+  v.2 >= pat
+}
+
+pub fn progress_supported(env : TermEnv) -> Bool {
+  let term_low = lower_ascii(env.term)
+  if term_low == "dumb" || term_low.starts_with("tmux") || term_low.starts_with("screen") {
+    return false
+  }
+  if env.tmux != "" || env.sty != "" || env.zellij != "" {
+    return false
+  }
+  if env.kitty_window_id != "" || env.wezterm_executable != "" {
+    return true
+  }
+  let prog = lower_ascii(env.term_program)
+  if prog != "" {
+    if prog == "ghostty" {
+      if env.term_program_version == "" { return true }
+      return match parse_semver(env.term_program_version) {
+        None => true
+        Some(v) => semver_ge(v, 1, 2, 0)
+      }
+    }
+    if prog == "iterm.app" {
+      return match parse_semver(env.term_program_version) {
+        Some(v) => semver_ge(v, 3, 6, 6)
+        None => false
+      }
+    }
+    if prog == "vscode" {
+      return true
+    }
+    return false
+  }
+  if env.wt_session != "" || lower_ascii(env.conemu_ansi) == "on" || term_low == "xterm-ghostty" {
+    return true
+  }
+  if lower_ascii(env.lc_terminal) == "iterm2" {
+    return match parse_semver(env.lc_terminal_version) {
+      Some(v) => semver_ge(v, 3, 6, 6)
+      None => false
+    }
+  }
+  if env.vte_version != "" {
+    return match parse_uint_prefix(env.vte_version) {
+      Some(v) => v >= 7900
+      None => false
+    }
+  }
+  false
+}
+
+pub fn progress_sequence(state : ProgressState) -> String {
+  match state {
+    Clear => "\u{001b}]9;4;0;0\u{001b}\\"
+    Working => "\u{001b}]9;4;3;0\u{001b}\\"
+    Blocked => "\u{001b}]9;4;4;100\u{001b}\\"
+    Error => "\u{001b}]9;4;2;100\u{001b}\\"
+  }
+}
+
+fn emit_progress(w : World, state : ProgressState) -> Unit {
+  let _ = os::stdout_write_str(w, progress_sequence(state))
+}

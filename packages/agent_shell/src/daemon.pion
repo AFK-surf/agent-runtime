@@ -208,10 +208,7 @@ fn route(w : World,s : Scope,h : Hub,p : Peer,req : c::Request) -> Result[Unit,S
   }
   let slot = match h.slots.get(p.slot) { Some(slot) => slot; None => return Err("open or attach first") }
   if session!="" && slot.session!=session { return Err("wrong session") }
-  let value = if method=="retune" {
-    let safe = protect(w,h.root,params)?
-    if params.get("approval_policy").is_none() { c::remove_keys(safe,["approval_policy"]) } else { safe }
-  } else { params }
+  let value = if method=="retune" { protect(w,h.root,params)? } else { params }
   submit(p,slot,req.id,method,value)
 }
 

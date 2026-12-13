@@ -1,0 +1,273 @@
+import "cellbuf"
+import "widgets"
+import "fs"
+
+// Dark theme palette and formatting helpers.
+struct Theme {
+  name : String
+  // Canvas and layers
+  base : Int
+  surface : Int
+  elevated : Int
+  panel : Int
+  // Text hierarchy
+  text : Int
+  text_dim : Int
+  muted : Int
+  subtle : Int
+  // Semantic colors
+  gold : Int
+  red : Int
+  teal : Int
+  amber : Int
+  purple : Int
+  purple_dim : Int
+  purple_bright : Int
+  cyan : Int
+  // Highlights and borders
+  highlight_low : Int
+  highlight_med : Int
+  highlight_high : Int
+  // Diff backgrounds
+  diff_delete_bg : Int
+  diff_insert_bg : Int
+  // Independent 9-color syntax palette (TokyoNight-derived)
+  syn_comment : Int
+  syn_keyword : Int
+  syn_function : Int
+  syn_variable : Int
+  syn_string : Int
+  syn_number : Int
+  syn_type : Int
+  syn_operator : Int
+  syn_punctuation : Int
+}
+
+fn Theme::dark() -> Theme {
+  Theme::{
+    name: "dark",
+    base: 0x030304,
+    surface: 0x040507,
+    elevated: 0x0F1216,
+    panel: 0x040406,
+    text: 0xE4E4E4,
+    text_dim: 0xBEBEBE,
+    muted: 0x81868F,
+    subtle: 0x5E646C,
+    gold: 0xEBD96E,
+    red: 0xDC5A64,
+    teal: 0x50B48C,
+    amber: 0xF1BD00,
+    purple: 0x9B7ECE,
+    purple_dim: 0x6E5A9A,
+    purple_bright: 0xC4A7E7,
+    cyan: 0x7DCFDF,
+    highlight_low: 0x12101C,
+    highlight_med: 0x242034,
+    highlight_high: 0x343048,
+    diff_delete_bg: 0x2D0F19,
+    diff_insert_bg: 0x0A231E,
+    syn_comment: 0x51597D,
+    syn_keyword: 0xBB9AF7,
+    syn_function: 0x7AA2F7,
+    syn_variable: 0xC8C8C8,
+    syn_string: 0x9ECE6A,
+    syn_number: 0xFF9E64,
+    syn_type: 0x0DB9D7,
+    syn_operator: 0x89DDFF,
+    syn_punctuation: 0x9ABDF5,
+  }
+}
+
+fn Theme::to_widgets_theme(self : Theme) -> widgets::Theme {
+  widgets::Theme::{
+    text: self.text,
+    background: self.base,
+    panel: self.panel,
+    accent: self.purple_bright,
+    muted: self.muted,
+    border: self.highlight_med,
+    focus_border: self.highlight_high,
+    active_green: self.teal,
+    warning_amber: self.gold,
+    error_red: self.red,
+    code_bg: self.surface,
+    diff_add: self.teal,
+    diff_del: self.red,
+    selection_bg: self.highlight_med,
+  }
+}
+
+fn clamp_channel(v : Int) -> Int {
+  if v < 0 { 0 } else if v > 255 { 255 } else { v }
+}
+
+// Per-channel linear interpolation: bg + (fg - bg) * alpha, rounded to nearest byte.
+fn blend_rgb(bg : Int, fg : Int, alpha : Double) -> Int {
+  let a = if alpha < 0.0 { 0.0 } else if alpha > 1.0 { 1.0 } else { alpha }
+  let br = (bg >> 16) & 0xFF
+  let bg_c = (bg >> 8) & 0xFF
+  let bb = bg & 0xFF
+  let fr = (fg >> 16) & 0xFF
+  let fg_c = (fg >> 8) & 0xFF
+  let fb = fg & 0xFF
+  let r = clamp_channel((br.to_double() + (fr - br).to_double() * a + 0.5).to_int())
+  let g = clamp_channel((bg_c.to_double() + (fg_c - bg_c).to_double() * a + 0.5).to_int())
+  let b = clamp_channel((bb.to_double() + (fb - bb).to_double() * a + 0.5).to_int())
+  (r << 16) | (g << 8) | b
+}
+
+fn chrome_caption_color(theme : Theme, focused : Bool) -> Int {
+  blend_rgb(theme.base, theme.text_dim, if focused { 0.6 } else { 0.4 })
+}
+
+// 5-stop context usage color gradient:
+// 0% TEXT -> 50..65% PURPLE_BRIGHT -> 75..85% GOLD -> 95..100% RED
+fn context_color(theme : Theme, pct : Double) -> Int {
+  if pct <= 0.0 { return theme.text }
+  if pct < 50.0 { return blend_rgb(theme.text, theme.purple_bright, pct / 50.0) }
+  if pct <= 65.0 { return theme.purple_bright }
+  if pct < 75.0 { return blend_rgb(theme.purple_bright, theme.gold, (pct - 65.0) / 10.0) }
+  if pct <= 85.0 { return theme.gold }
+  if pct < 95.0 { return blend_rgb(theme.gold, theme.red, (pct - 85.0) / 10.0) }
+  theme.red
+}
+
+fn pad2(n : Int64) -> String {
+  if n < 10L { "0" + n.to_string() } else { n.to_string() }
+}
+
+// Duration format: <10s -> 5.2s, <60s -> 32s, <60m -> 2m5s, else -> 1h2m
+fn format_duration(ms : Int64) -> String {
+  let clamped = if ms < 0L { 0L } else { ms }
+  if clamped < 10000L {
+    let tenths = (clamped + 50L) / 100L
+    if tenths >= 100L { return "10s" }
+    return (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + "s"
+  }
+  let secs = clamped / 1000L
+  if secs < 60L { return secs.to_string() + "s" }
+  let mins = secs / 60L
+  if mins < 60L { return mins.to_string() + "m" + (secs % 60L).to_string() + "s" }
+  let hours = mins / 60L
+  hours.to_string() + "h" + (mins % 60L).to_string() + "m"
+}
+
+// Turn-status token format (lowercase k/m suffix):
+// <1000 -> 842, <10k -> 8.42k, <100k -> 10.1k, <1m -> 123k, <10m -> 1.23m, else -> 10.1m
+fn format_turn_tokens(n : Int64) -> String {
+  let v = if n < 0L { 0L } else { n }
+  if v < 1000L { return v.to_string() }
+  if v < 10000L {
+    let hundredths = (v + 5L) / 10L
+    if hundredths >= 1000L { return "10.0k" }
+    return (hundredths / 100L).to_string() + "." + pad2(hundredths % 100L) + "k"
+  }
+  if v < 100000L {
+    let tenths = (v + 50L) / 100L
+    if tenths >= 1000L { return "100k" }
+    return (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + "k"
+  }
+  if v < 1000000L { return (v / 1000L).to_string() + "k" }
+  if v < 10000000L {
+    let hundredths = (v + 5000L) / 10000L
+    if hundredths >= 1000L { return "10.0m" }
+    return (hundredths / 100L).to_string() + "." + pad2(hundredths % 100L) + "m"
+  }
+  let tenths = (v + 50000L) / 100000L
+  (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + "m"
+}
+
+// Context-bar token format (uppercase K/M suffix):
+// <1000 -> 842, <10k -> 8.5K, <1m -> 128K, <10m -> 1.0M, else -> 12M
+fn fmt_context_tokens(n : Int64) -> String {
+  let v = if n < 0L { 0L } else { n }
+  if v < 1000L { return v.to_string() }
+  if v < 10000L {
+    let tenths = (v + 50L) / 100L
+    if tenths >= 100L { return "10K" }
+    return (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + "K"
+  }
+  if v < 1000000L { return (v / 1000L).to_string() + "K" }
+  if v < 10000000L {
+    let tenths = (v + 50000L) / 100000L
+    if tenths >= 100L { return "10M" }
+    return (tenths / 10L).to_string() + "." + (tenths % 10L).to_string() + "M"
+  }
+  (v / 1000000L).to_string() + "M"
+}
+
+fn spinner_glyph(frame : Int) -> String {
+  let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+  frames[((frame % 8) + 8) % 8]
+}
+
+fn abbreviate_path(path : String, home : String, max_cols : Int) -> String {
+  if path == "" || max_cols <= 0 { return "" }
+  let mut display = path
+  if home != "" {
+    if path == home { display = "~" }
+    else if path.starts_with(home + "/") { display = "~" + path.slice(home.length(), path.length()) }
+  }
+  if widgets::columns(display) <= max_cols { return display }
+  let parts = display.split("/")
+  if parts.length() > 2 {
+    let out : Array[String] = []
+    for i in 0..parts.length() {
+      let seg = parts[i]
+      if i == 0 || i == parts.length() - 1 || seg == "" || seg == "~" {
+        out.push(seg)
+      } else {
+        out.push(widgets::slice(seg, 0, 1))
+      }
+    }
+    display = out.join("/")
+  }
+  if widgets::columns(display) <= max_cols { display } else { widgets::truncate(display, max_cols) }
+}
+
+fn parse_git_head(raw : String) -> String {
+  let line = raw.trim()
+  if line == "" { return "" }
+  if line.starts_with("ref: refs/heads/") {
+    return line.slice(16, line.length()).trim()
+  }
+  if line.starts_with("ref: ") {
+    let r = line.slice(5, line.length()).trim()
+    let parts = r.split("/")
+    return if parts.length() > 0 { parts[parts.length() - 1] } else { r }
+  }
+  if line.length() >= 7 { return line.slice(0, 7) }
+  line
+}
+
+// Read current git branch using pure fs::read_file (called on background worker only).
+fn read_git_branch(w : World, cwd : String) -> String {
+  if cwd == "" { return "" }
+  let mut dir = cwd
+  for _ in 0..8 {
+    let head_path = dir + "/.git/HEAD"
+    if fs::read_file(w, head_path) is Ok(bytes) {
+      return parse_git_head(bytes.to_string())
+    }
+    if fs::read_file(w, dir + "/.git") is Ok(bytes) {
+      let text = bytes.to_string().trim()
+      if text.starts_with("gitdir:") {
+        let gd = text.slice(7, text.length()).trim()
+        let resolved = if gd.starts_with("/") { gd } else { dir + "/" + gd }
+        if fs::read_file(w, resolved + "/HEAD") is Ok(hb) {
+          return parse_git_head(hb.to_string())
+        }
+      }
+    }
+    let mut slash = dir.length()
+    while slash > 0 && dir.code_unit_at(slash - 1) != 47 { slash -= 1 }
+    if slash <= 1 { break }
+    dir = dir.slice(0, slash - 1)
+  }
+  ""
+}
+
+fn cell_style(fg : Int, bg : Int, attrs : Int) -> cellbuf::Style {
+  widgets::style(fg, bg, attrs)
+}

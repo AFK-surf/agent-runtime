@@ -1,0 +1,300 @@
+import "agent_core" as c
+import "pion_auth"
+import "fs"
+
+fn mock_http_reply(status : Int, body : String) -> Result[(Int, String), String] {
+  Ok((status, body))
+}
+
+fn send_http_response(w : World, fd : Int, body : String) -> Unit {
+  let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+  body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body
+  let _ = tcp_write(w, fd, resp)
+}
+
+fn oauth_four_providers_case(w : World, dir : String) -> Result[Unit, String] {
+  let root = open_home(w, dir + "/home")?
+  let init_list = login_providers(w, root)?
+  require(init_list.length() == 4, "4 subscription providers")
+  for p in init_list { require(!p.signed_in, "initially signed out: " + p.id) }
+
+  // 1. Codex PKCE login + token refresh + ChatGPT-Account-ID header
+  let pkce = pion_auth::generate_pkce(w)?
+  let codex_at = "codex-at-" + "11111111"
+  let codex_rt = "codex-rt-" + "22222222"
+  let codex_at2 = "codex-at-" + "33333333"
+  let codex_http = fn(_m : String, _u : String, _h : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    if body.contains("grant_type=authorization_code") {
+      mock_http_reply(200, c::encode(c::obj([
+        ("access_token", c::str(codex_at)),
+        ("refresh_token", c::str(codex_rt)),
+        ("expires_in", c::num(60L)),
+      ])))
+    } else {
+      mock_http_reply(200, c::encode(c::obj([
+        ("access_token", c::str(codex_at2)),
+        ("refresh_token", c::str(codex_rt)),
+        ("expires_in", c::num(3600L)),
+      ])))
+    }
+  }
+  complete_codex_login_with(
+    w,
+    root,
+    "http://localhost:1455/auth/callback?code=authcode-1&state=" + pkce.state,
+    pkce,
+    true,
+    codex_http,
+  )?
+  let auth_rows = auth_list(w, root)?
+  require(auth_rows.length() == 1 && auth_rows[0].0 == "codex" && auth_rows[0].1 == "oauth", "codex auth_list oauth")
+  require(c::text(config(w, root)?, "default_provider") == "codex", "default_provider switched to codex")
+
+  // Force due expiry + add account_id to test refresh + ChatGPT-Account-ID injection
+  let saved_codex = c::field(c::field(credentials(w, root)?, "codex"), "oauth")
+  let stale_codex = c::put(c::put(saved_codex, "expires_at_ms", c::num(1L)), "account_id", c::str("acct-test-99"))
+  store_oauth(w, root, "codex", stale_codex)?
+  let codex_exec = provider_with_http(w, root, config(w, root)?, "codex", "", credentials(w, root)?, codex_http)?
+  require(c::text(c::field(codex_exec, "auth"), "kind") == "key_file", "codex uses key_file for kernel")
+  require(c::text(c::field(codex_exec, "auth"), "path") == root + "/tokens/codex.token", "codex token path")
+  require(c::text(c::field(codex_exec, "headers"), "ChatGPT-Account-ID") == "acct-test-99", "ChatGPT-Account-ID header")
+  require(read_text(w, root + "/tokens/codex.token")?.trim() == codex_at2, "codex.token refreshed")
+
+  // 2. Copilot Device Code login + short-lived Copilot API token exchange + base_url override
+  let gh_at = "copilot-gh-" + "44444444"
+  let cp_tok1 = "copilot-api-" + "55555555"
+  let cp_tok2 = "copilot-api-" + "66666666"
+  let mut cp_poll_n = 0
+  let mut cp_exch_n = 0
+  let cp_http = fn(method : String, target : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] {
+    if target.contains("/login/device/code") {
+      mock_http_reply(200, c::encode(c::obj([
+        ("device_code", c::str("dev-cp-1")),
+        ("user_code", c::str("ABCD-1234")),
+        ("verification_uri", c::str("https://github.com/login/device")),
+        ("expires_in", c::num(900L)),
+        ("interval", c::num(1L)),
+      ])))
+    } else if target.contains("/login/oauth/access_token") {
+      cp_poll_n += 1
+      if cp_poll_n == 1 {
+        mock_http_reply(200, c::encode(c::obj([("error", c::str("authorization_pending"))])))
+      } else {
+        mock_http_reply(200, c::encode(c::obj([("access_token", c::str(gh_at))])))
+      }
+    } else if method == "GET" && target.contains("copilot_internal") {
+      cp_exch_n += 1
+      let tok = if cp_exch_n == 1 { cp_tok1 } else { cp_tok2 }
+      let exp_s = (clock_now_ms(w) / 1000L) + 1800L
+      mock_http_reply(200, c::encode(c::obj([
+        ("token", c::str(tok)),
+        ("expires_at", c::num(exp_s)),
+        ("endpoints", c::obj([("api", c::str("https://api.enterprise.githubcopilot.com"))])),
+      ])))
+    } else {
+      Err("unexpected url: " + target)
+    }
+  }
+  let cp_sess = start_device_login_with(w, "copilot", cp_http)?
+  require(cp_sess.grant.user_code == "ABCD-1234", "copilot user_code")
+  require(poll_device_login_with(w, root, cp_sess, true, cp_http)? is Pending(false), "copilot pending first")
+  require(poll_device_login_with(w, root, cp_sess, true, cp_http)? is Completed("copilot"), "copilot completed")
+  // Expire cached copilot_token to verify auto-exchange in provider_with_http
+  let saved_cp = c::field(c::field(credentials(w, root)?, "copilot"), "oauth")
+  store_oauth(w, root, "copilot", c::put(saved_cp, "copilot_expires_at_ms", c::num(1L)))?
+  let cp_exec = provider_with_http(w, root, config(w, root)?, "copilot", "", credentials(w, root)?, cp_http)?
+  require(c::text(c::field(cp_exec, "auth"), "value") == cp_tok2, "copilot exchanged token")
+  require(c::text(cp_exec, "base_url") == "https://api.enterprise.githubcopilot.com", "copilot dynamic api_base_url")
+  require(c::text(c::field(cp_exec, "headers"), "Copilot-Integration-Id") == "vscode-chat", "copilot integration header")
+  require(c::text(c::field(cp_exec, "headers"), "Editor-Version") == "vscode/1.95.0", "copilot editor header")
+
+  // 3. OpenCode Go Device Code login + refresh
+  let oc_at1 = "oc-at-" + "77777777"
+  let oc_rt1 = "oc-rt-" + "88888888"
+  let oc_at2 = "oc-at-" + "99999999"
+  let oc_http = fn(_m : String, target : String, _h : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    if target.ends_with("/auth/device/code") {
+      mock_http_reply(200, c::encode(c::obj([
+        ("device_code", c::str("dev-oc-1")),
+        ("user_code", c::str("OC-9999")),
+        ("verification_uri", c::str("/device")),
+        ("expires_in", c::num(600L)),
+        ("interval", c::num(1L)),
+      ])))
+    } else if body.contains("grant_type=refresh_token") {
+      require(body.contains("client_id=mar"), "opencode client_id=mar")
+      mock_http_reply(200, c::encode(c::obj([
+        ("access_token", c::str(oc_at2)),
+        ("refresh_token", c::str(oc_rt1)),
+        ("expires_in", c::num(864000L)),
+      ])))
+    } else {
+      mock_http_reply(200, c::encode(c::obj([
+        ("access_token", c::str(oc_at1)),
+        ("refresh_token", c::str(oc_rt1)),
+        ("expires_in", c::num(60L)),
+        ("org_id", c::str("org-1")),
+      ])))
+    }
+  }
+  let oc_sess = start_device_login_with(w, "opencode-go", oc_http)?
+  require(poll_device_login_with(w, root, oc_sess, false, oc_http)? is Completed("opencode-go"), "opencode-go completed")
+  let saved_oc = c::field(c::field(credentials(w, root)?, "opencode-go"), "oauth")
+  store_oauth(w, root, "opencode-go", c::put(saved_oc, "expires_at_ms", c::num(1L)))?
+  let oc_exec = provider_with_http(w, root, config(w, root)?, "opencode-go", "", credentials(w, root)?, oc_http)?
+  require(c::text(c::field(oc_exec, "auth"), "value") == oc_at2, "opencode-go refreshed")
+
+  // 4. Kimi Device Code login + refresh
+  let km_at1 = "km-at-" + "12121212"
+  let km_rt1 = "km-rt-" + "34343434"
+  let km_at2 = "km-at-" + "56565656"
+  let km_http = fn(_m : String, target : String, headers : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    let mut has_mar_platform = false
+    for kv in headers { if kv.0 == "X-Msh-Platform" && kv.1 == "mar" { has_mar_platform = true } }
+    require(has_mar_platform, "kimi X-Msh-Platform: mar")
+    if target.ends_with("/api/oauth/device_authorization") {
+      mock_http_reply(200, c::encode(c::obj([
+        ("device_code", c::str("dev-km-1")),
+        ("user_code", c::str("KM-7777")),
+        ("verification_uri", c::str("https://auth.kimi.com/verify")),
+        ("expires_in", c::num(600L)),
+        ("interval", c::num(1L)),
+      ])))
+    } else if body.contains("grant_type=refresh_token") {
+      mock_http_reply(200, c::encode(c::obj([
+        ("access_token", c::str(km_at2)),
+        ("refresh_token", c::str(km_rt1)),
+        ("expires_in", c::num(900L)),
+      ])))
+    } else {
+      mock_http_reply(200, c::encode(c::obj([
+        ("access_token", c::str(km_at1)),
+        ("refresh_token", c::str(km_rt1)),
+        ("expires_in", c::num(60L)),
+      ])))
+    }
+  }
+  let km_sess = start_device_login_with(w, "kimi", km_http)?
+  require(km_sess.device_id != "", "kimi generated device_id")
+  require(poll_device_login_with(w, root, km_sess, false, km_http)? is Completed("kimi"), "kimi completed")
+  let saved_km = c::field(c::field(credentials(w, root)?, "kimi"), "oauth")
+  store_oauth(w, root, "kimi", c::put(saved_km, "expires_at_ms", c::num(1L)))?
+  let km_exec = provider_with_http(w, root, config(w, root)?, "kimi", "", credentials(w, root)?, km_http)?
+  require(c::text(c::field(km_exec, "auth"), "value") == km_at2, "kimi refreshed")
+
+  // 5. All 4 providers now report signed_in == true
+  let after_list = login_providers(w, root)?
+  for p in after_list { require(p.signed_in, "signed in: " + p.id) }
+
+  // 6. Protection redaction includes access_token, refresh_token, copilot_token
+  let protected = protect(
+    w,
+    root,
+    c::obj([
+      ("execution", cp_exec),
+      ("system_prompt", c::str("leak check: " + gh_at + " " + codex_rt + " " + cp_tok2)),
+    ]),
+  )?
+  let prompt_out = c::text(protected, "system_prompt")
+  require(!prompt_out.contains(gh_at), "gh access_token redacted")
+  require(!prompt_out.contains(codex_rt), "codex refresh_token redacted")
+  require(!prompt_out.contains(cp_tok2), "copilot_token redacted")
+  Ok(())
+}
+
+fn oauth_import_and_loopback_case(w : World, dir : String) -> Result[Unit, String] {
+  let root = open_home(w, dir + "/home")?
+  let auth_file = dir + "/mock-codex-auth.json"
+  let imp_at = "imp-at-" + "aaaaaaaa"
+  let imp_rt = "imp-rt-" + "bbbbbbbb"
+  let payload = c::encode(c::obj([
+    ("tokens", c::obj([
+      ("access_token", c::str(imp_at)),
+      ("refresh_token", c::str(imp_rt)),
+      ("account_id", c::str("acct-imported-1")),
+    ])),
+  ]))
+  fs::write_atomic(w, auth_file, payload.to_bytes())?
+  import_codex_cli_from(w, root, auth_file, true)?
+  let saved = c::field(c::field(credentials(w, root)?, "codex"), "oauth")
+  require(c::text(saved, "access_token") == imp_at, "imported access_token")
+  require(c::text(saved, "account_id") == "acct-imported-1", "imported account_id")
+  require(read_text(w, root + "/tokens/codex.token")?.trim() == imp_at, "imported codex.token")
+
+  // Real loopback TCP HTTP mock server exercising pion_auth::http_request end-to-end
+  let srv_fd = tcp_listen(w, "127.0.0.1", 0)
+  require(srv_fd >= 0, "loopback listen")
+  let port = tcp_local_port(w, srv_fd)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let lb_at = "loopback-at-" + "cccccccc"
+  let lb_rt = "loopback-rt-" + "dddddddd"
+  let mut lb_err = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      for _ in 0..2 {
+        let fd = tcp_accept(w, srv_fd)
+        if fd < 0 { break }
+        let req = tcp_read(w, fd, 4096)
+        if req.contains("/auth/device/code") {
+          send_http_response(w, fd, c::encode(c::obj([
+            ("device_code", c::str("dev-lb-1")),
+            ("user_code", c::str("LB-2026")),
+            ("verification_uri", c::str("/verify")),
+            ("expires_in", c::num(600L)),
+            ("interval", c::num(1L)),
+          ])))
+        } else {
+          send_http_response(w, fd, c::encode(c::obj([
+            ("access_token", c::str(lb_at)),
+            ("refresh_token", c::str(lb_rt)),
+            ("expires_in", c::num(3600L)),
+          ])))
+        }
+        tcp_close(w, fd)
+      }
+      tcp_close(w, srv_fd)
+    })
+    let cfg = pion_auth::OpenCodeConfig::{ origin: base, client_id: "mar", user_agent: "mar" }
+    let http = fn(m : String, u : String, h : Array[(String, String)], b : String) -> Result[(Int, String), String] {
+      pion_auth::http_request(w, m, u, h, b)
+    }
+    match pion_auth::start_opencode_device(cfg, http) {
+      Ok(grant) => {
+        if grant.user_code != "LB-2026" || grant.verification_url != base + "/verify" {
+          lb_err = "loopback grant mismatch"
+        } else {
+          match pion_auth::poll_opencode_device(cfg, grant.device_code, http) {
+            Ok(Token(_)) => ()
+            Ok(_) => lb_err = "expected token"
+            Err(e) => lb_err = e
+          }
+        }
+      }
+      Err(e) => lb_err = e
+    }
+  })
+  if lb_err != "" { return Err(lb_err) }
+  Ok(())
+}
+
+test "oauth_four_providers_login_refresh_and_copilot_exchange" (w : World) {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "mar-oauth-four-*") {
+    Ok(dir) => {
+      let result = oauth_four_providers_case(w, dir)
+      let _ = fs::remove_all(w, dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}
+
+test "oauth_import_codex_cli_auth_and_real_loopback_http" (w : World) {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "mar-oauth-imp-*") {
+    Ok(dir) => {
+      let result = oauth_import_and_loopback_case(w, dir)
+      let _ = fs::remove_all(w, dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}

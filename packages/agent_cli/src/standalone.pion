@@ -3,7 +3,6 @@ import "agent_core" as c
 import "agent_shell" as shell
 import "json"
 import "os"
-import "proc"
 
 fn parse(argv : Array[String],cmd : String) -> Result[json::Json,String] {
   let mut options = c::obj()
@@ -19,17 +18,15 @@ fn parse(argv : Array[String],cmd : String) -> Result[json::Json,String] {
       "--provider" => "provider"
       "--model" => "model"
       "--session" => "session_id"
-      "--approval" => "approval"
       "--cwd" => "cwd"
       "--limit" => "limit"
       "--continue" => "continue"
-      "--inline" => "inline"
       "--json" => "json"
       "--no-daemon" => "no_daemon"
       "--no-agents-md" => "no_agents_md"
       _ => return Err("unknown option: "+arg+"; see mar --help")
     }
-    if c::includes(["inline","continue","json","no_daemon","no_agents_md"],key) {
+    if c::includes(["continue","json","no_daemon","no_agents_md"],key) {
       options=c::put(options,key,c::flag(true))
       continue
     }
@@ -63,15 +60,13 @@ fn connect(w : World,s : Scope,root : String,cmd : String,args : json::Json) -> 
 
 fn standalone(w : World,argv : Array[String],cmd : String) -> Result[Unit,String] {
   if cmd=="--help" || cmd=="help" || cmd=="-h" {
-    out(w,"mar [-p PROMPT] | run PROMPT | chat | tui [--inline] | resume [ID] | sessions [--limit N] [--json]\n"+
+    out(w,"mar [-p PROMPT] | run PROMPT | chat | tui | resume [ID] | sessions [--limit N] [--json]\n"+
       "  --provider NAME --model MODEL --session ID | --continue --cwd DIR\n"+
-      "  --approval ask|auto|read_only --json --no-daemon --no-agents-md\n"+
-      "mar gui [--session ID] [--cwd DIR] [--provider NAME] [--model MODEL] [--approval POLICY] [--theme light|dark] [--no-agents-md]\n"+
+      "  --json --no-daemon --no-agents-md\n"+
       "mar auth set|list|remove | config path|show|set | mcp list|add|remove | daemon start|stop|status\n"+
       "agent-runtime monoid-rpc | run < request.json | inspect DATA_DIR SESSION_ID")
     return Ok(())
   }
-  if cmd=="gui" { return desktop(w,argv) }
   let name = if cmd=="" || cmd.starts_with("-") { "chat" } else { cmd }
   if !c::includes(["auth","config","mcp","daemon","sessions","chat","tui","resume","run"],name) { return Err("see mar --help") }
   let tty = os::isatty(w,0) && os::isatty(w,1)
@@ -89,37 +84,7 @@ fn standalone(w : World,argv : Array[String],cmd : String) -> Result[Unit,String
   let headless = args.get("prompt").is_some() || c::enabled(args,"json")
   if name=="tui" && headless { return Err("use mar chat for -p or --json") }
   if name=="tui" || (implicit && tty && !headless) { return mar_tui::run(w,root,args) }
-  if c::enabled(args,"inline") { return Err("--inline requires interactive mar or mar tui") }
   let result : Array[Result[Unit,String]] = []
   scope(w,fn(s : Scope) -> Unit { result.push(connect(w,s,root,name,args)) })
   result[0]
-}
-
-fn desktop(w : World,argv : Array[String]) -> Result[Unit,String] {
-  let exe = os::current_exe(w)?
-  let mut i = exe.length()
-  while i>0 && exe.code_unit_at(i-1)!=47 { i-=1 }
-  let sibling = exe.slice(0,i)+"mar-gui"
-  let mut bin = ""
-  for path in [env_get(w,"MAR_GUI_BIN").unwrap_or(""),sibling,"mar-gui"] {
-    if path!="" && proc::look_path(w,path) is Ok(found) { bin=found; break }
-  }
-  if bin=="" { return Err("Install mar-gui beside mar or on PATH, or build it with pionc build --locked --release apps/mar_gui_app -o mar-gui and set MAR_GUI_BIN.") }
-  let root = shell::home(w)?
-  let args = [bin,"--mar-bin",exe,"--mar-home",root]
-  i=2
-  while i<argv.length() {
-    let key = argv[i]
-    args.push(key)
-    i+=1
-    if key=="--no-agents-md" { continue }
-    if !c::includes(["--session","--cwd","--provider","--model","--approval","--theme"],key) { return Err("unknown gui option") }
-    if i>=argv.length() || argv[i]=="" { return Err("missing value for "+key) }
-    args.push(argv[i])
-    i+=1
-  }
-  let opts = proc::spawn_options()
-  opts.env_set.set("MAR_HOME",root)
-  proc::exec_replace(w,args,opts)?
-  Ok(())
 }

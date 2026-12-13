@@ -89,7 +89,7 @@ pub fn parse_request(line : String,local : Bool = false) -> Result[Request,Strin
   if (id.as_str().is_none() && id.as_i64().is_none()) || params.as_obj().is_none() || text(value,"jsonrpc","2.0") != "2.0" {
     return Err("Invalid request")
   }
-  if !(local && includes(["approve_tool","daemon_ping","daemon_stop","list_sessions","attach","detach"],method)) && !includes(["open","status","prompt","steer","cancel","compact","retune","background_tools","query_history","shutdown"],method) {
+  if !(local && includes(["daemon_ping","daemon_stop","list_sessions","attach","detach"],method)) && !includes(["open","status","prompt","steer","cancel","compact","retune","background_tools","query_history","shutdown"],method) {
     return Err("Method not found")
   }
   Ok(Request::{id:id,method:method,params:params})

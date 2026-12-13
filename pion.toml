@@ -26,4 +26,4 @@ app = { git = "https://github.com/AFK-surf/pion-tui.git", tag = "v0.1.0", subdir
 input = { git = "https://github.com/AFK-surf/pion-tui.git", tag = "v0.1.0", subdir = "packages/input" }
 widgets = { git = "https://github.com/AFK-surf/pion-tui.git", tag = "v0.1.0", subdir = "packages/widgets" }
 tuitest = { git = "https://github.com/AFK-surf/pion-tui.git", tag = "v0.1.0", subdir = "packages/tuitest" }
-pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "750060ca767700a1e5edca30c6d9b5c17274acea", subdir = "packages/pion_auth" }
+pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "c5001e7885629ba5d6b7e6ec5d989e5d67adaf02", subdir = "packages/pion_auth" }

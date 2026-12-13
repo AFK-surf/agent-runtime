@@ -41,6 +41,7 @@ fn auth_login(w : World,root : String,argv : Array[String]) -> Result[Unit,Strin
     if provider!="codex" { return Err("--import is only supported for codex") }
     shell::import_codex_cli_login(w,root,true)?
     out(w,"Signed in to codex (imported from ~/.codex/auth.json)")
+    out(w,"Note: imported credentials share a refresh token chain with Codex CLI; run `mar auth login codex` for an independent session.")
     return Ok(())
   }
   if provider=="codex" {

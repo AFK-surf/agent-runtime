@@ -102,8 +102,8 @@ subdir = "packages/markdown"
 [[package]]
 name = "pion_auth"
 git = "https://github.com/AFK-surf/pion-auth.git"
-ref = "rev:750060ca767700a1e5edca30c6d9b5c17274acea"
-rev = "750060ca767700a1e5edca30c6d9b5c17274acea"
+ref = "rev:c5001e7885629ba5d6b7e6ec5d989e5d67adaf02"
+rev = "c5001e7885629ba5d6b7e6ec5d989e5d67adaf02"
 subdir = "packages/pion_auth"
 
 [[package]]

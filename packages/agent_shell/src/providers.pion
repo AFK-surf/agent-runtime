@@ -126,29 +126,33 @@ fn refresh_codex_oauth(
   oauth : json::Json,
   http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
 ) -> Result[(String, String), String] {
-  let now_ms = clock_now_ms(w)
-  let mut access = c::text(oauth, "access_token")
-  let refresh = c::text(oauth, "refresh_token")
-  let expires_at = c::count(oauth, "expires_at_ms")
-  let life = c::count(oauth, "life_ms", 3600000L)
-  let mut account_id = c::text(oauth, "account_id")
-  let needs_refresh = refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms))
-  if needs_refresh {
-    match pion_auth::refresh_codex_token(codex_config(w), refresh, http) {
-      Ok(tok) => {
-        let updated = oauth_record_from_tokens(now_ms, tok, "", oauth)
-        access = tok.access_token
-        account_id = c::text(updated, "account_id")
-        if root != "" { store_oauth(w, root, name, updated)? }
-      }
-      Err(Refused(_, msg)) => return Err("Codex OAuth refresh refused (" + msg + "); run mar auth login codex")
-      Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
-        return Err("Codex OAuth refresh failed: " + msg)
+  with_oauth_lock(w, root, name, oauth, fn(latest : json::Json) -> Result[((String, String), Option[json::Json]), String] {
+    let now_ms = clock_now_ms(w)
+    let mut access = c::text(latest, "access_token")
+    let refresh = c::text(latest, "refresh_token")
+    let expires_at = c::count(latest, "expires_at_ms")
+    let life = c::count(latest, "life_ms", 3600000L)
+    let mut account_id = c::text(latest, "account_id")
+    let mut to_store : Option[json::Json] = None
+    let needs_refresh = refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms))
+    if needs_refresh {
+      match pion_auth::refresh_codex_token(codex_config(w), refresh, http) {
+        Ok(tok) => {
+          let updated = oauth_record_from_tokens(now_ms, tok, "", latest)
+          access = tok.access_token
+          account_id = c::text(updated, "account_id")
+          if root != "" { let _ = write_codex_token_file(w, root, access)? }
+          to_store = Some(updated)
+        }
+        Err(Refused(_, msg)) => return Err("Codex OAuth refresh refused (" + msg + "); run mar auth login codex")
+        Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
+          return Err("Codex OAuth refresh failed: " + msg)
+        }
       }
     }
-  }
-  if access == "" { return Err("Codex OAuth missing access token; run mar auth login codex") }
-  Ok((access, account_id))
+    if access == "" { return Err("Codex OAuth missing access token; run mar auth login codex") }
+    Ok(((access, account_id), to_store))
+  })
 }
 
 fn refresh_copilot_oauth(
@@ -158,28 +162,31 @@ fn refresh_copilot_oauth(
   oauth : json::Json,
   http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
 ) -> Result[(String, String), String] {
-  let now_ms = clock_now_ms(w)
-  let gh_tok = c::text(oauth, "access_token")
-  let mut cp_tok = c::text(oauth, "copilot_token")
-  let cp_exp = c::count(oauth, "copilot_expires_at_ms")
-  let mut api_base = c::text(oauth, "api_base_url")
-  if cp_tok == "" || cp_exp <= 0L || cp_exp - now_ms < 300000L {
-    match pion_auth::exchange_copilot_token(copilot_config(w), gh_tok, http) {
-      Ok(sess) => {
-        cp_tok = sess.token
-        api_base = sess.api_base_url
-        let mut updated = c::put(c::put(oauth, "copilot_token", c::str(sess.token)), "copilot_expires_at_ms", c::num(sess.expires_at_ms))
-        if api_base != "" { updated = c::put(updated, "api_base_url", c::str(api_base)) }
-        if root != "" { store_oauth(w, root, name, updated)? }
-      }
-      Err(Refused(_, msg)) => return Err("Copilot token exchange refused (" + msg + "); run mar auth login copilot")
-      Err(Transient(msg)) => if cp_tok == "" || cp_exp <= now_ms {
-        return Err("Copilot token exchange failed: " + msg)
+  with_oauth_lock(w, root, name, oauth, fn(latest : json::Json) -> Result[((String, String), Option[json::Json]), String] {
+    let now_ms = clock_now_ms(w)
+    let gh_tok = c::text(latest, "access_token")
+    let mut cp_tok = c::text(latest, "copilot_token")
+    let cp_exp = c::count(latest, "copilot_expires_at_ms")
+    let mut api_base = c::text(latest, "api_base_url")
+    let mut to_store : Option[json::Json] = None
+    if cp_tok == "" || cp_exp <= 0L || cp_exp - now_ms < 300000L {
+      match pion_auth::exchange_copilot_token(copilot_config(w), gh_tok, http) {
+        Ok(sess) => {
+          cp_tok = sess.token
+          api_base = sess.api_base_url
+          let mut updated = c::put(c::put(latest, "copilot_token", c::str(sess.token)), "copilot_expires_at_ms", c::num(sess.expires_at_ms))
+          if api_base != "" { updated = c::put(updated, "api_base_url", c::str(api_base)) }
+          to_store = Some(updated)
+        }
+        Err(Refused(_, msg)) => return Err("Copilot token exchange refused (" + msg + "); run mar auth login copilot")
+        Err(Transient(msg)) => if cp_tok == "" || cp_exp <= now_ms {
+          return Err("Copilot token exchange failed: " + msg)
+        }
       }
     }
-  }
-  if cp_tok == "" { return Err("missing Copilot session token; run mar auth login copilot") }
-  Ok((cp_tok, api_base))
+    if cp_tok == "" { return Err("missing Copilot session token; run mar auth login copilot") }
+    Ok(((cp_tok, api_base), to_store))
+  })
 }
 
 fn refresh_opencode_oauth(
@@ -189,27 +196,30 @@ fn refresh_opencode_oauth(
   oauth : json::Json,
   http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
 ) -> Result[String, String] {
-  let now_ms = clock_now_ms(w)
-  let mut access = c::text(oauth, "access_token")
-  let refresh = c::text(oauth, "refresh_token")
-  let expires_at = c::count(oauth, "expires_at_ms")
-  let life = c::count(oauth, "life_ms", 3600000L)
-  let margin = if life >= 6L * 86400000L { 3L * 86400000L } else { 300000L }
-  if refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms, margin)) {
-    match pion_auth::refresh_opencode_token(opencode_config(w), refresh, http) {
-      Ok(tok) => {
-        let updated = oauth_record_from_tokens(now_ms, tok, "", oauth)
-        access = tok.access_token
-        if root != "" { store_oauth(w, root, name, updated)? }
-      }
-      Err(Refused(_, msg)) => return Err("OpenCode OAuth refresh refused (" + msg + "); run mar auth login opencode-go")
-      Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
-        return Err("OpenCode OAuth refresh failed: " + msg)
+  with_oauth_lock(w, root, name, oauth, fn(latest : json::Json) -> Result[(String, Option[json::Json]), String] {
+    let now_ms = clock_now_ms(w)
+    let mut access = c::text(latest, "access_token")
+    let refresh = c::text(latest, "refresh_token")
+    let expires_at = c::count(latest, "expires_at_ms")
+    let life = c::count(latest, "life_ms", 3600000L)
+    let margin = if life >= 6L * 86400000L { 3L * 86400000L } else { 300000L }
+    let mut to_store : Option[json::Json] = None
+    if refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms, margin)) {
+      match pion_auth::refresh_opencode_token(opencode_config(w), refresh, http) {
+        Ok(tok) => {
+          let updated = oauth_record_from_tokens(now_ms, tok, "", latest)
+          access = tok.access_token
+          to_store = Some(updated)
+        }
+        Err(Refused(_, msg)) => return Err("OpenCode OAuth refresh refused (" + msg + "); run mar auth login opencode-go")
+        Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
+          return Err("OpenCode OAuth refresh failed: " + msg)
+        }
       }
     }
-  }
-  if access == "" { return Err("OpenCode OAuth missing access token; run mar auth login opencode-go") }
-  Ok(access)
+    if access == "" { return Err("OpenCode OAuth missing access token; run mar auth login opencode-go") }
+    Ok((access, to_store))
+  })
 }
 
 fn refresh_kimi_oauth(
@@ -219,27 +229,30 @@ fn refresh_kimi_oauth(
   oauth : json::Json,
   http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
 ) -> Result[String, String] {
-  let now_ms = clock_now_ms(w)
-  let mut access = c::text(oauth, "access_token")
-  let refresh = c::text(oauth, "refresh_token")
-  let expires_at = c::count(oauth, "expires_at_ms")
-  let life = c::count(oauth, "life_ms", 900000L)
-  let device_id = c::text(oauth, "device_id")
-  if refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms)) {
-    match pion_auth::refresh_kimi_token(kimi_config(w), device_id, refresh, http) {
-      Ok(tok) => {
-        let updated = oauth_record_from_tokens(now_ms, tok, device_id, oauth)
-        access = tok.access_token
-        if root != "" { store_oauth(w, root, name, updated)? }
-      }
-      Err(Refused(_, msg)) => return Err("Kimi OAuth refresh refused (" + msg + "); run mar auth login kimi")
-      Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
-        return Err("Kimi OAuth refresh failed: " + msg)
+  with_oauth_lock(w, root, name, oauth, fn(latest : json::Json) -> Result[(String, Option[json::Json]), String] {
+    let now_ms = clock_now_ms(w)
+    let mut access = c::text(latest, "access_token")
+    let refresh = c::text(latest, "refresh_token")
+    let expires_at = c::count(latest, "expires_at_ms")
+    let life = c::count(latest, "life_ms", 900000L)
+    let device_id = c::text(latest, "device_id")
+    let mut to_store : Option[json::Json] = None
+    if refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms)) {
+      match pion_auth::refresh_kimi_token(kimi_config(w), device_id, refresh, http) {
+        Ok(tok) => {
+          let updated = oauth_record_from_tokens(now_ms, tok, device_id, latest)
+          access = tok.access_token
+          to_store = Some(updated)
+        }
+        Err(Refused(_, msg)) => return Err("Kimi OAuth refresh refused (" + msg + "); run mar auth login kimi")
+        Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
+          return Err("Kimi OAuth refresh failed: " + msg)
+        }
       }
     }
-  }
-  if access == "" { return Err("Kimi OAuth missing access token; run mar auth login kimi") }
-  Ok(access)
+    if access == "" { return Err("Kimi OAuth missing access token; run mar auth login kimi") }
+    Ok((access, to_store))
+  })
 }
 
 fn provider_in_with(

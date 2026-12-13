@@ -231,6 +231,57 @@ pub fn store_oauth(w : World,root : String,name : String,oauth : json::Json) -> 
   result
 }
 
+pub fn with_oauth_lock[T](
+  w : World,
+  root : String,
+  name : String,
+  fallback_oauth : json::Json,
+  action : (json::Json) -> Result[(T, Option[json::Json]), String],
+) -> Result[T, String] {
+  if root == "" {
+    let (out, _) = action(fallback_oauth)?
+    return Ok(out)
+  }
+  if !valid_name(name) { return Err("invalid provider name") }
+  let lock = fs::open_append(w, root + "/auth.lock")?
+  let result = run_oauth_locked(w, root, name, fallback_oauth, lock, action)
+  let closed = fs::close(w, lock)
+  match result {
+    Ok(out) => {
+      closed?
+      Ok(out)
+    }
+    Err(e) => Err(e)
+  }
+}
+
+fn run_oauth_locked[T](
+  w : World,
+  root : String,
+  name : String,
+  fallback_oauth : json::Json,
+  lock : fs::File,
+  action : (json::Json) -> Result[(T, Option[json::Json]), String],
+) -> Result[T, String] {
+  fs::lock(w, lock)?
+  let current = credentials(w, root)?
+  let latest = match c::field(current, name).get("oauth") {
+    Some(v) => v
+    None => fallback_oauth
+  }
+  let (out, updated_opt) = action(latest)?
+  if updated_opt is Some(updated) {
+    if updated.as_obj().is_none() || c::text(updated, "access_token") == "" {
+      return Err("invalid oauth credential record")
+    }
+    let next = c::put(c::remove_keys(current, [name]), name, c::obj([("oauth", updated)]))
+    let raw = c::encode(next) + "\n"
+    if raw.length() > 65536 { return Err("credentials.json exceeds 64 KiB") }
+    write_private_file(w, root + "/credentials.json", raw)?
+  }
+  Ok(out)
+}
+
 fn edit_oauth(w : World,root : String,name : String,oauth : json::Json,lock : fs::File) -> Result[Unit,String] {
   fs::lock(w,lock)?
   let current = credentials(w,root)?

@@ -63,7 +63,7 @@ fn standalone(w : World,argv : Array[String],cmd : String) -> Result[Unit,String
     out(w,"mar [-p PROMPT] | run PROMPT | chat | tui | resume [ID] | sessions [--limit N] [--json]\n"+
       "  --provider NAME --model MODEL --session ID | --continue --cwd DIR\n"+
       "  --json --no-daemon --no-agents-md\n"+
-      "mar auth set|list|remove | config path|show|set | mcp list|add|remove | daemon start|stop|status\n"+
+      "mar auth login|list|set|remove | config path|show|set | mcp list|add|remove | daemon start|stop|status\n"+
       "agent-runtime monoid-rpc | run < request.json | inspect DATA_DIR SESSION_ID")
     return Ok(())
   }

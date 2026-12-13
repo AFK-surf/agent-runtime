@@ -37,6 +37,19 @@ fn Console::frame(self : Console,w : World,label : String,want : String,absent :
     screen=vt.contents()
     if screen.contains(want) && (absent=="" || !screen.contains(absent)) &&
     (label!="inline" || (screen.contains("ready  ·  model") && !screen.contains("Connecting"))) {
+      // Read the rest of the frame before answering. macOS PTYs buffer only
+      // 1024 bytes, so a child blocked writing the frame tail would never
+      // read the next input. Check the complete frame again afterwards.
+      let mut more = false
+      let mut open = true
+      while open && clock_monotonic_us()<until {
+        match proc::pty_read_timeout(w,self.child,65536,10)? {
+          Data(bytes) => { self.capture+=bytes.to_string(); more=true }
+          Timeout => open=false
+          Eof => open=false
+        }
+      }
+      if more { continue }
       if label=="stream" {
         let mut bold = false
         for y in 0..28 {

@@ -18,17 +18,31 @@
 #   PION_TOKEN         Optional GitHub token for private AFK-surf/pion.
 #
 # Usage:
-#   sh scripts/ensure-pionc.sh [--print-path | --print-env | --env]
+#   sh scripts/ensure-pionc.sh [--print-path | --print-env | --env] [--adopt DIR]
+#
+# --adopt DIR records a prebuilt toolchain the caller already verified (CI: setup-pion
+# `mode: fetch` checks the archive against the reviewed `toolchain-sha256` before unpacking).
+# DIR must be the release package of the pinned commit (pion-package.json) with all 5
+# artifacts. Its TOOLCHAIN_SHA and SHA256SUMS are written once; a DIR that already has them
+# must verify against them. The result is then resolved like PION_TOOLCHAIN_DIR=DIR, so later
+# runs verify the same SHA256SUMS and never rebuild or replace an adopted directory.
 set -eu
 
 MODE="summary"
 MODE_ARG=""
+ADOPT_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --print-path) MODE="path"; MODE_ARG="--print-path"; shift ;;
     --print-env|--env) MODE="env"; MODE_ARG="--print-env"; shift ;;
+    --adopt)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        echo "ensure-pionc.sh: --adopt needs a directory" >&2
+        exit 2
+      fi
+      ADOPT_DIR="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: sh scripts/ensure-pionc.sh [--print-path | --print-env | --env]"
+      echo "usage: sh scripts/ensure-pionc.sh [--print-path | --print-env | --env] [--adopt DIR]"
       exit 0
       ;;
     *)
@@ -128,6 +142,38 @@ emit_result() {
   esac
 }
 
+if [ -n "$ADOPT_DIR" ]; then
+  if [ -n "${PIONC:-}" ] || [ -n "${PION_TOOLCHAIN_DIR:-}" ]; then
+    echo "ensure-pionc.sh: --adopt cannot be combined with PIONC or PION_TOOLCHAIN_DIR" >&2
+    exit 1
+  fi
+  adopt_dir="$(canon_dir "$ADOPT_DIR" || true)"
+  if [ -z "$adopt_dir" ]; then
+    echo "ensure-pionc.sh: --adopt $ADOPT_DIR is not a directory" >&2
+    exit 1
+  fi
+  if ! tr -d '[:space:]' 2>/dev/null < "$adopt_dir/pion-package.json" | grep -q "\"commit\":\"$PINNED_SHA\""; then
+    echo "ensure-pionc.sh: $adopt_dir is not a package of the pinned commit $PINNED_SHA" >&2
+    exit 1
+  fi
+  if [ -e "$adopt_dir/TOOLCHAIN_SHA" ] || [ -e "$adopt_dir/SHA256SUMS" ]; then
+    if [ "$(cat "$adopt_dir/TOOLCHAIN_SHA" 2>/dev/null || true)" != "$PINNED_SHA" ] || ! verify_sums "$adopt_dir"; then
+      echo "ensure-pionc.sh: $adopt_dir was already adopted and no longer verifies" >&2
+      exit 1
+    fi
+  else
+    for req in $REQUIRED_FILES; do
+      if [ ! -f "$adopt_dir/$req" ] || [ -L "$adopt_dir/$req" ]; then
+        echo "ensure-pionc.sh: $adopt_dir is missing $req" >&2
+        exit 1
+      fi
+    done
+    printf '%s\n' "$PINNED_SHA" > "$adopt_dir/TOOLCHAIN_SHA"
+    write_sums "$adopt_dir"
+  fi
+  PION_TOOLCHAIN_DIR="$adopt_dir"
+fi
+
 if [ -n "${PIONC:-}" ]; then
   if [ ! -x "$PIONC" ]; then
     echo "ensure-pionc.sh: PIONC=$PIONC is not executable" >&2
@@ -220,6 +266,10 @@ check_verified_dir() {
 
 if check_verified_dir "$TOOLCHAIN_DIR"; then
   exit 0
+fi
+if [ -n "$ADOPT_DIR" ]; then
+  echo "ensure-pionc.sh: adopted toolchain $TOOLCHAIN_DIR did not verify" >&2
+  exit 1
 fi
 
 if [ -z "${PION_TOOLCHAIN_DIR:-}" ] && check_verified_dir "$HOME/.pion"; then

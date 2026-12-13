@@ -16,6 +16,8 @@ fn preset(name : String) -> json::Json {
     "kimi" => ("openai_chat","https://api.moonshot.ai/v1","MOONSHOT_API_KEY","kimi-k2-0711-preview",128000L,4096L)
     "ollama" => ("openai_chat","http://127.0.0.1:11434/v1","","llama3.2",8192L,2048L)
     "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
+    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",128000L,8192L)
+    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",128000L,8192L)
     _ => return c::obj()
   }
   let caps = match name {
@@ -23,8 +25,25 @@ fn preset(name : String) -> json::Json {
     "deepseek" | "kimi" => c::obj([("parallel_tool_calls",c::flag(true))])
     _ => c::obj([("image",c::flag(true)),("parallel_tool_calls",c::flag(true))])
   }
-  c::obj([("capabilities",caps),("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
+  let base = c::obj([("capabilities",caps),("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
     ("default_model",c::str(model)),("context_window",c::num(window)),("max_output_tokens",c::num(output))])
+  // The OpenCode gateways reject requests without a session header.
+  if name.starts_with("opencode-") { c::put(base,"headers",c::obj([("x-opencode-session",c::str("mar"))])) } else { base }
+}
+
+// Every built-in preset, in the order the settings list discovers them.
+fn builtin_names() -> Array[String] {
+  ["openai","anthropic","deepseek","openrouter","gemini","kimi","opencode-go","opencode-zen","ollama","codex"]
+}
+
+// Environment variables that may hold a built-in provider key, including aliases.
+fn builtin_key_envs() -> Array[String] {
+  let keys : Array[String] = ["KIMI_API_KEY"]
+  for name in builtin_names() {
+    let key = c::text(preset(name),"api_key_env")
+    if key!="" && !c::includes(keys,key) { keys.push(key) }
+  }
+  keys
 }
 
 fn env_value(w : World,key : String) -> String {
@@ -32,12 +51,22 @@ fn env_value(w : World,key : String) -> String {
   env_get(w,key).unwrap_or("").trim()
 }
 
-fn provider_env(w : World,name : String,p : json::Json) -> String {
-  let key = env_value(w,c::text(p,"api_key_env"))
-  if key=="" && name=="kimi" { env_value(w,"KIMI_API_KEY") } else { key }
+// Tests pass a fixed environment instead of mutating the process environment.
+fn process_env(w : World) -> (String) -> String {
+  fn(key : String) -> String { env_value(w,key) }
+}
+
+fn provider_env(env : (String) -> String,name : String,p : json::Json) -> String {
+  let key = c::text(p,"api_key_env")
+  let value = if key=="" { "" } else { env(key) }
+  if value=="" && name=="kimi" { env("KIMI_API_KEY") } else { value }
 }
 
 pub fn provider(w : World,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
+  provider_in(w,process_env(w),config,name,model,auth)
+}
+
+fn provider_in(w : World,env : (String) -> String,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
   let defaults = preset(name)
   let overrides = c::field(config,"providers").get(name).unwrap_or(c::obj())
   let p = defaults.merge_object(overrides)?
@@ -52,8 +81,10 @@ pub fn provider(w : World,config : json::Json,name : String,model : String,auth 
     "openai_responses" => "openai_responses"
     _ => return Err("unknown provider or protocol (configure providers in config.toml)")
   }
-  let headers = p.get("headers").unwrap_or(c::obj())
-  if headers.as_obj().is_none() { return Err("invalid headers") }
+  let base_headers = defaults.get("headers").unwrap_or(c::obj())
+  let extra_headers = overrides.get("headers").unwrap_or(c::obj())
+  if base_headers.as_obj().is_none() || extra_headers.as_obj().is_none() { return Err("invalid headers") }
+  let headers = base_headers.merge_object(extra_headers)?
   for key in c::keys(headers) {
     if headers.get_str(key).is_none() || c::text(headers,key).contains("sk-ant-oat") { return Err("invalid header") }
   }
@@ -65,7 +96,7 @@ pub fn provider(w : World,config : json::Json,name : String,model : String,auth 
   let _ = c::selection(exec)?
   let entry = c::field(auth,name)
   let file = c::text(entry,"key_file")
-  let mut key = provider_env(w,name,p)
+  let mut key = provider_env(env,name,p)
   if key=="" { key=c::text(entry,"api_key") }
   if protocol=="openai_codex_responses" {
     if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires a 0600 access token file (mar auth set codex --key-file PATH)") }
@@ -194,14 +225,16 @@ pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json
     secrets.push(c::str(token))
   }
   let cfg = config(w,root)?
-  let unset : Array[json::Json] = []
+  let names = builtin_key_envs()
   for group in ["providers","mcp"] {
     let entries = c::field(cfg,group)
     for name in c::keys(entries) {
       let key = c::text(c::field(entries,name),if group=="providers" { "api_key_env" } else { "bearer_env" })
-      if key!="" { unset.push(c::str(key)) }
+      if key!="" && !c::includes(names,key) { names.push(key) }
     }
   }
+  let unset : Array[json::Json] = []
+  for key in names { unset.push(c::str(key)) }
   let servers : Array[json::Json] = []
   for server in c::items(params,"mcp_servers") {
     secrets.push(c::field(server,"token"))
@@ -225,6 +258,10 @@ pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json
 // The UI never receives the configuration, authentication data, MCP
 // environment, server URLs or headers. Report configuration, not validity.
 pub fn settings_summary(w : World,root : String,status : json::Json) -> Result[(Array[(String,String,String)],Array[(String,String,String)]),String] {
+  summary_in(w,process_env(w),root,status)
+}
+
+fn summary_in(w : World,env : (String) -> String,root : String,status : json::Json) -> Result[(Array[(String,String,String)],Array[(String,String,String)]),String] {
   let cfg = config(w,root)?
   let binding = c::field(status,"binding")
   let active = c::text(binding,"profile_id")
@@ -236,14 +273,15 @@ pub fn settings_summary(w : World,root : String,status : json::Json) -> Result[(
     saved.set(row.0,row.1)
     if !c::includes(names,row.0) { names.push(row.0) }
   }
-  for name in ["openai","anthropic","deepseek","openrouter","gemini","kimi","ollama"] {
-    if !c::includes(names,name) && (name=="ollama" || provider_env(w,name,preset(name))!="") { names.push(name) }
+  for name in builtin_names() {
+    if name=="codex" { continue }
+    if !c::includes(names,name) && (name=="ollama" || provider_env(env,name,preset(name))!="") { names.push(name) }
   }
   let rows : Array[(String,String,String)] = []
   for name in names {
     let p = preset(name).merge_object(c::field(cfg,"providers").get(name).unwrap_or(c::obj()))?
     let configured = if c::text(p,"protocol")=="codex_responses" { saved.get(name)==Some("key_file") } else {
-      saved.get(name)==Some("api_key") || provider_env(w,name,p)!=""
+      saved.get(name)==Some("api_key") || provider_env(env,name,p)!=""
     }
     let state = if name=="ollama" || c::enabled(p,"anonymous") { "Not required" } else if configured { "Configured" } else { "Missing" }
     let models : Array[String] = []

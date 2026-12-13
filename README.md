@@ -4,6 +4,33 @@ A standalone Pion agent runtime with durable sessions. The CLI and the host
 protocol use the same single-writer runner. See [SPEC.md](SPEC.md) for the
 behavioral contract and [AGENTS.md](AGENTS.md) for repository rules.
 
+## Install
+
+Install the latest release of `mar` for macOS arm64 or Linux x86_64/arm64
+into `~/.local/bin`. The script checks every archive against the release
+`SHA256SUMS` before it writes anything.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh | sh
+# Also install the desktop client, pin a release or choose the directory:
+curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh |
+  sh -s -- --with-gui --version v0.1.0 --dir "$HOME/.local/bin"
+```
+
+`--from-dir DIR` installs from downloaded release files. `MAR_VERSION`
+selects the release when `--version` is absent.
+
+Use OpenCode Go or OpenCode Zen with a key from opencode.ai:
+
+```sh
+mar auth set opencode-go --stdin        # or export OPENCODE_GO_API_KEY
+mar config set default_provider opencode-go
+mar                                     # opencode-zen uses OPENCODE_API_KEY
+```
+
+Tags `vX.Y.Z` matching `packages/agent_cli/pion.toml` publish the archives,
+`install.sh` and `SHA256SUMS` through `.github/workflows/release.yml`.
+
 ## Build and test
 
 The bootstrap script installs the revision in `TOOLCHAIN`. The Linux integration
@@ -141,9 +168,12 @@ are 3600 × 2280 pixels. The narrow picture is 2460 × 2040 pixels.
 
 Run `mar config path` to locate `config.toml`. The built-in providers are
 `openai` (default), `anthropic`, `deepseek`, `openrouter`, `gemini`, `kimi`,
-`ollama` and `codex`. Environment keys take precedence over saved keys.
-Use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`,
-`OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `MOONSHOT_API_KEY` or `KIMI_API_KEY`.
+`opencode-go`, `opencode-zen`, `ollama` and `codex`. Environment keys take
+precedence over saved keys. Use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
+`MOONSHOT_API_KEY` or `KIMI_API_KEY`, `OPENCODE_GO_API_KEY` or
+`OPENCODE_API_KEY`. The OpenCode presets send `x-opencode-session: mar`.
+Configured `headers` merge with the preset headers and replace equal names.
 Ollama defaults to an anonymous local endpoint. Custom providers specify
 their token limits, protocol and endpoint. Set boolean flags in
 `[providers.NAME.capabilities]` to override individual defaults. For example,

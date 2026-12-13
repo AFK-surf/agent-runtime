@@ -1,7 +1,9 @@
 import "fs"
 import "proc"
 
-fn gui_probe(w : World,dir : String) -> Result[Unit,String] {
+fn gui_probe(w : World,raw_dir : String) -> Result[Unit,String] {
+  // macOS temporary directories are symbolic links (/var -> /private/var).
+  let dir = fs::canonicalize(w,raw_dir)?
   let exe = env_get(w,"PION_TEST_BIN").unwrap_or("")
   let bin = dir+"/mar"
   fs::write_file(w,bin,fs::read_file(w,exe)?)?

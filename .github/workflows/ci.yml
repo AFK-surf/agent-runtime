@@ -26,7 +26,32 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Read the pinned Pion toolchain
+        id: pin
+        run: |
+          echo "rev=$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' TOOLCHAIN | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          { echo 'sha256<<PION_SHA256_EOF'; cat TOOLCHAIN.sha256; echo 'PION_SHA256_EOF'; } >> "$GITHUB_OUTPUT"
+
+      # Fail-open: a miss leaves the cached source bootstrap below to run.
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.pin.outputs.rev }}
+          toolchain-sha256: ${{ steps.pin.outputs.sha256 }}
+          add-to-path: "false"
+
+      - name: Use the verified prebuilt toolchain
+        if: steps.pion.outputs.toolchain-hit == 'true'
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
+        run: |
+          sh scripts/ensure-pionc.sh --adopt "$PION_FETCHED_DIR"
+          echo "PION_TOOLCHAIN_DIR=$PION_FETCHED_DIR" >> "$GITHUB_ENV"
+
       - name: Cache pinned Pion toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/pion-toolchain
@@ -75,4 +100,98 @@ jobs:
           echo "CI elapsed: ${elapsed}s"
           if [ "$elapsed" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::check-linux took ${elapsed}s (budget 60s)"
+          fi
+
+  check-macos:
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # The store tests check RFC 8878 interoperability with the reference decoder.
+      - name: Ensure zstd
+        run: |
+          if [ -d /opt/homebrew/bin ]; then echo /opt/homebrew/bin >> "$GITHUB_PATH"; export PATH="/opt/homebrew/bin:$PATH"; fi
+          command -v zstd >/dev/null || brew install zstd
+          zstd --version
+
+      - name: Read the pinned Pion toolchain
+        id: pin
+        run: |
+          echo "rev=$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' TOOLCHAIN | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          { echo 'sha256<<PION_SHA256_EOF'; cat TOOLCHAIN.sha256; echo 'PION_SHA256_EOF'; } >> "$GITHUB_OUTPUT"
+
+      # Fail-open: a miss leaves the cached source bootstrap below to run.
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.pin.outputs.rev }}
+          toolchain-sha256: ${{ steps.pin.outputs.sha256 }}
+          add-to-path: "false"
+
+      - name: Use the verified prebuilt toolchain
+        if: steps.pion.outputs.toolchain-hit == 'true'
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
+        run: |
+          sh scripts/ensure-pionc.sh --adopt "$PION_FETCHED_DIR"
+          echo "PION_TOOLCHAIN_DIR=$PION_FETCHED_DIR" >> "$GITHUB_ENV"
+
+      - name: Cache pinned Pion toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}
+
+      - name: Restore Pion git checkouts
+        id: git-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-darwin-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+          restore-keys: |
+            pion-git-darwin-v1-${{ hashFiles('TOOLCHAIN') }}-
+
+      - name: Restore Pion CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          restore-keys: |
+            pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-
+            pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-
+
+      - name: Run locked workspace, desktop host and CLI checks
+        run: bash scripts/check.sh
+
+      - name: Save Pion git checkouts
+        if: github.ref == 'refs/heads/main' && steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-darwin-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && steps.cas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::check-macos took ${elapsed}s (budget 60s)"
           fi

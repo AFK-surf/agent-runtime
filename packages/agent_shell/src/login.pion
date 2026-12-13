@@ -327,11 +327,11 @@ pub fn codex_cli_auth_path(w : World) -> Option[String] {
 
 pub fn import_codex_cli_from(w : World, root : String, path : String, switch_default : Bool = true) -> Result[Unit, String] {
   let raw = read_text(w, path)?
-  let tok = match pion_auth::parse_codex_cli_auth(raw) {
+  let now_ms = clock_now_ms(w)
+  let tok = match pion_auth::parse_codex_cli_auth_at(raw, now_ms) {
     Some(t) => t
     None => return Err("invalid Codex CLI auth.json")
   }
-  let now_ms = clock_now_ms(w)
   let rec = oauth_record_from_tokens(now_ms, tok, "", c::obj())
   store_oauth(w, root, "codex", rec)?
   let _ = write_codex_token_file(w, root, tok.access_token)?

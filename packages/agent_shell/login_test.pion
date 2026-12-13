@@ -298,3 +298,116 @@ test "oauth_import_codex_cli_auth_and_real_loopback_http" (w : World) {
     Err(e) => panic(e)
   }
 }
+
+fn codex_import_jwt_exp_case(w : World, dir : String) -> Result[Unit, String] {
+  let root = open_home(w, dir + "/home")?
+  let auth_file = dir + "/auth.json"
+  // JWT header {"alg":"none","typ":"JWT"} + payload {"exp":4102444800}
+  let jwt_hdr = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0"
+  let jwt_pay = "eyJleHAiOjQxMDI0NDQ4MDB9"
+  let jwt_at = jwt_hdr + "." + jwt_pay + ".sig"
+  let imp_rt = "imp-rt-" + "eeeeeeee"
+  let payload = c::encode(c::obj([
+    ("tokens", c::obj([
+      ("access_token", c::str(jwt_at)),
+      ("refresh_token", c::str(imp_rt)),
+      ("account_id", c::str("acct-jwt-1")),
+    ])),
+  ]))
+  fs::write_atomic(w, auth_file, payload.to_bytes())?
+  import_codex_cli_from(w, root, auth_file, true)?
+  let saved = c::field(c::field(credentials(w, root)?, "codex"), "oauth")
+  require(c::count(saved, "expires_at_ms") == 4102444800000L, "imported expires_at_ms matches JWT exp")
+  require(c::count(saved, "life_ms") > 0L, "imported life_ms is positive")
+  let mut http_calls = 0
+  let counted_http = fn(_m : String, _u : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] {
+    http_calls += 1
+    Err("unexpected refresh HTTP request")
+  }
+  let exec = provider_in_with(
+    w,
+    process_env(w),
+    root,
+    config(w, root)?,
+    "codex",
+    "",
+    credentials(w, root)?,
+    counted_http,
+  )?
+  require(http_calls == 0, "no immediate refresh after Codex CLI import")
+  let token_path = c::text(c::field(exec, "auth"), "path")
+  require(token_path == root + "/tokens/codex.token", "codex token path")
+  require(read_text(w, token_path)?.trim() == jwt_at, "original JWT access_token preserved")
+  Ok(())
+}
+
+test "codex_cli_import_preserves_jwt_exp_without_immediate_refresh" (w : World) {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "mar-oauth-jwt-*") {
+    Ok(dir) => {
+      let result = codex_import_jwt_exp_case(w, dir)
+      let _ = fs::remove_all(w, dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}
+
+fn oauth_reread_under_lock_case(w : World, dir : String) -> Result[Unit, String] {
+  let root = open_home(w, dir + "/home")?
+  let now_ms = clock_now_ms(w)
+  let fresh_exp = now_ms + 3600000L
+  let fresh_at = "fresh-at-" + "11112222"
+  let fresh_rt = "fresh-rt-" + "33334444"
+  let stale_at = "stale-at-" + "55556666"
+  let stale_rt = "stale-rt-" + "77778888"
+
+  // Persist fresh non-expired token on disk for opencode-go and codex
+  let fresh_oauth = c::obj([
+    ("access_token", c::str(fresh_at)),
+    ("refresh_token", c::str(fresh_rt)),
+    ("expires_at_ms", c::num(fresh_exp)),
+    ("life_ms", c::num(3600000L)),
+  ])
+  store_oauth(w, root, "opencode-go", fresh_oauth)?
+  store_oauth(w, root, "codex", c::put(fresh_oauth, "account_id", c::str("acct-fresh")))?
+
+  // Construct stale in-memory auth records that appear expired
+  let stale_oauth = c::obj([
+    ("access_token", c::str(stale_at)),
+    ("refresh_token", c::str(stale_rt)),
+    ("expires_at_ms", c::num(1L)),
+    ("life_ms", c::num(3600000L)),
+  ])
+  let stale_auth = c::obj([
+    ("opencode-go", c::obj([("oauth", stale_oauth)])),
+    ("codex", c::obj([("oauth", stale_oauth)])),
+  ])
+
+  let mut http_calls = 0
+  let counted_http = fn(_m : String, _u : String, _h : Array[(String, String)], _b : String) -> Result[(Int, String), String] {
+    http_calls += 1
+    Err("unexpected double refresh HTTP request")
+  }
+  let cfg = config(w, root)?
+  let oc_exec = provider_in_with(w, process_env(w), root, cfg, "opencode-go", "", stale_auth, counted_http)?
+  require(http_calls == 0, "opencode-go skipped stale refresh under lock")
+  require(c::text(c::field(oc_exec, "auth"), "value") == fresh_at, "opencode-go returned disk fresh access_token")
+
+  let cx_exec = provider_in_with(w, process_env(w), root, cfg, "codex", "", stale_auth, counted_http)?
+  require(http_calls == 0, "codex skipped stale refresh under lock")
+  let cx_path = c::text(c::field(cx_exec, "auth"), "path")
+  require(read_text(w, cx_path)?.trim() == fresh_at, "codex returned disk fresh access_token")
+  require(c::text(c::field(cx_exec, "headers"), "ChatGPT-Account-ID") == "acct-fresh", "codex used disk fresh account_id")
+  Ok(())
+}
+
+test "oauth_refresh_rereads_under_lock_skips_stale_double_refresh" (w : World) {
+  match fs::create_temp_dir(w, fs::temp_dir(w), "mar-oauth-lock-*") {
+    Ok(dir) => {
+      let result = oauth_reread_under_lock_case(w, dir)
+      let _ = fs::remove_all(w, dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}

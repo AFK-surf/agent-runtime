@@ -14,7 +14,7 @@ into `~/.local/bin`. The script checks every archive against the release
 curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh | sh
 # Pin a release or choose the directory:
 curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh |
-  sh -s -- --version v0.1.1 --dir "$HOME/.local/bin"
+  sh -s -- --version v0.1.2 --dir "$HOME/.local/bin"
 ```
 
 `--from-dir DIR` installs from downloaded release files. `MAR_VERSION`
@@ -151,7 +151,9 @@ bearer_env = "DOCS_TOKEN"
 Protocols are `openai_responses`, `openai_chat`, `anthropic_messages` and
 `codex_responses`. Sign in to supported subscription providers with
 `mar auth login [codex|copilot|opencode-go|kimi]` (or `mar auth login codex --import`
-to import `~/.codex/auth.json`, or `/login` inside the TUI). OAuth tokens are
+to import `~/.codex/auth.json`, or `/login` inside the TUI). Importing shares the
+refresh token chain with Codex CLI; run `mar auth login codex` for an independent
+session. OAuth tokens are
 stored in `credentials.json` (mode 0600) and refreshed automatically by the
 standalone shell while `agent_core` and `agent_runtime` stay OAuth-stateless.
 Use `mar auth set NAME --key-env VAR` or pipe an API key to

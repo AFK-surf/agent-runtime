@@ -6,14 +6,14 @@ import "tuitest"
 import "json"
 
 // Propagate fixture and frame errors in both debug and release builds.
-fn require(result : Result[Unit,String]) -> Unit {
+fn require(result : Result[Unit, String]) -> Unit {
   if result is Err(e) { panic(e) }
 }
 
-fn terminal_case(w : World,run : (World,Fixture) -> Result[Unit,String]) -> Unit {
+fn terminal_case(w : World, run : (World, Fixture) -> Result[Unit, String]) -> Unit {
   let f = match create_fixture(w) { Ok(f) => f; Err(e) => panic(e) }
-  let result = run(w,f)
-  cleanup(w,f)
+  let result = run(w, f)
+  cleanup(w, f)
   require(result)
 }
 
@@ -22,318 +22,208 @@ struct Console {
   mut capture : String
 }
 
-fn Console::send(self : Console,w : World,text : String) -> Result[Unit,String] {
-  if proc::pty_write_str(w,self.child,text)?!=text.length() { return Err("short PTY write") }
+fn Console::send(self : Console, w : World, text : String) -> Result[Unit, String] {
+  if proc::pty_write_str(w, self.child, text)? != text.length() { return Err("short PTY write") }
   Ok(())
 }
 
 // Check the decoded viewport, never grep a capture containing stale frames.
 // Each input waits for the preceding frame or a daemon/model acknowledgement.
-fn Console::frame(self : Console,w : World,label : String,want : String,absent : String = "") -> Result[Unit,String] {
-  let until = clock_monotonic_us()+5000000L
+fn Console::frame(self : Console, w : World, label : String, want : String, absent : String = "") -> Result[Unit, String] {
+  let until = clock_monotonic_us() + 5000000L
   let mut screen = ""
-  while clock_monotonic_us()<until {
-    let vt = tuitest::replay(96,28,self.capture)
-    screen=vt.contents()
-    if screen.contains(want) && (absent=="" || !screen.contains(absent)) &&
-    (label!="inline" || (screen.contains("ready  ·  model") && !screen.contains("Connecting"))) {
+  while clock_monotonic_us() < until {
+    let vt = tuitest::replay(96, 28, self.capture)
+    screen = vt.contents()
+    if screen.contains(want) && (absent == "" || !screen.contains(absent)) {
       // Read the rest of the frame before answering. macOS PTYs buffer only
       // 1024 bytes, so a child blocked writing the frame tail would never
       // read the next input. Check the complete frame again afterwards.
       let mut more = false
       let mut open = true
-      while open && clock_monotonic_us()<until {
-        match proc::pty_read_timeout(w,self.child,65536,10)? {
-          Data(bytes) => { self.capture+=bytes.to_string(); more=true }
-          Timeout => open=false
-          Eof => open=false
+      while open && clock_monotonic_us() < until {
+        match proc::pty_read_timeout(w, self.child, 65536, 10)? {
+          Data(bytes) => { self.capture += bytes.to_string(); more = true }
+          Timeout => open = false
+          Eof => open = false
         }
       }
       if more { continue }
-      if label=="stream" {
+      if label == "stream" {
         let mut bold = false
         for y in 0..28 {
-          if vt.row_text(y).contains("Streaming") && vt.cell(y,1) is Some(cell) && cell.text=="S" && cell.style.bold { bold=true }
+          if vt.row_text(y).contains("Streaming") && vt.cell(y, 4) is Some(cell) && cell.text == "S" && cell.style.bold { bold = true }
         }
-        if !bold || !vt.using_alternate() { return Err("expected bold text in alternate screen\n"+screen) }
+        if !bold || !vt.using_alternate() { return Err("expected bold text in alternate screen\n" + screen) }
       }
-      if label=="inline" && vt.using_alternate() { return Err("inline used alternate screen") }
-      if env_get(w,"MAR_TUI_SNAPSHOTS") is Some(dir) {
-        fs_write(w,dir+"/"+label+".txt",screen+"\n")?
+      if env_get(w, "MAR_TUI_SNAPSHOTS") is Some(dir) {
+        fs_write(w, dir + "/" + label + ".txt", screen + "\n")?
       }
       return Ok(())
     }
-    match proc::pty_read_timeout(w,self.child,65536,1000)? {
-      Data(bytes) => self.capture+=bytes.to_string()
+    match proc::pty_read_timeout(w, self.child, 65536, 1000)? {
+      Data(bytes) => self.capture += bytes.to_string()
       Timeout => ()
       Eof => break
     }
   }
-  Err("waiting for "+label+" ("+want+")\n"+screen)
+  Err("waiting for " + label + " (" + want + ")\n" + screen)
 }
 
-fn Console::quit(self : Console,w : World) -> Result[Unit,String] {
-  self.send(w,"\x03")?
+fn Console::quit(self : Console, w : World) -> Result[Unit, String] {
+  self.send(w, "\x03")?
   self.wait_exit(w)
 }
 
-fn Console::wait_exit(self : Console,w : World) -> Result[Unit,String] {
-  let until = clock_monotonic_us()+5000000L
-  while clock_monotonic_us()<until {
-    if proc::pty_try_wait(w,self.child)? is Some(status) {
+fn Console::wait_exit(self : Console, w : World) -> Result[Unit, String] {
+  let until = clock_monotonic_us() + 5000000L
+  while clock_monotonic_us() < until {
+    if proc::pty_try_wait(w, self.child)? is Some(status) {
       if !status.success() { return Err("unclean terminal exit") }
       return Ok(())
     }
-    let _ = proc::pty_read_timeout(w,self.child,65536,100)
+    let _ = proc::pty_read_timeout(w, self.child, 65536, 100)
   }
   Err("terminal child did not exit")
 }
 
-fn terminal_turns(w : World,f : Fixture,ui : Console,peer : shell::DaemonClient) -> Result[Unit,String] {
-  ui.frame(w,"ready","ready  ·  model")?
-  let sessions = c::items(peer_request(w,peer,1L,"list_sessions")?,"sessions")
-  if sessions.length()!=1 { return Err("missing TUI session") }
-  let attach = c::obj([("session_id",c::field(sessions[0],"id"))])
-  let _ = peer_request(w,peer,2L,"attach",attach)?
-  ui.send(w,"write a note\r")?
-  let (fd,_,_) = take_request(w,f)?
-  let args = c::obj([("path",c::str("note.txt")),("content",c::str("fresh line\n"))])
-  let delta = sse(c::obj([("type",c::str("response.output_text.delta")),("delta",c::str("**Streaming** reply."))]))
-  let finish = invoke("file.write",args,60L)
-  let prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "+
-  (delta.length()+finish.length()).to_string()+"\r\nConnection: close\r\n\r\n"
-  let _ = tcp_write(w,fd,prefix+delta)
-  let streamed = ui.frame(w,"stream","Streaming reply.","**Streaming**")
-  let _ = tcp_write(w,fd,finish)
-  tcp_close(w,fd)
+fn terminal_turns(w : World, f : Fixture, ui : Console, peer : shell::DaemonClient) -> Result[Unit, String] {
+  ui.frame(w, "ready", "model", "Connecting")?
+  let sessions = c::items(peer_request(w, peer, 1L, "list_sessions")?, "sessions")
+  if sessions.length() != 1 { return Err("missing TUI session") }
+  let attach = c::obj([("session_id", c::field(sessions[0], "id"))])
+  let _ = peer_request(w, peer, 2L, "attach", attach)?
+  ui.send(w, "write a note\r")?
+  let (fd, _, _) = take_request(w, f)?
+  let args = c::obj([("path", c::str("note.txt")), ("content", c::str("fresh line\n"))])
+  let delta = sse(c::obj([("type", c::str("response.output_text.delta")), ("delta", c::str("**Streaming** reply."))]))
+  let finish = invoke("file.write", args, 60L)
+  let prefix = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+  (delta.length() + finish.length()).to_string() + "\r\nConnection: close\r\n\r\n"
+  let _ = tcp_write(w, fd, prefix + delta)
+  let streamed = ui.frame(w, "stream", "Streaming reply.", "**Streaming**")
+  let _ = tcp_write(w, fd, finish)
+  tcp_close(w, fd)
   streamed?
-  ui.frame(w,"approval","Approval required")?
-  if fs::try_exists(w,f.dir+"/note.txt")? { return Err("tool ran before consent") }
-  ui.send(w,"y")?
-  let (next,_,_) = take_request(w,f)?
-  if fs_read(w,f.dir+"/note.txt")?!="fresh line\n" { return Err("write missing") }
-  respond(w,next,"text/event-stream",transcript("openai_responses"))
-  ui.frame(w,"finished","completed","Approval required")?
-  ui.frame(w,"folded","[+] file.write","fresh line")?
-  ui.send(w,"\t")?
-  ui.frame(w,"diff","+fresh line")?
-  ui.send(w,"\t")?
-  ui.frame(w,"refolded","[+] file.write","+fresh line")?
+  // Tools execute directly without approval prompts.
+  let (next, _, _) = take_request(w, f)?
+  if fs_read(w, f.dir + "/note.txt")? != "fresh line\n" { return Err("write missing") }
+  respond(w, next, "text/event-stream", transcript("openai_responses"))
+  ui.frame(w, "finished", "completed")?
+  ui.frame(w, "folded", "◆ file.write", "fresh line")?
+  ui.send(w, "\t")?
+  ui.frame(w, "diff", "+fresh line")?
+  ui.send(w, "\t")?
+  ui.frame(w, "refolded", "◆ file.write", "+fresh line")?
 
-  ui.send(w,"change the note\r")?
-  let (edit,_,_) = take_request(w,f)?
-  let changes = c::obj([("path",c::str("note.txt")),("old",c::str("fresh")),("new",c::str("changed"))])
-  respond(w,edit,"text/event-stream",invoke("file.edit",changes,60L))
-  ui.frame(w,"external","Approval required")?
-  let pending = c::items(peer_request(w,peer,3L,"status")?,"pending_approvals")
-  if pending.length()!=1 { return Err("expected one pending approval") }
-  let answer = c::obj([("approval_id",c::field(pending[0],"approval_id")),("decision",c::str("deny"))])
-  let _ = peer_request(w,peer,4L,"approve_tool",answer)?
-  let (active,_,query) = take_request(w,f)?
-  if !c::encode(query).contains("approval_denied") { return Err("external denial was ignored") }
-  ui.frame(w,"resolved","Failed","Approval required")?
-  ui.send(w,"steer this turn\r")?
-  ui.frame(w,"steer","steer this turn")?
-  let status = peer_request(w,peer,5L,"status")?
-  if c::items(status,"unconsumed_input_ids").length()!=1 || status.get("active_turn").is_none() {
+  ui.send(w, "change the note\r")?
+  let (active, _, _) = take_request(w, f)?
+  ui.send(w, "steer this turn\r")?
+  ui.frame(w, "steer", "steer this turn")?
+  let status = peer_request(w, peer, 5L, "status")?
+  if c::items(status, "unconsumed_input_ids").length() != 1 || status.get("active_turn").is_none() {
     return Err("busy input did not steer")
   }
-  ui.send(w,"\x1b")?
-  let ended = reply(w,peer,0L,"turn_ended")?
-  tcp_close(w,active)
-  if c::text(ended,"outcome")!="aborted" { return Err("Esc did not abort") }
-  ui.frame(w,"cancel","aborted")?
+  ui.send(w, "\x1b")?
+  let ended = reply(w, peer, 0L, "turn_ended")?
+  tcp_close(w, active)
+  if c::text(ended, "outcome") != "aborted" { return Err("Esc did not abort") }
+  ui.frame(w, "cancel", "aborted")?
 
-  ui.send(w,"keep going\r")?
-  let (background,_,_) = take_request(w,f)?
-  ui.frame(w,"background","keep going")?
+  ui.send(w, "keep going\r")?
+  let (background, _, _) = take_request(w, f)?
+  ui.frame(w, "background", "keep going")?
   ui.quit(w)?
-  if peer_request(w,peer,6L,"status")?.get("active_turn").is_none() { return Err("disconnect cancelled the daemon turn") }
-  respond(w,background,"text/event-stream",transcript("openai_responses"))
-  if c::text(reply(w,peer,0L,"turn_ended")?,"outcome")!="completed" { return Err("background turn did not finish") }
+  if peer_request(w, peer, 6L, "status")?.get("active_turn").is_none() { return Err("disconnect cancelled the daemon turn") }
+  respond(w, background, "text/event-stream", transcript("openai_responses"))
+  if c::text(reply(w, peer, 0L, "turn_ended")?, "outcome") != "completed" { return Err("background turn did not finish") }
   Ok(())
 }
 
-fn inline_history(w : World,f : Fixture,ui : Console) -> Result[Unit,String] {
-  ui.frame(w,"inline","You · keep going")?
-  // Make the local lookup fail deterministically after a valid attach attempt.
-  let absent = "00000000000000000000000000"
-  fs::create_dir_all(w,f.dir+"/sessions/"+absent+"/segments")?
-  let before = ui.capture.length()
-  ui.send(w,"/resume "+absent+"\r")?
-  ui.frame(w,"missing-session","missing active session")?
-  ui.send(w,"still here")?
-  ui.frame(w,"same-session","still here")?
-  if ui.capture.slice(before,ui.capture.length()).contains("You · keep going") {
-    return Err("failed resume replayed inline scrollback")
-  }
-  Ok(())
-}
-
-fn tui_case(w : World,f : Fixture) -> Result[Unit,String] {
-  let control = peer(w,f)?
-  let mar = f.dir+"/mar"
-  fs::symlink(w,f.bin,mar)?
-  let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:f.dir}
-  opts.env_set.set("MAR_HOME",f.dir)
-  opts.env_set.set("TERM","xterm-256color")
-  let ui = Console::{child:proc::pty_spawn(w,[mar],96,28,opts)?,capture:""}
-  let result = terminal_turns(w,f,ui,control)
-  proc::pty_close(w,ui.child)
+fn tui_case(w : World, f : Fixture) -> Result[Unit, String] {
+  let control = peer(w, f)?
+  let mar = f.dir + "/mar"
+  fs::symlink(w, f.bin, mar)?
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: f.dir }
+  opts.env_set.set("MAR_HOME", f.dir)
+  opts.env_set.set("TERM", "xterm-256color")
+  let ui = Console::{ child: proc::pty_spawn(w, [mar], 96, 28, opts)?, capture: "" }
+  let result = terminal_turns(w, f, ui, control)
+  proc::pty_close(w, ui.child)
   result?
-  let inline = Console::{child:proc::pty_spawn(w,[mar,"tui","--inline","--continue"],96,28,opts)?,capture:""}
-  let history = inline_history(w,f,inline)
-  let quit = inline.quit(w)
-  proc::pty_close(w,inline.child)
-  history?
-  quit?
-  stop_daemon(w,f,control)
+  stop_daemon(w, f, control)
 }
 
-test "mar_pty_stream_diff_approval_steer_cancel_and_detach" (w : World) { terminal_case(w,tui_case) }
+test "mar_pty_stream_diff_steer_cancel_and_detach" (w : World) { terminal_case(w, tui_case) }
 
-fn headless_case(w : World,f : Fixture) -> Result[Unit,String] {
-  let control = peer(w,f)?
-  let mar = f.dir+"/mar"
-  fs::symlink(w,f.bin,mar)?
-  let opts = proc::OutputOptions::{..proc::output_options(),timeout_ms:5000}
-  let bare = proc::output(w,[f.bin],local_opts(f.dir),opts)?
-  if bare.status.code()!=Some(2) { return Err("bare runtime must exit 2") }
-  let batch = proc::output(w,[mar],local_opts(f.dir),opts)?
-  if !batch.status.success() || !batch.stderr.to_string().contains("Session ") || batch.stdout.length()!=0 { return Err("non-TTY fallback") }
-  let explicit = proc::output(w,[mar,"tui"],local_opts(f.dir),opts)?
+fn headless_case(w : World, f : Fixture) -> Result[Unit, String] {
+  let control = peer(w, f)?
+  let mar = f.dir + "/mar"
+  fs::symlink(w, f.bin, mar)?
+  let opts = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 5000 }
+  let bare = proc::output(w, [f.bin], local_opts(f.dir), opts)?
+  if bare.status.code() != Some(2) { return Err("bare runtime must exit 2") }
+  let batch = proc::output(w, [mar], local_opts(f.dir), opts)?
+  if !batch.status.success() || !batch.stderr.to_string().contains("Session ") || batch.stdout.length() != 0 { return Err("non-TTY fallback") }
+  let explicit = proc::output(w, [mar, "tui"], local_opts(f.dir), opts)?
   if explicit.status.success() || !explicit.stderr.to_string().contains("requires a terminal") { return Err("tui needs a terminal") }
-  stop_daemon(w,f,control)
+  stop_daemon(w, f, control)
 }
 
-test "mar_pty_non_tty_fallback_and_bare_runtime" (w : World) { terminal_case(w,headless_case) }
+test "mar_pty_non_tty_fallback_and_bare_runtime" (w : World) { terminal_case(w, headless_case) }
 
-fn local_controls(w : World,f : Fixture,ui : Console) -> Result[Unit,String] {
-  ui.frame(w,"local","ready  ·  first")?
-  ui.send(w,"/model\r")?
-  ui.frame(w,"model","Current · first")?
-  ui.send(w,"second\r")?
-  ui.frame(w,"retuned","ready  ·  second","Current · first")?
-  ui.send(w,"/approval read_only\r")?
-  ui.frame(w,"policy","Approval · read_only")?
-  ui.send(w,"@unique")?
-  ui.frame(w,"files","unique.md","unique-hidden")?
-  ui.send(w,"\t")?
-  ui.frame(w,"completed-file","@unique.md")?
-  ui.send(w,"\x05")?
-  ui.frame(w,"editor","edited draft")?
-  // Save the draft as a real prompt so history can distinguish two sessions.
-  ui.send(w,"\r")?
-  let (fd,_,query) = take_request(w,f)?
-  if !c::encode(query).contains("edited draft") || c::text(query,"model")!="second" {
-    tcp_close(w,fd)
-    return Err("editor text or selected model did not reach the provider")
+fn local_controls(w : World, f : Fixture, ui : Console) -> Result[Unit, String] {
+  ui.frame(w, "local", "first", "Connecting")?
+  ui.send(w, "/model\r")?
+  ui.frame(w, "model", "Current · first")?
+  ui.send(w, "second\r")?
+  ui.frame(w, "retuned", "second", "Current · first")?
+  ui.send(w, "@unique")?
+  ui.frame(w, "files", "unique.md", "unique-hidden")?
+  ui.send(w, "\t")?
+  ui.frame(w, "completed-file", "@unique.md")?
+  // Submit as a real prompt so history can distinguish two sessions.
+  ui.send(w, "\r")?
+  let (fd, _, query) = take_request(w, f)?
+  if !c::encode(query).contains("@unique.md") || c::text(query, "model") != "second" {
+    tcp_close(w, fd)
+    return Err("prompt text or selected model did not reach the provider")
   }
-  respond(w,fd,"text/event-stream",transcript("openai_responses"))
-  ui.frame(w,"saved","completed")?
-  ui.send(w,"/new\r")?
-  ui.frame(w,"new","ready  ·  first","edited draft")?
-  ui.send(w,"\x10")?
-  ui.frame(w,"sessions","second  edited draft")?
-  let picker = tuitest::replay(96,28,ui.capture)
-  if !picker.contents().contains("›   second  edited draft") { ui.send(w,"\x1b[B")? }
-  ui.send(w,"\r")?
-  ui.frame(w,"resumed","edited draft","Enter resume")?
+  respond(w, fd, "text/event-stream", transcript("openai_responses"))
+  ui.frame(w, "saved", "completed")?
+  ui.send(w, "/new\r")?
+  ui.frame(w, "new", "first", "@unique.md")?
+  ui.send(w, "\x10")?
+  ui.frame(w, "sessions", "second  @unique.md")?
+  let picker = tuitest::replay(96, 28, ui.capture)
+  if !picker.contents().contains("›   second  @unique.md") { ui.send(w, "\x1b[B")? }
+  ui.send(w, "\r")?
+  ui.frame(w, "resumed", "@unique.md", "Enter resume")?
   ui.quit(w)
 }
 
-fn private_case(w : World,f : Fixture) -> Result[Unit,String] {
-  let control = peer(w,f)?
-  let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:f.dir}
-  opts.env_set.set("MAR_HOME",f.dir)
-  opts.env_set.set("TERM","xterm-256color")
-  let editor = f.dir+"/editor"
-  fs_write(w,editor,"#!/bin/sh\n[ \"$1\" = --wait ] || exit 7\nprintf 'edited draft' > \"$2\"\n")?
-  fs::set_permissions(w,editor,448)?
-  opts.env_set.set("VISUAL",editor+" --wait")
-  opts.env_set.set("EDITOR","")
-  let workspace = f.dir+"/workspace"
-  for name in [".git","target"] {
-    fs::create_dir_all(w,workspace+"/"+name)?
-    fs_write(w,workspace+"/"+name+"/unique-hidden","")?
+fn private_case(w : World, f : Fixture) -> Result[Unit, String] {
+  let control = peer(w, f)?
+  let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: f.dir }
+  opts.env_set.set("MAR_HOME", f.dir)
+  opts.env_set.set("TERM", "xterm-256color")
+  let workspace = f.dir + "/workspace"
+  for name in [".git", "target"] {
+    fs::create_dir_all(w, workspace + "/" + name)?
+    fs_write(w, workspace + "/" + name + "/unique-hidden", "")?
   }
-  fs_write(w,workspace+"/unique.md","")?
-  fs::create_dir_all(w,f.dir+"/outside")?
-  fs_write(w,f.dir+"/outside/unique-hidden","")?
-  fs::symlink(w,f.dir+"/outside/unique-hidden",workspace+"/unique-hidden-link")?
-  fs::symlink(w,f.dir+"/outside",workspace+"/linked-dir")?
-  let argv = [f.bin,"tui","--no-daemon","--no-agents-md","--cwd",workspace,"--provider","fixture","--model","first","--approval","ask"]
-  let ui = Console::{child:proc::pty_spawn(w,argv,96,28,opts)?,capture:""}
-  let result = local_controls(w,f,ui)
-  proc::pty_close(w,ui.child)
+  fs_write(w, workspace + "/unique.md", "")?
+  fs::create_dir_all(w, f.dir + "/outside")?
+  fs_write(w, f.dir + "/outside/unique-hidden", "")?
+  fs::symlink(w, f.dir + "/outside/unique-hidden", workspace + "/unique-hidden-link")?
+  fs::symlink(w, f.dir + "/outside", workspace + "/linked-dir")?
+  let argv = [f.bin, "tui", "--no-daemon", "--no-agents-md", "--cwd", workspace, "--provider", "fixture", "--model", "first"]
+  let ui = Console::{ child: proc::pty_spawn(w, argv, 96, 28, opts)?, capture: "" }
+  let result = local_controls(w, f, ui)
+  proc::pty_close(w, ui.child)
   result?
-  if c::count(peer_request(w,control,1L,"daemon_ping")?,"active_sessions")!=0L { return Err("private TUI used the daemon") }
-  stop_daemon(w,f,control)
+  if c::count(peer_request(w, control, 1L, "daemon_ping")?, "active_sessions") != 0L { return Err("private TUI used the daemon") }
+  stop_daemon(w, f, control)
 }
 
-test "mar_pty_private_editor_completion_and_switching" (w : World) { terminal_case(w,private_case) }
-
-fn peer_change(w : World,f : Fixture) -> Result[Unit,String] {
-  let original = c::obj([("provider",c::str("fixture")),("model",c::str("original")),("cwd",c::str(f.dir))])
-  let ignore = fn(_ : json::Json) -> Unit { () }
-  let a = shell::ShellClient::new(peer(w,f)?,f.dir,original,ignore)
-  let b = shell::ShellClient::new(peer(w,f)?,f.dir,c::obj(),ignore)
-  a.open_or_attach(w,"")?
-  b.open_or_attach(w,a.session)?
-  b.set_model(w,"updated")?
-  a.set_approval(w,"read_only")?
-  let status = a.request(w,"status",c::obj())?
-  if c::text(c::field(status,"binding"),"model")!="updated" || c::text(a.args,"approval")!="read_only" {
-    return Err("policy refresh changed the peer's model")
-  }
-  for name in ["provider","model","cwd"] {
-    if a.args.get(name).is_some() { return Err("stale selection in approval arguments") }
-  }
-  b.client.close(w)
-  stop_daemon(w,f,a.client)
-}
-
-test "shell approval refresh keeps another client's model" (w : World) { terminal_case(w,peer_change) }
-
-fn job_control(w : World,ui : Console) -> Result[Unit,String] {
-  ui.frame(w,"shell","job-1>")?
-  ui.send(w,"\"$MAR_BIN\" tui --no-daemon\r")?
-  ui.frame(w,"foreground","ready  ·  model")?
-  ui.send(w,"resume-draft")?
-  ui.frame(w,"before-stop","resume-draft")?
-  ui.send(w,"\x1bz")?
-  ui.frame(w,"stopped","job-2>","resume-draft")?
-  if !tuitest::replay(96,28,ui.capture).contents().contains("Stopped") { return Err("job did not stop") }
-  if tuitest::replay(96,28,ui.capture).using_alternate() { return Err("alternate screen left active") }
-  ui.send(w,"fg\r")?
-  ui.frame(w,"continued","resume-draft","Stopped")?
-  if !tuitest::replay(96,28,ui.capture).using_alternate() { return Err("alternate screen not restored") }
-  ui.send(w,"-after")?
-  ui.frame(w,"continued-input","resume-draft-after")?
-  ui.send(w,"\x03")?
-  ui.frame(w,"shell-exit","job-3>","resume-draft")?
-  // Bash propagates the foreground job's exit status.
-  ui.send(w,"exit\r")?
-  ui.wait_exit(w)
-}
-
-fn suspend_case(w : World,f : Fixture) -> Result[Unit,String] {
-  let control = peer(w,f)?
-  // A real interactive parent owns the foreground process group on suspend.
-  let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:f.dir}
-  opts.env_set.set("MAR_HOME",f.dir)
-  opts.env_set.set("MAR_BIN",f.bin)
-  opts.env_set.set("TERM","xterm-256color")
-  opts.env_set.set("LC_ALL","C")
-  // Number prompts so an old prompt in the restored screen cannot match.
-  opts.env_set.set("PS1","job-\\#> ")
-  opts.env_set.set("PROMPT_COMMAND","")
-  let bash = ["/bin/bash","--noprofile","--norc","-i"]
-  let ui = Console::{child:proc::pty_spawn(w,bash,96,28,opts)?,capture:""}
-  let result = job_control(w,ui)
-  proc::pty_close(w,ui.child)
-  result?
-  stop_daemon(w,f,control)
-}
-
-test "mar_pty_suspend_returns_to_shell_and_fg_restores_draft" (w : World) { terminal_case(w,suspend_case) }
+test "mar_pty_private_completion_and_switching" (w : World) { terminal_case(w, private_case) }

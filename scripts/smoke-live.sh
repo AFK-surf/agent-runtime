@@ -31,7 +31,7 @@ WORK_DIR="$TMP_DIR/work"
 mkdir -p "$MAR_HOME" "$WORK_DIR"
 
 echo "[1/2] Checking live response via opencode-go..."
-OUT1="$("$MAR_BIN" --provider opencode-go --no-daemon --approval auto --cwd "$WORK_DIR" \
+OUT1="$("$MAR_BIN" --provider opencode-go --no-daemon --cwd "$WORK_DIR" \
   -p "Reply with exactly the single token MAR_LIVE_OK and nothing else." 2>"$TMP_DIR/err1.log")"
 printf '%s\n' "$OUT1"
 case "$OUT1" in
@@ -44,7 +44,7 @@ case "$OUT1" in
 esac
 
 echo "[2/2] Checking shell.run secret stripping and output redaction..."
-OUT2="$("$MAR_BIN" --provider opencode-go --no-daemon --approval auto --cwd "$WORK_DIR" \
+OUT2="$("$MAR_BIN" --provider opencode-go --no-daemon --cwd "$WORK_DIR" \
   -p "Run shell.run with command 'printf \"%s\" \"\${OPENCODE_GO_API_KEY:-UNSET}\"' and tell me the exact stdout." 2>"$TMP_DIR/err2.log")"
 printf '%s\n' "$OUT2"
 case "$OUT2" in

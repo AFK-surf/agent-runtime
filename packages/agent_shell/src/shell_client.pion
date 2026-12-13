@@ -12,31 +12,19 @@ pub struct ShellClient {
   pub mut session : String
   pub mut busy : Bool
   pub mut failed : Bool
-  pub mut approvals : Array[json::Json]
   notify : (json::Json) -> Unit
 }
 
 pub fn ShellClient::new(client : DaemonClient,root : String,args : json::Json,notify : (json::Json) -> Unit) -> ShellClient {
-  ShellClient::{client:client,root:root,args:args,serial:0L,session:"",busy:false,failed:false,approvals:[],notify:notify}
-}
-
-fn remove_approval(chat : ShellClient,id : String) -> Unit {
-  let remaining : Array[json::Json] = []
-  for info in chat.approvals { if c::text(info,"approval_id")!=id { remaining.push(info) } }
-  chat.approvals=remaining
+  ShellClient::{client:client,root:root,args:args,serial:0L,session:"",busy:false,failed:false,notify:notify}
 }
 
 fn event(chat : ShellClient,value : json::Json) -> Unit {
   if c::text(value,"session_id")!=chat.session { return }
   match c::text(value,"event") {
     "turn_started" => { chat.busy=true; chat.failed=false }
-    "turn_ended" => { chat.busy=false; chat.approvals=[]; chat.failed=c::text(value,"outcome")!="completed" }
-    "fault" => if c::enabled(value,"fatal") { chat.busy=false; chat.failed=true; chat.approvals=[] }
-    "approval_required" => {
-      for info in chat.approvals { if c::text(info,"approval_id")==c::text(value,"approval_id") { return } }
-      chat.approvals.push(value)
-    }
-    "approval_resolved" => remove_approval(chat,c::text(value,"approval_id"))
+    "turn_ended" => { chat.busy=false; chat.failed=c::text(value,"outcome")!="completed" }
+    "fault" => if c::enabled(value,"fatal") { chat.busy=false; chat.failed=true }
     _ => ()
   }
   chat.notify(value)
@@ -87,15 +75,11 @@ pub fn ShellClient::open_or_attach(chat : ShellClient,w : World,id : String) -> 
   chat.session=c::text(status,"session_id")
   chat.busy=status.get("active_turn").is_some()
   chat.failed=false
-  chat.approvals=[]
-  for approval in c::items(status,"pending_approvals") {
-    event(chat,c::put(c::put(approval,"event",c::str("approval_required")),"session_id",c::str(chat.session)))
-  }
   if attached && args.get_str("cwd") is Some(cwd) && fs::canonicalize(w,cwd)?!=c::text(c::field(status,"binding"),"workspace") {
     return Err("invalid or changed session workspace")
   }
   if attached && !chat.busy && (args.get("model").is_some() || args.get("provider").is_some() ||
-    args.get("approval").is_some() || c::enabled(args,"no_agents_md")) {
+    c::enabled(args,"no_agents_md")) {
     retune(w,chat,args,status)?
   }
   Ok(())
@@ -107,20 +91,12 @@ fn retune(w : World,chat : ShellClient,args : json::Json,status : json::Json) ->
   let execution = c::field(opts,"execution")
   let same = c::text(binding,"profile_id")==c::text(execution,"profile_id") && c::text(binding,"model")==c::text(execution,"model") &&
   c::text(binding,"protocol")==c::text(execution,"protocol")
-  let params = if args.get("approval").is_none() { c::remove_keys(opts,["approval_policy"]) } else { opts }
-  let _ = chat.request(w,"retune",c::put(params,"reason",c::str(if same { "credential_refresh" } else { "model_change" })))?
+  let _ = chat.request(w,"retune",c::put(opts,"reason",c::str(if same { "credential_refresh" } else { "model_change" })))?
   Ok(())
 }
 
 pub fn ShellClient::set_model(chat : ShellClient,w : World,model : String) -> Result[Unit,String] {
   chat.configure(w,c::put(chat.args,"model",c::str(model)))
-}
-
-pub fn ShellClient::set_approval(chat : ShellClient,w : World,policy : String) -> Result[Unit,String] {
-  check_policy(policy)?
-  // A peer may have changed the binding since this client was started.
-  let current = c::remove_keys(chat.args,["provider","model","cwd"])
-  chat.configure(w,c::put(current,"approval",c::str(policy)))
 }
 
 pub fn ShellClient::prompt(chat : ShellClient,w : World,line : String) -> Result[Unit,String] {
@@ -145,13 +121,6 @@ pub fn ShellClient::cancel(chat : ShellClient,w : World) -> Result[Unit,String] 
 pub fn ShellClient::compact(chat : ShellClient,w : World) -> Result[Unit,String] {
   let _ = chat.request(w,"compact",c::obj())?
   chat.busy=true
-  Ok(())
-}
-
-pub fn ShellClient::approve_tool(chat : ShellClient,w : World,id : String,decision : String) -> Result[Unit,String] {
-  let params = c::obj([("approval_id",c::str(id)),("decision",c::str(decision))])
-  if chat.request(w,"approve_tool",params) is Err(e) && e!="approval expired" { return Err(e) }
-  remove_approval(chat,id)
   Ok(())
 }
 

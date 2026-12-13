@@ -3,7 +3,6 @@ import "agent_shell" as shell
 import "json"
 import "app"
 import "cellbuf"
-import "widgets"
 import "fs"
 
 enum Request {
@@ -13,24 +12,31 @@ enum Request {
   Cancel
   Compact
   Model(String)
-  Policy(String)
-  Answer(String,String)
   Files
-  Edit(String)
-  ReadDraft(Bool)
+  LoginList
+  LoginStart(String)
+  LoginCallback(String)
+  LoginImportCodex
+  LoginCancel
+  SwitchProvider(String)
 }
 
 enum Notice {
-  Opened(String,String,Bool)
+  Opened(String, String, Bool)
+  Meta(String, String, String, String)
+  Context(Int64, Int64)
   History(String)
   Event(String)
   Listed(String)
-  Files(String,ImmArray[String])
+  Files(String, ImmArray[String])
   Model(String)
   Info(String)
-  Error(String,String)
-  Editor(String,String)
-  Draft(String)
+  Error(String, String)
+  LoginProviders(String, Bool)
+  LoginDevice(String, String, String)
+  LoginCodex(String, Bool, Bool)
+  LoginSucceeded(String, String)
+  LoginFailed(String)
   Disconnected(String)
 }
 
@@ -41,107 +47,110 @@ struct Bridge {
   requests : Channel[Request]
 }
 
-fn Bridge::post(self : Bridge,value : Notice) -> Unit {
+fn Bridge::post(self : Bridge, value : Notice) -> Unit {
   if self.inbox.send(value) { let _ = self.handle.wake() }
+}
+
+enum LoginCmd {
+  List
+  Start(String)
+  Callback(String)
+  ImportCodex
+  Cancel
 }
 
 struct Worker {
   bridge : Bridge
+  root : String
   args : json::Json
-  scans : Channel[(String,String)]
+  scans : Channel[(String, String)]
+  login_cmds : Channel[LoginCmd]
+  login_cancel : AtomicInt
+  login_loopback_port : AtomicInt
   mut cwd : String
   mut cursor : String
   mut dirty : Bool
-  mut draft : String
 }
 
 // Live tool notifications carry an id, not the arguments or the result.
 // Mark the log dirty and query it only after the outer RPC returns.
-fn Worker::notify(self : Worker,v : json::Json) -> Unit {
-  let kind = c::text(v,"event")
-  let live = c::field(v,"live")
-  if kind=="turn_started" || kind=="turn_ended" || c::text(live,"step")=="tool" ||
-  c::text(live,"kind")=="end" { self.dirty=true }
+fn Worker::notify(self : Worker, v : json::Json) -> Unit {
+  let kind = c::text(v, "event")
+  let live = c::field(v, "live")
+  if kind == "turn_started" || kind == "turn_ended" || c::text(live, "step") == "tool" ||
+  c::text(live, "kind") == "end" {
+    self.dirty = true
+  }
   self.bridge.post(Notice::Event(c::encode(v)))
 }
 
-fn Worker::history(self : Worker,w : World,chat : shell::ShellClient) -> Result[Unit,String] {
-  self.dirty=false
-  let params = c::obj([("after",c::str(self.cursor)),("limit",c::num(64L))])
-  let page = chat.request(w,"query_history",params)?
-  let rows = c::items(page,"events")
+fn Worker::history(self : Worker, w : World, chat : shell::ShellClient) -> Result[Unit, String] {
+  self.dirty = false
+  let params = c::obj([("after", c::str(self.cursor)), ("limit", c::num(64L))])
+  let page = chat.request(w, "query_history", params)?
+  let rows = c::items(page, "events")
   for row in rows {
-    self.cursor=c::text(row,"event_id")
-    match c::text(row,"type") {
+    self.cursor = c::text(row, "event_id")
+    match c::text(row, "type") {
       "InputAppended" | "StepCompleted" | "StepInterrupted" | "StepFailed" | "ToolResult" => {
-        let item = c::remove_keys(row,["images","provider_context","provider_calls","usage"])
+        let item = c::remove_keys(row, ["images", "provider_context", "provider_calls", "usage"])
         self.bridge.post(Notice::History(c::encode(item)))
       }
       _ => ()
     }
   }
-  if rows.length()==64 { self.dirty=true }
+  if rows.length() == 64 { self.dirty = true }
   Ok(())
 }
 
-fn Worker::open(self : Worker,w : World,chat : shell::ShellClient,id : String,initial : Bool) -> Result[Unit,String] {
-  // Do not silently apply a model or policy selected for a different session.
+fn Worker::open(self : Worker, w : World, chat : shell::ShellClient, id : String, initial : Bool) -> Result[Unit, String] {
+  // Do not silently apply a model selected for a different session.
   let previous = chat.args
   if !initial {
-    chat.args=if id=="" { self.args } else { c::remove_keys(self.args,["provider","model","cwd","approval","session_id","continue"]) }
+    chat.args = if id == "" { self.args } else { c::remove_keys(self.args, ["provider", "model", "cwd", "session_id", "continue"]) }
   }
-  if chat.open_or_attach(w,id) is Err(e) {
-    chat.args=previous
+  if chat.open_or_attach(w, id) is Err(e) {
+    chat.args = previous
     return Err(e)
   }
-  self.cursor=""
-  self.dirty=true
-  self.bridge.post(Notice::Opened(chat.session,"",chat.busy))
-  for approval in chat.approvals { self.bridge.post(Notice::Event(c::encode(approval))) }
-  let status = chat.request(w,"status",c::obj())?
-  let binding = c::field(status,"binding")
-  self.cwd=c::text(binding,"workspace")
-  self.bridge.post(Notice::Model(c::text(binding,"model")))
+  self.cursor = ""
+  self.dirty = true
+  self.bridge.post(Notice::Opened(chat.session, "", chat.busy))
+  let status = chat.request(w, "status", c::obj())?
+  let binding = c::field(status, "binding")
+  self.cwd = c::text(binding, "workspace")
+  let home = env_get(w, "HOME").unwrap_or("")
+  let branch = read_git_branch(w, self.cwd)
+  self.bridge.post(Notice::Meta(self.cwd, home, branch, ""))
+  self.bridge.post(Notice::Model(c::text(binding, "model")))
+  let wm = c::field(status, "usage_watermark")
+  let used = c::count(wm, "context_tokens")
+  let limit = c::count(wm, "context_window")
+  if used > 0L || limit > 0L {
+    self.bridge.post(Notice::Context(used, limit))
+  }
   Ok(())
 }
 
-fn editor_program(visual : String,editor : String) -> String {
-  for candidate in [visual,editor] {
-    if candidate.trim()!="" { return candidate.trim() }
-  }
-  "vi"
-}
-
-fn editor_argv(program : String,path : String) -> Array[String] {
-  for i in 0..program.length() {
-    let ch = program.code_unit_at(i)
-    if ch==32 || (ch>=9 && ch<=13) {
-      // Only the user's editor setting is shell syntax. The draft is data.
-      return ["/bin/sh","-c","exec "+program+" \"$1\"","sh",path]
-    }
-  }
-  [program,path]
-}
-
-fn files(w : World,root : String,stopped : AtomicInt) -> ImmArray[String] {
+fn files(w : World, root : String, stopped : AtomicInt) -> ImmArray[String] {
   let paths : Array[String] = []
-  if root=="" { return paths.to_imm() }
+  if root == "" { return paths.to_imm() }
   let dirs = [""]
   let mut i = 0
-  while i<dirs.length() && i<2048 && paths.length()<10000 {
-    if stopped.load()!=0 { return paths.to_imm() }
+  while i < dirs.length() && i < 2048 && paths.length() < 10000 {
+    if stopped.load() != 0 { return paths.to_imm() }
     let prefix = dirs[i]
-    i+=1
-    if fs::read_dir(w,root+"/"+prefix) is Ok(rows) {
+    i += 1
+    if fs::read_dir(w, root + "/" + prefix) is Ok(rows) {
       for entry in rows {
-        if stopped.load()!=0 { return paths.to_imm() }
-        if paths.length()>=10000 { break }
+        if stopped.load() != 0 { return paths.to_imm() }
+        if paths.length() >= 10000 { break }
         let name = entry.name
         if name.contains("\n") || name.contains("\r") { continue }
-        if entry.kind is fs::FileKind::File { paths.push(prefix+name) }
-        if entry.kind is fs::FileKind::Dir && dirs.length()<2048 &&
-        !c::includes([".git","target","out","build","dist","node_modules","_build",".cache",".venv","__pycache__"],name) {
-          dirs.push(prefix+name+"/")
+        if entry.kind is fs::FileKind::File { paths.push(prefix + name) }
+        if entry.kind is fs::FileKind::Dir && dirs.length() < 2048 &&
+        !c::includes([".git", "target", "out", "build", "dist", "node_modules", "_build", ".cache", ".venv", "__pycache__"], name) {
+          dirs.push(prefix + name + "/")
         }
       }
     }
@@ -150,133 +159,327 @@ fn files(w : World,root : String,stopped : AtomicInt) -> ImmArray[String] {
   paths.to_imm()
 }
 
-fn Worker::cleanup(self : Worker,w : World) -> Unit {
-  if self.draft!="" { let _ = fs::remove_all(w,self.draft); self.draft="" }
-}
-
-fn Worker::execute(self : Worker,w : World,chat : shell::ShellClient,req : Request) -> Result[Unit,String] {
+fn Worker::execute(self : Worker, w : World, chat : shell::ShellClient, req : Request) -> Result[Unit, String] {
   let ui = self.bridge
   match req {
     Open(id) => {
-      if id!="" && !c::valid_session(id) { ui.post(Notice::Error("Opening","Invalid session ID")); return Ok(()) }
+      if id != "" && !c::valid_session(id) { ui.post(Notice::Error("Opening", "Invalid session ID")); return Ok(()) }
       let current = chat.session
-      if self.open(w,chat,id,false) is Err(e) {
-        // A local options failure leaves the old slot intact. An open RPC
-        // can change it even if it fails before chat.session is updated.
-        let status = chat.request(w,"status",c::obj())
-        if !(status is Ok(v) && c::text(v,"session_id")==current) {
-          self.open(w,chat,current,false)?
+      if self.open(w, chat, id, false) is Err(e) {
+        let status = chat.request(w, "status", c::obj())
+        if !(status is Ok(v) && c::text(v, "session_id") == current) {
+          self.open(w, chat, current, false)?
         }
-        ui.post(Notice::Error("Opening",e))
+        ui.post(Notice::Error("Opening", e))
       }
     }
-    Sessions => ui.post(Notice::Listed(c::encode(c::arr(chat.list(w,200L)?))))
-    Submit(line) => { chat.prompt(w,line)?; self.dirty=true }
+    Sessions => ui.post(Notice::Listed(c::encode(c::arr(chat.list(w, 200L)?))))
+    Submit(line) => { chat.prompt(w, line)?; self.dirty = true }
     Cancel => chat.cancel(w)?
     Compact => chat.compact(w)?
-    Model(name) => { chat.set_model(w,name)?; ui.post(Notice::Model(name)) }
-    Policy(policy) => { chat.set_approval(w,policy)?; ui.post(Notice::Info("Approval · "+policy)) }
-    Answer(id,decision) => chat.approve_tool(w,id,decision)?
+    Model(name) => { chat.set_model(w, name)?; ui.post(Notice::Model(name)) }
     Files => {
-      if self.cwd=="" {
+      if self.cwd == "" {
         let empty : Array[String] = []
-        ui.post(Notice::Files(chat.session,empty.to_imm()))
-      } else { let _ = self.scans.send((chat.session,self.cwd)) }
+        ui.post(Notice::Files(chat.session, empty.to_imm()))
+      } else { let _ = self.scans.send((chat.session, self.cwd)) }
     }
-    Edit(text) => {
-      self.cleanup(w)
-      self.draft=fs::create_temp_dir(w,"","mar-draft-*")?
-      let path = self.draft+"/draft.md"
-      fs_write(w,path,text)?
-      let program = editor_program(env_get(w,"VISUAL").unwrap_or(""),env_get(w,"EDITOR").unwrap_or(""))
-      ui.post(Notice::Editor(program,path))
+    LoginList => { let _ = self.login_cmds.send(LoginCmd::List) }
+    LoginStart(provider) => {
+      self.login_cancel.store(1)
+      let p = self.login_loopback_port.load()
+      if p > 0 { shell::cancel_codex_loopback(w, p) }
+      let _ = self.login_cmds.send(LoginCmd::Start(provider))
     }
-    ReadDraft(ok) => {
-      let text = if ok { fs_read(w,self.draft+"/draft.md") } else { Err("Editor closed without saving") }
-      self.cleanup(w)
-      ui.post(Notice::Draft(text?))
+    LoginCallback(raw) => { let _ = self.login_cmds.send(LoginCmd::Callback(raw)) }
+    LoginImportCodex => { let _ = self.login_cmds.send(LoginCmd::ImportCodex) }
+    LoginCancel => {
+      self.login_cancel.store(1)
+      let p = self.login_loopback_port.load()
+      if p > 0 { shell::cancel_codex_loopback(w, p) }
+      let _ = self.login_cmds.send(LoginCmd::Cancel)
+    }
+    SwitchProvider(provider) => {
+      if !chat.busy {
+        let next_args = c::put(c::remove_keys(chat.args, ["model"]), "provider", c::str(provider))
+        if chat.configure(w, next_args) is Ok(_) {
+          if chat.request(w, "status", c::obj()) is Ok(st) {
+            let m = c::text(c::field(st, "binding"), "model")
+            if m != "" { ui.post(Notice::Model(m)) }
+          }
+        }
+      }
     }
   }
   Ok(())
 }
 
-fn Worker::serve(self : Worker,w : World,chat : shell::ShellClient) -> Result[Unit,String] {
-  let mut id = c::text(self.args,"session_id")
-  if c::enabled(self.args,"continue") {
-    let rows = chat.list(w,1L)?
-    if rows.length()==0 { return Err("no previous sessions") }
-    id=c::text(rows[0],"id")
+fn Worker::serve(self : Worker, w : World, chat : shell::ShellClient) -> Result[Unit, String] {
+  let mut id = c::text(self.args, "session_id")
+  if c::enabled(self.args, "continue") {
+    let rows = chat.list(w, 1L)?
+    if rows.length() == 0 { return Err("no previous sessions") }
+    id = c::text(rows[0], "id")
   }
-  self.open(w,chat,id,true)?
+  self.open(w, chat, id, true)?
   while true {
     match self.bridge.requests.try_recv() {
       Ok(None) => break
       Ok(Some(req)) => {
-        if self.execute(w,chat,req) is Err(e) {
-          // A failed attach may already have changed the daemon subscription.
+        if self.execute(w, chat, req) is Err(e) {
           if req is Open(_) { return Err(e) }
           let panel = match req {
-            Edit(_) | ReadDraft(_) => "Editor"
             Sessions => "Sessions"
             _ => ""
           }
-          self.bridge.post(Notice::Error(panel,e))
+          self.bridge.post(Notice::Error(panel, e))
         }
       }
-      Err(_) => { let _ = chat.pump(w,if self.dirty { 0 } else { 24 })? }
+      Err(_) => { let _ = chat.pump(w, if self.dirty { 0 } else { 24 })? }
     }
-    if self.dirty { self.history(w,chat)? }
+    if self.dirty { self.history(w, chat)? }
   }
   Ok(())
 }
 
-fn connect(w : World,s : Scope,root : String,args : json::Json,ui : Bridge) -> Result[Unit,String] {
-  let client = if c::enabled(args,"no_daemon") { shell::DaemonClient::local(w,root,s)? }
-  else { shell::DaemonClient::connect(w,root,true)? }
+fn encode_login_providers(rows : Array[shell::LoginProviderInfo]) -> String {
+  let out : Array[json::Json] = []
+  for p in rows {
+    out.push(c::obj([
+      ("id", c::str(p.id)),
+      ("label", c::str(p.label)),
+      ("flow", c::str(p.flow)),
+      ("signed_in", c::flag(p.signed_in)),
+    ]))
+  }
+  c::encode(c::arr(out))
+}
+
+fn sleep_cancellable(w : World, ms : Int64, cancel : AtomicInt, stopped : AtomicInt) -> Bool {
+  let mut left = ms
+  while left > 0L {
+    if cancel.load() != 0 || stopped.load() != 0 { return false }
+    let step = if left > 100L { 100 } else { left.to_int() }
+    sleep_ms(w, step)
+    left -= step.to_int64()
+  }
+  cancel.load() == 0 && stopped.load() == 0
+}
+
+fn run_login_worker(
+  w : World,
+  s : Scope,
+  root : String,
+  ui : Bridge,
+  cmds : Channel[LoginCmd],
+  cancel : AtomicInt,
+  loopback_port : AtomicInt,
+) -> Unit {
+  let mut pending_codex : Option[shell::CodexPending] = None
+  let mut active_gen = 0
+  let gen_box = AtomicInt::new(0)
+  while cmds.recv() is Some(cmd) {
+    if ui.stopped.load() != 0 { break }
+    match cmd {
+      List => {
+        match shell::login_providers(w, root) {
+          Ok(rows) => ui.post(Notice::LoginProviders(encode_login_providers(rows), shell::codex_cli_auth_path(w).is_some()))
+          Err(e) => ui.post(Notice::LoginFailed(e))
+        }
+      }
+      Cancel => {
+        active_gen += 1
+        gen_box.store(active_gen)
+        cancel.store(1)
+        let p = loopback_port.load()
+        if p > 0 { shell::cancel_codex_loopback(w, p); loopback_port.store(0) }
+        pending_codex = None
+      }
+      ImportCodex => {
+        active_gen += 1
+        gen_box.store(active_gen)
+        cancel.store(1)
+        let p = loopback_port.load()
+        if p > 0 { shell::cancel_codex_loopback(w, p); loopback_port.store(0) }
+        pending_codex = None
+        match shell::import_codex_cli_login(w, root, true) {
+          Ok(_) => {
+            ui.post(Notice::LoginSucceeded("codex", shell::default_model_for(w, root, "codex")))
+            let _ = ui.requests.send(Request::SwitchProvider("codex"))
+          }
+          Err(e) => ui.post(Notice::LoginFailed(e))
+        }
+      }
+      Callback(raw) => {
+        if pending_codex is Some(pending) {
+          let p = loopback_port.load()
+          if p > 0 { shell::cancel_codex_loopback(w, p); loopback_port.store(0) }
+          cancel.store(1)
+          match shell::complete_codex_pending(w, root, raw, pending, true) {
+            Ok(_) => {
+              pending_codex = None
+              ui.post(Notice::LoginSucceeded("codex", shell::default_model_for(w, root, "codex")))
+              let _ = ui.requests.send(Request::SwitchProvider("codex"))
+            }
+            Err(e) => ui.post(Notice::LoginFailed(e))
+          }
+        }
+      }
+      Start(provider) => {
+        active_gen += 1
+        let my_gen = active_gen
+        gen_box.store(my_gen)
+        cancel.store(0)
+        pending_codex = None
+        if provider == "codex" {
+          match shell::start_codex_login(w) {
+            Err(e) => ui.post(Notice::LoginFailed(e))
+            Ok(session) => {
+              let pending = session.pending()
+              pending_codex = Some(pending)
+              let has_cli = shell::codex_cli_auth_path(w).is_some()
+              let has_lb = session.loopback.is_some()
+              ui.post(Notice::LoginCodex(session.authorize_url, has_lb, has_cli))
+              if session.loopback is Some(srv) {
+                let port = srv.port()
+                loopback_port.store(port)
+                spawn(s, fn() -> Unit {
+                  let waited = shell::wait_codex_loopback(w, srv, pending.state(), 180000L)
+                  loopback_port.store(0)
+                  if cancel.load() != 0 || ui.stopped.load() != 0 || gen_box.load() != my_gen { return }
+                  match waited {
+                    Ok(code) => {
+                      match shell::complete_codex_pending(w, root, code, pending, true) {
+                        Ok(_) => {
+                          if gen_box.load() == my_gen {
+                            ui.post(Notice::LoginSucceeded("codex", shell::default_model_for(w, root, "codex")))
+                            let _ = ui.requests.send(Request::SwitchProvider("codex"))
+                          }
+                        }
+                        Err(e) => if gen_box.load() == my_gen { ui.post(Notice::LoginFailed(e)) }
+                      }
+                    }
+                    Err(_) => ()
+                  }
+                })
+              }
+            }
+          }
+        } else {
+          spawn(s, fn() -> Unit {
+            match shell::start_device_login(w, provider) {
+              Err(e) => if gen_box.load() == my_gen { ui.post(Notice::LoginFailed(e)) }
+              Ok(session) => {
+                if cancel.load() != 0 || ui.stopped.load() != 0 || gen_box.load() != my_gen { return }
+                ui.post(Notice::LoginDevice(provider, session.grant.verification_url, session.grant.user_code))
+                let deadline = clock_now_ms(w) + (if session.grant.expires_in_ms > 0L { session.grant.expires_in_ms } else { 600000L })
+                let mut interval_ms = if session.grant.interval_ms > 0L { session.grant.interval_ms } else { 5000L }
+                while clock_now_ms(w) < deadline {
+                  if !sleep_cancellable(w, interval_ms, cancel, ui.stopped) || gen_box.load() != my_gen { return }
+                  match shell::poll_device_login(w, root, session, true) {
+                    Ok(Pending(slow)) => if slow { interval_ms += 5000L }
+                    Ok(Completed(_)) => {
+                      if gen_box.load() == my_gen {
+                        ui.post(Notice::LoginSucceeded(provider, shell::default_model_for(w, root, provider)))
+                        let _ = ui.requests.send(Request::SwitchProvider(provider))
+                      }
+                      return
+                    }
+                    Ok(Failed(err)) => {
+                      if gen_box.load() == my_gen { ui.post(Notice::LoginFailed(err)) }
+                      return
+                    }
+                    Err(e) => {
+                      if gen_box.load() == my_gen { ui.post(Notice::LoginFailed(e)) }
+                      return
+                    }
+                  }
+                }
+                if gen_box.load() == my_gen { ui.post(Notice::LoginFailed("device authorization timed out")) }
+              }
+            }
+          })
+        }
+      }
+    }
+  }
+}
+
+fn connect(w : World, s : Scope, root : String, args : json::Json, ui : Bridge) -> Result[Unit, String] {
+  let client = if c::enabled(args, "no_daemon") { shell::DaemonClient::local(w, root, s)? }
+  else { shell::DaemonClient::connect(w, root, true)? }
   // Walking a large workspace must not starve cancellation or socket reads.
-  let scans : Channel[(String,String)] = Channel::new(0)
-  spawn(s,fn() -> Unit {
-    while scans.recv() is Some((session,cwd)) {
-      if ui.stopped.load()!=0 { break }
-      ui.post(Notice::Files(session,files(w,cwd,ui.stopped)))
+  let scans : Channel[(String, String)] = Channel::new(0)
+  spawn(s, fn() -> Unit {
+    while scans.recv() is Some((session, cwd)) {
+      if ui.stopped.load() != 0 { break }
+      ui.post(Notice::Files(session, files(w, cwd, ui.stopped)))
     }
   })
-  let worker = Worker::{bridge:ui,args,scans,cwd:"",cursor:"",dirty:false,draft:""}
-  let chat = shell::ShellClient::new(client,root,args,fn(v : json::Json) -> Unit { worker.notify(v) })
-  let result = worker.serve(w,chat)
+  let login_cmds : Channel[LoginCmd] = Channel::new(8)
+  let login_cancel = AtomicInt::new(0)
+  let login_loopback_port = AtomicInt::new(0)
+  spawn(s, fn() -> Unit {
+    run_login_worker(w, s, root, ui, login_cmds, login_cancel, login_loopback_port)
+  })
+  let worker = Worker::{ bridge: ui, root, args, scans, login_cmds, login_cancel, login_loopback_port, cwd: "", cursor: "", dirty: false }
+  let chat = shell::ShellClient::new(client, root, args, fn(v : json::Json) -> Unit { worker.notify(v) })
+  let result = worker.serve(w, chat)
+  login_cancel.store(1)
+  let port = login_loopback_port.load()
+  if port > 0 { shell::cancel_codex_loopback(w, port) }
+  login_cmds.close()
   client.close(w)
   scans.close()
-  worker.cleanup(w)
   result
 }
 
-pub fn run(w : World,root : String,args : json::Json) -> Result[Unit,String] {
-  let inline = c::enabled(args,"inline")
-  let mode = if inline { app::ScreenMode::Inline(16) } else { app::ScreenMode::AltScreen }
-  let opts = app::Options::{..app::Options::default(),mode,mouse:!inline}
-  let state = State::new(inline)
+pub fn run(w : World, root : String, args : json::Json) -> Result[Unit, String] {
+  let opts = app::Options::{ ..app::Options::default(), mode: app::ScreenMode::AltScreen, mouse: true }
+  let state = State::new()
+  let osc_progress = progress_supported(read_term_env(w))
+  let mut last_progress = ProgressState::Clear
+  let mut last_progress_ms = 0L
   let encoded = c::encode(args)
-  scope(w,fn(s : Scope) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
     let start : Channel[Bridge] = Channel::new(1)
-    spawn(s,fn() -> Unit {
+    spawn(s, fn() -> Unit {
       if start.recv() is Some(ui) {
-        scope(w,fn(local : Scope) -> Unit {
-          if connect(w,local,root,c::decode(encoded).unwrap_or(c::obj()),ui) is Err(e) { ui.post(Notice::Disconnected(e)) }
+        scope(w, fn(local : Scope) -> Unit {
+          if connect(w, local, root, c::decode(encoded).unwrap_or(c::obj()), ui) is Err(e) {
+            ui.post(Notice::Disconnected(e))
+          }
         })
       }
     })
-    let ok = app::run(w,opts,fn(handle : app::WakeHandle,caps : app::Capabilities) -> Array[app::Cmd] {
-      let bg = match caps.bg_rgb { Some((r,g,b)) => (r<<16) | (g<<8) | b; None => -1 }
-      state.theme=widgets::theme_for("auto",bg)
-      let _ = start.send(Bridge::{handle,stopped:state.stopped,inbox:state.inbox,requests:state.requests})
-      []
-    },fn(event : app::Event) -> Array[app::Cmd] { state.update(event) },
-    fn(screen : cellbuf::ScreenBuf) -> Unit { state.draw(screen) })
+    let ok = app::run(
+      w,
+      opts,
+      fn(handle : app::WakeHandle, _caps : app::Capabilities) -> Array[app::Cmd] {
+        let _ = start.send(Bridge::{ handle, stopped: state.stopped, inbox: state.inbox, requests: state.requests })
+        []
+      },
+      fn(event : app::Event) -> Array[app::Cmd] {
+        let cmds = state.update(event)
+        if osc_progress {
+          let next = state.progress_state()
+          let now_ms = clock_monotonic_us() / 1000L
+          if !progress_eq(next, last_progress) || (!(next is Clear) && now_ms - last_progress_ms >= 5000L) {
+            emit_progress(w, next)
+            last_progress = next
+            last_progress_ms = now_ms
+          }
+        }
+        cmds
+      },
+      fn(screen : cellbuf::ScreenBuf) -> Unit { state.draw(screen) },
+    )
+    if osc_progress { emit_progress(w, ProgressState::Clear) }
     state.stopped.store(1)
     start.close()
     state.inbox.close()
     state.requests.close()
-    if !ok { state.failure="mar tui requires a foreground terminal" }
+    if !ok { state.failure = "mar tui requires a foreground terminal" }
   })
-  if state.failure!="" { Err(state.failure) } else { Ok(()) }
+  if state.failure != "" { Err(state.failure) } else { Ok(()) }
 }

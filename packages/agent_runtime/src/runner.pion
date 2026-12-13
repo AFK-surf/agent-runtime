@@ -39,10 +39,9 @@ pub struct Runner {
   mut summary_range : Option[(Int,Int)]
   mut step_execution : json::Json
   mut active_usage : json::Json
-  mut approvals : json::Json
-  mut grants : json::Json
   mut waiting : json::Json
   mut cancelling : json::Json
+  mut quiesce : c::QuiesceState
 }
 
 pub fn Runner::emit(self : Runner,kind : String,payload : json::Json) -> Unit {
@@ -139,7 +138,14 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
         Err(e) => inv=c::put(inv,"error",c::str(e))
         Ok(parsed) => {
           if parsed.wait_ms is Some(ms) { inv=c::put(inv,"wait",c::num(ms/1000L)) }
-          let checked = tools::authorize(r.registry,r.log.state.known_tools,parsed.tool,parsed.arguments)
+          let effective_args = match c::repair_builtin_tool_args(parsed.tool,parsed.arguments) {
+            Repaired(fixed,_) => {
+              inv=c::put(inv,"arguments",fixed)
+              fixed
+            }
+            _ => parsed.arguments
+          }
+          let checked = tools::authorize(r.registry,r.log.state.known_tools,parsed.tool,effective_args)
           if checked is Err(e) { inv=c::put(inv,"error",c::str(e)) }
         }
       }
@@ -212,6 +218,16 @@ pub fn Runner::model_done(self : Runner,id : String,result : Result[json::Json,j
   Ok(())
 }
 
+fn launch(r : Runner,inv : json::Json) -> Unit {
+  let name = c::text(inv,"tool")
+  let id = c::text(inv,"invocation_id")
+  let job = c::obj([("inv",inv),("workspace",c::str(r.log.state.workspace)),("server",c::field(r.registry.servers,name)),
+    ("log",c::str(r.artifacts+"/live-"+id+".log")),("root",c::str(r.root)),("session_id",c::str(r.log.state.session_id))])
+  let local = c::enabled(r.options,"standalone")
+  r.ports.executor.start(if local { c::put(job,"protection",c::field(r.options,"protection")) } else { job })
+  tasks(r)
+}
+
 pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
   self.due=None
   while true {
@@ -220,8 +236,6 @@ pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
     settle_controls(self,now)?
     let s = self.log.state
     if !s.active_step.is_null() || s.active_turn.is_null() { return Ok(()) }
-    // A wait=0 cannot let a turn end while an approval is outstanding.
-    if c::keys(self.approvals).length()>0 { return Ok(()) }
     if c::enabled(s.active_turn,"cancel_requested") && self.live.length()>0 { return Ok(()) }
     // The recovered catalog is still provisional. Accept inputs but never
     // consume them or announce removals before discovery has settled.
@@ -248,7 +262,14 @@ pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
         self.background=false
       }
       Park(until) => { self.due=until; return Ok(()) }
-      StartStep(purpose) => return start_step(self,purpose,w,false)
+      StartStep(purpose) => {
+        if purpose=="Conversation" {
+          let (next_q,qdec) = c::quiesce_step(self.quiesce,now,self.closing,c::StepBoundaryKind::ConversationRequest)
+          self.quiesce=next_q
+          if qdec is Yield { return finish(self,"Cancelled","") }
+        }
+        return start_step(self,purpose,w,false)
+      }
       ConfirmEnd => return start_step(self,"Conversation",w,true)
       ApplyContext => {
         apply(self,"Compaction","",[])?

@@ -83,7 +83,7 @@ fn verify_artifacts(w : World,dir : String) -> Result[Unit,String] {
 fn hot_attach(w : World,f : Fixture) -> Result[Unit,String] {
   let a = peer(w,f)?
   if fs::stat(w,f.dir+"/daemon.sock")?.mode!=384 { return Err("socket mode") }
-  let opts = c::obj([("cwd",c::str(f.dir)),("approval",c::str("ask"))])
+  let opts = c::obj([("cwd",c::str(f.dir))])
   let opened = peer_request(w,a,1L,"open",opts)?
   let attach = c::obj([("session_id",c::field(opened,"session_id"))])
   let _ = peer_request(w,a,2L,"prompt",input(1L))?
@@ -139,68 +139,6 @@ fn hot_attach(w : World,f : Fixture) -> Result[Unit,String] {
   verify_artifacts(w,f.dir+"/sessions")
 }
 
-fn approval_case(w : World,f : Fixture,mode : String,decision : String) -> Result[Unit,String] {
-  let cli = peer(w,f)?
-  let opened = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str(mode))]))?
-  let path = f.dir+"/"+decision
-  let args = c::obj([("path",c::str(path)),("content",c::str("permitted"))])
-  let allowed = mode=="auto" || decision.starts_with("allow")
-  let times = if decision=="allow_session" { 2 } else { 1 }
-  for i in 0..times {
-    let _ = peer_request(w,cli,2L,"prompt",input(i.to_int64()+1L))?
-    let (fd,_,_) = take_request(w,f)?
-    respond(w,fd,"text/event-stream",invoke("file.write",args,if decision=="cancel" || decision=="deny" { 0L } else { 60L }))
-    if mode=="ask" && i==0 {
-      let pending = reply(w,cli,0L,"approval_required")?
-      if c::text(pending,"tool")!="file.write" || c::text(pending,"turn_id")=="" ||
-      !c::text(pending,"arguments_summary").contains(path) || fs::try_exists(w,path)? { return Err("approval too late") }
-      let snapshot = peer_request(w,cli,3L,"status")?
-      if c::items(snapshot,"pending_approvals").length()!=1 { return Err("approval blocked status") }
-      let other = peer(w,f)?
-      let resolved : Array[json::Json] = []
-      let observer = shell::ShellClient::new(other,f.dir,c::obj(),fn(event : json::Json) -> Unit {
-        if c::text(event,"event")=="approval_resolved" { resolved.push(event) }
-      })
-      observer.open_or_attach(w,c::text(opened,"session_id"))?
-      let id = c::text(pending,"approval_id")
-      if observer.approvals.length()!=1 || c::text(observer.approvals[0],"approval_id")!=id { return Err("missing approval snapshot") }
-      if decision=="cancel" {
-        let _ = peer_request(w,cli,4L,"cancel")?
-      } else {
-        let answer = c::obj([("approval_id",c::field(pending,"approval_id")),("decision",c::str(decision))])
-        let _ = peer_request(w,cli,4L,"approve_tool",answer)?
-      }
-      while observer.approvals.length()>0 && observer.busy {
-        if !observer.pump(w,3000)? { return Err("missing approval resolution") }
-      }
-      if resolved.length()!=1 || c::text(resolved[0],"approval_id")!=id || observer.approvals.length()!=0 ||
-      c::text(resolved[0],"decision")!=(if decision=="cancel" { "cancelled" } else { decision }) { return Err("stale peer approval") }
-      other.close(w)
-      if decision=="cancel" {
-        if c::text(reply(w,cli,0L,"turn_ended")?,"outcome")!="aborted" || fs::try_exists(w,path)? { return Err("cancel failed") }
-        break
-      }
-    }
-    let (next,_,query) = take_request(w,f)?
-    if !allowed && !c::encode(query).contains(if mode=="ask" { "approval_denied" } else { "read_only" }) {
-      return Err("denial not projected")
-    }
-    respond(w,next,"text/event-stream",transcript("openai_responses"))
-    let _ = reply(w,cli,0L,"turn_ended")?
-    if fs::try_exists(w,path)?!=allowed { return Err("unexpected side effect") }
-  }
-  cli.close(w)
-  Ok(())
-}
-
-fn approvals(w : World,f : Fixture) -> Result[Unit,String] {
-  approval_case(w,f,"auto","auto")?
-  approval_case(w,f,"read_only","read_only")?
-  for decision in ["deny","allow_once","allow_session","cancel"] { approval_case(w,f,"ask",decision)? }
-  stop_daemon(w,f,peer(w,f)?)?
-  verify_artifacts(w,f.dir+"/sessions")
-}
-
 fn cli_case(w : World,f : Fixture) -> Result[Unit,String] {
   let cli = peer(w,f)?
   for i in 0..3 {
@@ -237,7 +175,6 @@ fn standalone_case(w : World,run : (World,Fixture) -> Result[Unit,String]) -> Un
 }
 
 test "standalone_hot_attach_disconnect_and_restart" (w : World) { standalone_case(w,hot_attach) }
-test "standalone_approval_modes_cancel_and_session_grant" (w : World) { standalone_case(w,approvals) }
 test "standalone_prompt_continue_and_private_socket" (w : World) { standalone_case(w,cli_case) }
 
 fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
@@ -262,7 +199,7 @@ fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
   "env={MAR_FORMAT='text'}\nenv_passthrough=['MAR_BUILD_VAR']\n"
   fs::write_file(w,f.dir+"/config.toml",(cfg+server).to_bytes())?
   let cli = peer(w,f)?
-  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str("auto"))]))?
+  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir))]))?
   let _ = peer_request(w,cli,2L,"prompt",input(1L))?
   let (a,_,catalog) = take_request(w,f)?
   if !c::encode(catalog).contains("mcp.test.env_ok") { return Err("stdio MCP environment") }
@@ -284,7 +221,7 @@ test "standalone_tool_output_and_artifact_redaction" (w : World) { standalone_ca
 
 fn header_case(w : World,f : Fixture) -> Result[Unit,String] {
   let a = peer(w,f)?
-  let opened = peer_request(w,a,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str("auto"))]))?
+  let opened = peer_request(w,a,1L,"open",c::obj([("cwd",c::str(f.dir))]))?
   let b = peer(w,f)?
   let client = shell::ShellClient::new(b,f.dir,c::obj(),fn(event : json::Json) -> Unit {})
   client.open_or_attach(w,c::text(opened,"session_id"))?
@@ -337,7 +274,7 @@ fn image_case(w : World,f : Fixture) -> Result[Unit,String] {
   fs::write_file(w,f.dir+"/config.toml",cfg.to_bytes())?
   fs::write_file(w,f.dir+"/sample.png","\x89PNG\r\n\x1a\n".to_bytes())?
   let cli = peer(w,f)?
-  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str("auto"))]))?
+  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir))]))?
   let _ = peer_request(w,cli,2L,"prompt",input(1L))?
   let (fd,_,_) = take_request(w,f)?
   respond(w,fd,"text/event-stream",invoke("file.read",c::obj([("path",c::str("sample.png"))]),60L))
@@ -365,7 +302,7 @@ test "standalone_unknown_option_reports_flag_name" {
 
 fn boundary_case(w : World,f : Fixture) -> Result[Unit,String] {
   let opts = local_opts(f.dir)
-  let argv = ["/bin/sh","-c","\"$0\" -p \"check\" --no-daemon --approval auto 2>&1",f.bin]
+  let argv = ["/bin/sh","-c","\"$0\" -p \"check\" --no-daemon 2>&1",f.bin]
   let child = proc::start(w,argv,opts)?
   let (first,_,_) = take_request(w,f)?
   let prefix = sse(c::obj([("type",c::str("response.output_text.delta")),("delta",c::str("Checking "))]))

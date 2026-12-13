@@ -50,7 +50,6 @@ fn render(w : World,chat : Renderer,value : json::Json) -> Unit {
         _ => ()
       }
     }
-    "approval_required" => render_note(w,chat,c::text(value,"tool")+" "+c::text(value,"arguments_summary")+"\nAllow? [y] once, [s] session, [N] deny, /cancel")
     "fault" => render_note(w,chat,c::text(value,"message"))
     "tools_lost" => if !raw { render_note(w,chat,c::text(value,"why")) }
     _ => ()
@@ -78,18 +77,6 @@ fn open_chat(w : World,chat : shell::ShellClient,id : String) -> Result[Unit,Str
   Ok(())
 }
 
-fn answer(w : World,chat : shell::ShellClient,line : String) -> Result[Unit,String] {
-  if line=="/cancel" { chat.cancel(w)?; return Ok(()) }
-  let decision = match line {
-    "y" => "allow_once"
-    "allow_once" => "allow_once"
-    "s" => "allow_session"
-    "allow_session" => "allow_session"
-    _ => "deny"
-  }
-  chat.approve_tool(w,c::text(chat.approvals[0],"approval_id"),decision)
-}
-
 fn wait_turn(w : World,chat : shell::ShellClient,interactive : Bool) -> Result[Unit,String] {
   let tty = os::isatty(w,0)
   let p = net::poller_new(w)?
@@ -101,11 +88,9 @@ fn wait_turn(w : World,chat : shell::ShellClient,interactive : Bool) -> Result[U
 
 fn consume(w : World,chat : shell::ShellClient,p : net::Poller,watch : Bool,interactive : Bool) -> Result[Unit,String] {
   while chat.busy {
-    let pending = chat.approvals.length()>0
-    if (pending || (watch && interactive)) && (!watch || net::poller_wait(w,p,0)>0) {
+    if watch && interactive && net::poller_wait(w,p,0)>0 {
       let line = io_read_line(w).unwrap_or("").trim()
-      if pending { answer(w,chat,line)? }
-      else if line=="/cancel" { chat.cancel(w)? }
+      if line=="/cancel" { chat.cancel(w)? }
       else if line!="" { chat.prompt(w,line)? }
     }
     if chat.busy { let _ = chat.pump(w,if watch { 60 } else { -1 })? }

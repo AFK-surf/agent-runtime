@@ -7,13 +7,95 @@ import "fs"
 fn out(w : World,line : String) -> Unit { let _ = os::stdout_write_str(w,line+"\n") }
 fn note(w : World,line : String) -> Unit { let _ = os::stderr_write_str(w,line+"\n") }
 
+fn select_login_provider(w : World,root : String) -> Result[String,String] {
+  let providers = shell::login_providers(w,root)?
+  out(w,"Select a subscription provider:")
+  for i in 0..providers.length() {
+    let p = providers[i]
+    let status = if p.signed_in { " [signed in]" } else { "" }
+    out(w,"  "+(i+1).to_string()+". "+p.id+" ("+p.label+")"+status)
+  }
+  let _ = os::stdout_write_str(w,"Enter number (1-"+providers.length().to_string()+"): ")
+  let raw = io_read_line(w).unwrap_or("").trim()
+  match raw {
+    "1" => Ok("codex")
+    "2" => Ok("copilot")
+    "3" => Ok("opencode-go")
+    "4" => Ok("kimi")
+    "codex" | "copilot" | "opencode-go" | "kimi" => Ok(raw)
+    _ => Err("invalid provider selection")
+  }
+}
+
+fn auth_login(w : World,root : String,argv : Array[String]) -> Result[Unit,String] {
+  let n = argv.length()
+  let mut provider = ""
+  let mut import_cli = false
+  for i in 3..n {
+    if argv[i]=="--import" { import_cli=true }
+    else if provider=="" { provider=argv[i] }
+    else { return Err("usage: mar auth login [codex|copilot|opencode-go|kimi] [--import]") }
+  }
+  if provider=="" { provider=select_login_provider(w,root)? }
+  if import_cli {
+    if provider!="codex" { return Err("--import is only supported for codex") }
+    shell::import_codex_cli_login(w,root,true)?
+    out(w,"Signed in to codex (imported from ~/.codex/auth.json)")
+    return Ok(())
+  }
+  if provider=="codex" {
+    let session = shell::start_codex_login(w)?
+    out(w,"Open this URL in your browser:")
+    out(w,"  "+session.authorize_url)
+    let raw = match session.loopback {
+      Some(srv) => {
+        out(w,"Waiting for callback on "+session.redirect_uri+" ...")
+        match shell::wait_codex_loopback(w,srv,session.pkce.state,180000L) {
+          Ok(code) => code
+          Err(_) => {
+            out(w,"Callback did not arrive automatically. Paste the redirect URL or code:")
+            io_read_line(w).unwrap_or("").trim()
+          }
+        }
+      }
+      None => {
+        out(w,"Port 1455 is busy. After signing in, paste the redirect URL or code:")
+        io_read_line(w).unwrap_or("").trim()
+      }
+    }
+    shell::complete_codex_login(w,root,raw,session.pkce,true)?
+    out(w,"Signed in to codex")
+    return Ok(())
+  }
+  if !c::includes(["copilot","opencode-go","kimi"],provider) {
+    return Err("unknown subscription provider: "+provider+" (expected codex, copilot, opencode-go, or kimi)")
+  }
+  let session = shell::start_device_login(w,provider)?
+  out(w,"Open: "+session.grant.verification_url)
+  out(w,"Code: "+session.grant.user_code)
+  out(w,"Waiting for authorization...")
+  let deadline = clock_now_ms(w)+(if session.grant.expires_in_ms>0L { session.grant.expires_in_ms } else { 600000L })
+  let mut interval_ms = if session.grant.interval_ms>0L { session.grant.interval_ms } else { 5000L }
+  while clock_now_ms(w)<deadline {
+    let wait_ms = if interval_ms>30000L { 30000 } else { interval_ms.to_int() }
+    sleep_ms(w,wait_ms)
+    match shell::poll_device_login(w,root,session,true)? {
+      Pending(slow) => if slow { interval_ms+=5000L }
+      Completed(_) => { out(w,"Signed in to "+provider); return Ok(()) }
+      Failed(err) => return Err("login failed: "+err)
+    }
+  }
+  Err("device authorization timed out")
+}
+
 fn auth(w : World,root : String,argv : Array[String]) -> Result[Unit,String] {
-  let help = "usage: mar auth list | remove PROVIDER | set PROVIDER (--key-env NAME | --stdin | --key-file PATH)"
+  let help = "usage: mar auth list | login [codex|copilot|opencode-go|kimi] [--import] | remove PROVIDER | set PROVIDER (--key-env NAME | --stdin | --key-file PATH)"
   let n = argv.length()
   if n==3 && argv[2]=="list" {
     for entry in shell::auth_list(w,root)? { out(w,entry.0+" "+entry.1) }
     return Ok(())
   }
+  if n>=3 && argv[2]=="login" { return auth_login(w,root,argv) }
   if n==4 && argv[2]=="remove" { return shell::store_auth(w,root,argv[3],"remove","") }
   if n<5 || argv[2]!="set" { return Err(help) }
   let name = argv[3]
@@ -42,7 +124,7 @@ fn settings(w : World,root : String,argv : Array[String]) -> Result[Unit,String]
   let cfg = shell::config(w,root)?
   if argv.length()==3 && argv[2]=="show" {
     let mut safe = c::obj()
-    for key in ["default_provider","default_model","approval_policy","context_window","max_output_tokens"] {
+    for key in ["default_provider","default_model","context_window","max_output_tokens"] {
       if cfg.get(key) is Some(v) { safe=c::put(safe,key,v) }
     }
     for table in ["providers","mcp"] {
@@ -66,7 +148,7 @@ fn settings(w : World,root : String,argv : Array[String]) -> Result[Unit,String]
   let key = parts[parts.length()-1]
   let value = if key=="context_window" || key=="max_output_tokens" { c::num(c::input_number(c::str(argv[4]))) }
   else { c::str(argv[4]) }
-  if parts.length()==1 && c::includes(["default_provider","default_model","approval_policy","context_window","max_output_tokens"],key) {
+  if parts.length()==1 && c::includes(["default_provider","default_model","context_window","max_output_tokens"],key) {
     return shell::save_config(w,root,c::put(cfg,key,value))
   }
   if parts.length()==3 && parts[0]=="providers" && c::includes(["protocol","base_url","default_model","api_key_env","context_window","max_output_tokens"],key) {

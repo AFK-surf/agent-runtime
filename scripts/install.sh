@@ -1,13 +1,12 @@
 #!/bin/sh
-# Install the mar release binaries for this platform.
+# Install the mar release binary for this platform.
 #
 #   curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- --with-gui --dir /usr/local/bin
+#   curl -fsSL .../install.sh | sh -s -- --dir /usr/local/bin
 #
 # Options:
 #   --version vX.Y.Z  Release tag (default: $MAR_VERSION or the latest release)
 #   --dir DIR         Install directory (default: $HOME/.local/bin)
-#   --with-gui        Also install the mar-gui desktop client
 #   --from-dir DIR    Read the archives and SHA256SUMS from DIR instead of GitHub
 #
 # Every archive is checked against SHA256SUMS before anything is written to DIR.
@@ -16,7 +15,6 @@ set -eu
 REPO="AFK-surf/agent-runtime"
 version="${MAR_VERSION:-}"
 dir="${HOME:-}/.local/bin"
-with_gui=0
 from_dir=""
 
 die() {
@@ -25,7 +23,7 @@ die() {
 }
 
 usage() {
-  echo "usage: install.sh [--version vX.Y.Z] [--dir DIR] [--with-gui] [--from-dir DIR]"
+  echo "usage: install.sh [--version vX.Y.Z] [--dir DIR] [--from-dir DIR]"
 }
 
 while [ $# -gt 0 ]; do
@@ -34,7 +32,6 @@ while [ $# -gt 0 ]; do
     --version=*) version="${1#*=}"; shift ;;
     --dir) [ $# -ge 2 ] || die "--dir needs a value"; dir="$2"; shift 2 ;;
     --dir=*) dir="${1#*=}"; shift ;;
-    --with-gui) with_gui=1; shift ;;
     --from-dir) [ $# -ge 2 ] || die "--from-dir needs a value"; from_dir="$2"; shift 2 ;;
     --from-dir=*) from_dir="${1#*=}"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -120,7 +117,6 @@ obtain() {
 
 obtain SHA256SUMS
 names="mar"
-if [ "$with_gui" -eq 1 ]; then names="mar mar-gui"; fi
 
 for name in $names; do
   archive="$name-$version-$platform.tar.gz"

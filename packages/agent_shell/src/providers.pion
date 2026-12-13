@@ -2,6 +2,7 @@ import "agent_core" as c
 import "agent_model" as model_api
 import "agent_store" as store
 import "agent_tools" as tools
+import "pion_auth"
 import "fs"
 import "os"
 import "json"
@@ -16,6 +17,7 @@ fn preset(name : String) -> json::Json {
     "kimi" => ("openai_chat","https://api.moonshot.ai/v1","MOONSHOT_API_KEY","kimi-k2-0711-preview",128000L,4096L)
     "ollama" => ("openai_chat","http://127.0.0.1:11434/v1","","llama3.2",8192L,2048L)
     "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
+    "copilot" => ("openai_chat","https://api.githubcopilot.com","","gpt-4.1",128000L,8192L)
     "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",128000L,8192L)
     "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",128000L,8192L)
     _ => return c::obj()
@@ -28,12 +30,15 @@ fn preset(name : String) -> json::Json {
   let base = c::obj([("capabilities",caps),("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
     ("default_model",c::str(model)),("context_window",c::num(window)),("max_output_tokens",c::num(output))])
   // The OpenCode gateways reject requests without a session header.
-  if name.starts_with("opencode-") { c::put(base,"headers",c::obj([("x-opencode-session",c::str("mar"))])) } else { base }
+  if name.starts_with("opencode-") { c::put(base,"headers",c::obj([("x-opencode-session",c::str("mar"))])) }
+  else if name=="copilot" {
+    c::put(base,"headers",c::obj([("Copilot-Integration-Id",c::str("vscode-chat")),("Editor-Version",c::str("vscode/1.95.0"))]))
+  } else { base }
 }
 
 // Every built-in preset, in the order the settings list discovers them.
 fn builtin_names() -> Array[String] {
-  ["openai","anthropic","deepseek","openrouter","gemini","kimi","opencode-go","opencode-zen","ollama","codex"]
+  ["openai","anthropic","deepseek","openrouter","gemini","kimi","copilot","opencode-go","opencode-zen","ollama","codex"]
 }
 
 // Environment variables that may hold a built-in provider key, including aliases.
@@ -95,10 +100,158 @@ fn merge_headers(base : json::Json,extra : json::Json) -> Result[json::Json,Stri
 }
 
 pub fn provider(w : World,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
-  provider_in(w,process_env(w),config,name,model,auth)
+  provider_in_with(w,process_env(w),"",config,name,model,auth,default_http(w))
+}
+
+pub fn provider_with_http(
+  w : World,
+  root : String,
+  config : json::Json,
+  name : String,
+  model : String,
+  auth : json::Json,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[json::Json,String] {
+  provider_in_with(w,process_env(w),root,config,name,model,auth,http)
 }
 
 fn provider_in(w : World,env : (String) -> String,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
+  provider_in_with(w,env,"",config,name,model,auth,default_http(w))
+}
+
+fn refresh_codex_oauth(
+  w : World,
+  root : String,
+  name : String,
+  oauth : json::Json,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[(String, String), String] {
+  let now_ms = clock_now_ms(w)
+  let mut access = c::text(oauth, "access_token")
+  let refresh = c::text(oauth, "refresh_token")
+  let expires_at = c::count(oauth, "expires_at_ms")
+  let life = c::count(oauth, "life_ms", 3600000L)
+  let mut account_id = c::text(oauth, "account_id")
+  let needs_refresh = refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms))
+  if needs_refresh {
+    match pion_auth::refresh_codex_token(codex_config(w), refresh, http) {
+      Ok(tok) => {
+        let updated = oauth_record_from_tokens(now_ms, tok, "", oauth)
+        access = tok.access_token
+        account_id = c::text(updated, "account_id")
+        if root != "" { store_oauth(w, root, name, updated)? }
+      }
+      Err(Refused(_, msg)) => return Err("Codex OAuth refresh refused (" + msg + "); run mar auth login codex")
+      Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
+        return Err("Codex OAuth refresh failed: " + msg)
+      }
+    }
+  }
+  if access == "" { return Err("Codex OAuth missing access token; run mar auth login codex") }
+  Ok((access, account_id))
+}
+
+fn refresh_copilot_oauth(
+  w : World,
+  root : String,
+  name : String,
+  oauth : json::Json,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[(String, String), String] {
+  let now_ms = clock_now_ms(w)
+  let gh_tok = c::text(oauth, "access_token")
+  let mut cp_tok = c::text(oauth, "copilot_token")
+  let cp_exp = c::count(oauth, "copilot_expires_at_ms")
+  let mut api_base = c::text(oauth, "api_base_url")
+  if cp_tok == "" || cp_exp <= 0L || cp_exp - now_ms < 300000L {
+    match pion_auth::exchange_copilot_token(copilot_config(w), gh_tok, http) {
+      Ok(sess) => {
+        cp_tok = sess.token
+        api_base = sess.api_base_url
+        let mut updated = c::put(c::put(oauth, "copilot_token", c::str(sess.token)), "copilot_expires_at_ms", c::num(sess.expires_at_ms))
+        if api_base != "" { updated = c::put(updated, "api_base_url", c::str(api_base)) }
+        if root != "" { store_oauth(w, root, name, updated)? }
+      }
+      Err(Refused(_, msg)) => return Err("Copilot token exchange refused (" + msg + "); run mar auth login copilot")
+      Err(Transient(msg)) => if cp_tok == "" || cp_exp <= now_ms {
+        return Err("Copilot token exchange failed: " + msg)
+      }
+    }
+  }
+  if cp_tok == "" { return Err("missing Copilot session token; run mar auth login copilot") }
+  Ok((cp_tok, api_base))
+}
+
+fn refresh_opencode_oauth(
+  w : World,
+  root : String,
+  name : String,
+  oauth : json::Json,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[String, String] {
+  let now_ms = clock_now_ms(w)
+  let mut access = c::text(oauth, "access_token")
+  let refresh = c::text(oauth, "refresh_token")
+  let expires_at = c::count(oauth, "expires_at_ms")
+  let life = c::count(oauth, "life_ms", 3600000L)
+  let margin = if life >= 6L * 86400000L { 3L * 86400000L } else { 300000L }
+  if refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms, margin)) {
+    match pion_auth::refresh_opencode_token(opencode_config(w), refresh, http) {
+      Ok(tok) => {
+        let updated = oauth_record_from_tokens(now_ms, tok, "", oauth)
+        access = tok.access_token
+        if root != "" { store_oauth(w, root, name, updated)? }
+      }
+      Err(Refused(_, msg)) => return Err("OpenCode OAuth refresh refused (" + msg + "); run mar auth login opencode-go")
+      Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
+        return Err("OpenCode OAuth refresh failed: " + msg)
+      }
+    }
+  }
+  if access == "" { return Err("OpenCode OAuth missing access token; run mar auth login opencode-go") }
+  Ok(access)
+}
+
+fn refresh_kimi_oauth(
+  w : World,
+  root : String,
+  name : String,
+  oauth : json::Json,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[String, String] {
+  let now_ms = clock_now_ms(w)
+  let mut access = c::text(oauth, "access_token")
+  let refresh = c::text(oauth, "refresh_token")
+  let expires_at = c::count(oauth, "expires_at_ms")
+  let life = c::count(oauth, "life_ms", 900000L)
+  let device_id = c::text(oauth, "device_id")
+  if refresh != "" && (expires_at <= 0L || pion_auth::token_is_due(expires_at, life, now_ms)) {
+    match pion_auth::refresh_kimi_token(kimi_config(w), device_id, refresh, http) {
+      Ok(tok) => {
+        let updated = oauth_record_from_tokens(now_ms, tok, device_id, oauth)
+        access = tok.access_token
+        if root != "" { store_oauth(w, root, name, updated)? }
+      }
+      Err(Refused(_, msg)) => return Err("Kimi OAuth refresh refused (" + msg + "); run mar auth login kimi")
+      Err(Transient(msg)) => if access == "" || (expires_at > 0L && expires_at <= now_ms) {
+        return Err("Kimi OAuth refresh failed: " + msg)
+      }
+    }
+  }
+  if access == "" { return Err("Kimi OAuth missing access token; run mar auth login kimi") }
+  Ok(access)
+}
+
+fn provider_in_with(
+  w : World,
+  env : (String) -> String,
+  root : String,
+  config : json::Json,
+  name : String,
+  model : String,
+  auth : json::Json,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[json::Json,String] {
   let defaults = preset(name)
   let overrides = c::field(config,"providers").get(name).unwrap_or(c::obj())
   let p = defaults.merge_object(overrides)?
@@ -115,7 +268,7 @@ fn provider_in(w : World,env : (String) -> String,config : json::Json,name : Str
   }
   let base_headers = defaults.get("headers").unwrap_or(c::obj())
   let extra_headers = overrides.get("headers").unwrap_or(c::obj())
-  let headers = merge_headers(base_headers,extra_headers)?
+  let mut headers = merge_headers(base_headers,extra_headers)?
   for key in c::keys(headers) {
     if headers.get_str(key).is_none() || c::text(headers,key).contains("sk-ant-oat") { return Err("invalid header") }
   }
@@ -130,13 +283,39 @@ fn provider_in(w : World,env : (String) -> String,config : json::Json,name : Str
   let mut key = provider_env(env,name,p)
   if key=="" { key=c::text(entry,"api_key") }
   if protocol=="openai_codex_responses" {
-    if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires a 0600 access token file (mar auth set codex --key-file PATH)") }
-    exec=c::put(exec,"auth",c::obj([("kind",c::str("key_file")),("path",c::str(file))]))
+    if entry.get("oauth") is Some(oauth) {
+      let (access, account_id) = refresh_codex_oauth(w, root, name, oauth, http)?
+      if root == "" { return Err("Codex OAuth requires MAR_HOME to store private token file") }
+      let token_path = write_codex_token_file(w, root, access)?
+      if account_id != "" {
+        headers = merge_headers(headers, c::obj([("ChatGPT-Account-ID", c::str(account_id))]))?
+        exec = c::put(exec, "headers", headers)
+      }
+      exec = c::put(exec, "auth", c::obj([("kind", c::str("key_file")), ("path", c::str(token_path))]))
+    } else {
+      if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires OAuth login (mar auth login codex) or a 0600 key_file") }
+      exec=c::put(exec,"auth",c::obj([("kind",c::str("key_file")),("path",c::str(file))]))
+    }
   } else {
+    if key == "" && entry.get("oauth") is Some(oauth) {
+      if name == "copilot" {
+        let (cp_tok, api_base) = refresh_copilot_oauth(w, root, name, oauth, http)?
+        key = cp_tok
+        if api_base != "" && overrides.get("base_url").is_none() {
+          exec = c::put(exec, "base_url", c::str(api_base))
+        }
+      } else if name == "opencode-go" {
+        key = refresh_opencode_oauth(w, root, name, oauth, http)?
+      } else if name == "kimi" {
+        key = refresh_kimi_oauth(w, root, name, oauth, http)?
+      } else {
+        key = c::text(oauth, "access_token")
+      }
+    }
     if file!="" || key.starts_with("sk-ant-oat") || key.starts_with("Bearer ") || key.contains("\r") || key.contains("\n") {
       return Err("only API keys are supported for this provider")
     }
-    if key=="" && (name!="ollama" && !c::enabled(p,"anonymous")) { return Err("missing API key (use mar auth set PROVIDER --stdin)") }
+    if key=="" && (name!="ollama" && !c::enabled(p,"anonymous")) { return Err("missing API key (use mar auth login or mar auth set PROVIDER --stdin)") }
     exec=c::put(exec,"auth",if key=="" { c::obj([("kind",c::str("none"))]) } else {
       c::obj([("kind",c::str("api_key")),("value",c::str(key))])
     })
@@ -210,21 +389,17 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   model=c::text(args,"model",model)
   let cwd = fs::canonicalize(w,c::text(args,"cwd",workspace))?
   if !(fs::stat(w,cwd)?.kind is fs::FileKind::Dir) || (id!="" && workspace!=cwd) { return Err("invalid or changed session workspace") }
-  let approval = c::text(args,"approval",c::text(cfg,"approval_policy","ask"))
-  check_policy(approval)?
   let prompt = "You are a coding assistant. Use call for tools, and tool.help to inspect arguments."+
   if c::enabled(args,"no_agents_md") { "" } else { instructions(w,cwd)? }
-  let exec = provider(w,cfg,name,model,auth)?
+  let exec = provider_with_http(w,root,cfg,name,model,auth,default_http(w))?
   let servers = mcp_servers(w,cfg)?
   let mut opts = c::obj([("standalone",c::flag(true)),("data_dir",c::str(sessions)),("workspace",c::str(cwd)),("cwd",c::str(cwd)),
-    ("execution",exec),("system_prompt",c::str(prompt)),("no_agents_md",c::flag(c::enabled(args,"no_agents_md"))),("approval_policy",c::str(approval)),("mcp_servers",servers)])
+    ("execution",exec),("system_prompt",c::str(prompt)),("no_agents_md",c::flag(c::enabled(args,"no_agents_md"))),("mcp_servers",servers)])
   if id!="" { opts=c::put(opts,"session_id",c::str(id)) }
   Ok(opts)
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {
-  let policy = c::text(params,"approval_policy","ask")
-  check_policy(policy)?
   let execution = c::field(params,"execution")
   let auth = c::field(execution,"auth")
   let value = c::text(auth,"value")
@@ -243,10 +418,20 @@ pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json
   for name in c::keys(saved) {
     let entry = c::field(saved,name)
     if entry.get_str("api_key") is Some(key) { secrets.push(c::str(key)) }
+    if entry.get("oauth") is Some(oauth) {
+      for k in ["access_token","refresh_token","copilot_token"] {
+        if oauth.get_str(k) is Some(v) && v != "" { secrets.push(c::str(v)) }
+      }
+    }
     if entry.get_str("key_file") is Some(file) {
       files.push(c::str(file))
       if tools::files(w).open_read_nofollow(file) is Ok(token) { secrets.push(c::str(token.trim())) }
     }
+  }
+  let codex_tok = root+"/tokens/codex.token"
+  if tools::files(w).open_read_nofollow(codex_tok) is Ok(token) {
+    files.push(c::str(codex_tok))
+    secrets.push(c::str(token.trim()))
   }
   let path = c::text(auth,"path")
   if path!="" {
@@ -283,7 +468,7 @@ pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json
   let safe = if params.get_str("system_prompt") is Some(prompt) {
     c::put(local,"system_prompt",c::str(c::redact(prompt,values)))
   } else { local }
-  Ok(c::put(c::put(safe,"protection",protection),"approval_policy",c::str(policy)))
+  Ok(c::put(safe,"protection",protection))
 }
 
 // The UI never receives the configuration, authentication data, MCP
@@ -311,8 +496,10 @@ fn summary_in(w : World,env : (String) -> String,root : String,status : json::Js
   let rows : Array[(String,String,String)] = []
   for name in names {
     let p = preset(name).merge_object(c::field(cfg,"providers").get(name).unwrap_or(c::obj()))?
-    let configured = if c::text(p,"protocol")=="codex_responses" { saved.get(name)==Some("key_file") } else {
-      saved.get(name)==Some("api_key") || provider_env(env,name,p)!=""
+    let configured = if c::text(p,"protocol")=="codex_responses" {
+      saved.get(name)==Some("key_file") || saved.get(name)==Some("oauth")
+    } else {
+      saved.get(name)==Some("api_key") || saved.get(name)==Some("oauth") || provider_env(env,name,p)!=""
     }
     let state = if name=="ollama" || c::enabled(p,"anonymous") { "Not required" } else if configured { "Configured" } else { "Missing" }
     let models : Array[String] = []

@@ -1,0 +1,348 @@
+import "agent_core" as c
+import "pion_auth"
+import "dial"
+import "fs"
+import "os"
+import "json"
+
+pub struct LoginProviderInfo {
+  pub id : String
+  pub label : String
+  pub flow : String
+  pub signed_in : Bool
+}
+
+pub struct DeviceLoginSession {
+  pub provider : String
+  pub grant : pion_auth::DeviceGrant
+  pub device_id : String
+}
+
+pub enum DevicePollStatus {
+  Pending(Bool)
+  Completed(String)
+  Failed(String)
+}
+
+pub struct CodexPending {
+  pkce : pion_auth::PkceChallenge
+}
+
+pub fn CodexPending::state(self : CodexPending) -> String {
+  self.pkce.state
+}
+
+pub struct CodexLoginSession {
+  pub pkce : pion_auth::PkceChallenge
+  pub authorize_url : String
+  pub redirect_uri : String
+  pub loopback : Option[pion_auth::LoopbackServer]
+}
+
+pub fn CodexLoginSession::pending(self : CodexLoginSession) -> CodexPending {
+  CodexPending::{ pkce: self.pkce }
+}
+
+fn default_http(w : World) -> (String, String, Array[(String, String)], String) -> Result[(Int, String), String] {
+  fn(method : String, target_url : String, headers : Array[(String, String)], body : String) -> Result[(Int, String), String] {
+    pion_auth::http_request(w, method, target_url, headers, body)
+  }
+}
+
+fn codex_config(w : World) -> pion_auth::CodexConfig {
+  let base = pion_auth::CodexConfig::default()
+  let auth_url = env_value(w, "MAR_CODEX_AUTH_URL")
+  let token_url = env_value(w, "MAR_CODEX_TOKEN_URL")
+  pion_auth::CodexConfig::{
+    ..base,
+    authorize_url: if auth_url != "" { auth_url } else { base.authorize_url },
+    token_url: if token_url != "" { token_url } else { base.token_url },
+  }
+}
+
+fn copilot_config(w : World) -> pion_auth::CopilotConfig {
+  let base = pion_auth::CopilotConfig::default()
+  let device_url = env_value(w, "MAR_COPILOT_DEVICE_URL")
+  let token_url = env_value(w, "MAR_COPILOT_TOKEN_URL")
+  let api_url = env_value(w, "MAR_COPILOT_API_TOKEN_URL")
+  pion_auth::CopilotConfig::{
+    ..base,
+    device_code_url: if device_url != "" { device_url } else { base.device_code_url },
+    access_token_url: if token_url != "" { token_url } else { base.access_token_url },
+    copilot_token_url: if api_url != "" { api_url } else { base.copilot_token_url },
+  }
+}
+
+fn opencode_config(w : World) -> pion_auth::OpenCodeConfig {
+  let base = pion_auth::OpenCodeConfig::default()
+  let origin = env_value(w, "MAR_OPENCODE_AUTH_ORIGIN")
+  pion_auth::OpenCodeConfig::{
+    origin: if origin != "" { origin } else { base.origin },
+    client_id: "mar",
+    user_agent: "mar",
+  }
+}
+
+fn kimi_config(w : World) -> pion_auth::KimiConfig {
+  let base = pion_auth::KimiConfig::default()
+  let origin = env_value(w, "MAR_KIMI_AUTH_ORIGIN")
+  pion_auth::KimiConfig::{
+    ..base,
+    origin: if origin != "" { origin } else { base.origin },
+    platform: "mar",
+    version: VERSION,
+  }
+}
+
+pub fn login_providers(w : World, root : String) -> Result[Array[LoginProviderInfo], String] {
+  let saved = credentials(w, root)?
+  let defs : Array[(String, String, String)] = [
+    ("codex", "ChatGPT Plus / Pro", "pkce"),
+    ("copilot", "GitHub Copilot", "device"),
+    ("opencode-go", "OpenCode Go", "device"),
+    ("kimi", "Kimi Code", "device"),
+  ]
+  let out : Array[LoginProviderInfo] = []
+  for def in defs {
+    let entry = c::field(saved, def.0)
+    let signed_in = entry.get("oauth").is_some() ||
+    (def.0 == "codex" && entry.get("key_file").is_some()) ||
+    (def.0 != "codex" && entry.get("api_key").is_some())
+    out.push(LoginProviderInfo::{ id: def.0, label: def.1, flow: def.2, signed_in })
+  }
+  Ok(out)
+}
+
+fn ensure_tokens_dir(w : World, root : String) -> Result[String, String] {
+  let dir = root + "/tokens"
+  let present = fs::try_exists(w, dir)?
+  fs::create_dir_all(w, dir)?
+  if !present { fs::set_permissions(w, dir, 448)? }
+  Ok(dir)
+}
+
+fn write_codex_token_file(w : World, root : String, token : String) -> Result[String, String] {
+  let dir = ensure_tokens_dir(w, root)?
+  let path = dir + "/codex.token"
+  write_private_file(w, path, token + "\n")?
+  Ok(path)
+}
+
+fn oauth_record_from_tokens(
+  now_ms : Int64,
+  tok : pion_auth::TokenSet,
+  device_id : String,
+  prev : json::Json,
+) -> json::Json {
+  let mut rec = c::obj([
+    ("access_token", c::str(tok.access_token)),
+    ("refresh_token", c::str(tok.refresh_token)),
+    ("expires_at_ms", c::num(if tok.expires_in_ms > 0L { now_ms + tok.expires_in_ms } else { 0L })),
+    ("life_ms", c::num(tok.expires_in_ms)),
+  ])
+  let dev = if device_id != "" { device_id } else { c::text(prev, "device_id") }
+  if dev != "" { rec = c::put(rec, "device_id", c::str(dev)) }
+  let org = match tok.org_id {
+    Some(v) => v
+    None => c::text(prev, "org_id")
+  }
+  if org != "" { rec = c::put(rec, "org_id", c::str(org)) }
+  let acct = match tok.account_id {
+    Some(v) => v
+    None => c::text(prev, "account_id")
+  }
+  if acct != "" { rec = c::put(rec, "account_id", c::str(acct)) }
+  rec
+}
+
+fn maybe_set_default_provider(w : World, root : String, provider_name : String, switch_default : Bool) -> Result[Unit, String] {
+  let cfg = config(w, root)?
+  let cur = c::text(cfg, "default_provider")
+  if !switch_default && cur != "" { return Ok(()) }
+  let mut next = c::put(cfg, "default_provider", c::str(provider_name))
+  if cur != provider_name {
+    next = c::remove_keys(next, ["default_model"])
+  }
+  save_config(w, root, next)
+}
+
+pub fn default_model_for(w : World, root : String, provider_name : String) -> String {
+  let cfg = config(w, root).unwrap_or(c::obj())
+  let overrides = c::field(cfg, "providers").get(provider_name).unwrap_or(c::obj())
+  let over_model = c::text(overrides, "default_model")
+  if over_model != "" { return over_model }
+  c::text(preset(provider_name), "default_model")
+}
+
+pub fn start_device_login(w : World, provider_name : String) -> Result[DeviceLoginSession, String] {
+  start_device_login_with(w, provider_name, default_http(w))
+}
+
+pub fn start_device_login_with(
+  w : World,
+  provider_name : String,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DeviceLoginSession, String] {
+  match provider_name {
+    "copilot" => {
+      let grant = pion_auth::start_copilot_device(copilot_config(w), http)?
+      Ok(DeviceLoginSession::{ provider: provider_name, grant, device_id: "" })
+    }
+    "opencode-go" => {
+      let grant = pion_auth::start_opencode_device(opencode_config(w), http)?
+      Ok(DeviceLoginSession::{ provider: provider_name, grant, device_id: "" })
+    }
+    "kimi" => {
+      let device_id = pion_auth::generate_pkce(w)?.state
+      let grant = pion_auth::start_kimi_device(kimi_config(w), device_id, http)?
+      Ok(DeviceLoginSession::{ provider: provider_name, grant, device_id })
+    }
+    _ => Err("provider does not support device code login: " + provider_name)
+  }
+}
+
+pub fn poll_device_login(
+  w : World,
+  root : String,
+  session : DeviceLoginSession,
+  switch_default : Bool,
+) -> Result[DevicePollStatus, String] {
+  poll_device_login_with(w, root, session, switch_default, default_http(w))
+}
+
+pub fn poll_device_login_with(
+  w : World,
+  root : String,
+  session : DeviceLoginSession,
+  switch_default : Bool,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[DevicePollStatus, String] {
+  let res = match session.provider {
+    "copilot" => pion_auth::poll_copilot_device(copilot_config(w), session.grant.device_code, http)?
+    "opencode-go" => pion_auth::poll_opencode_device(opencode_config(w), session.grant.device_code, http)?
+    "kimi" => pion_auth::poll_kimi_device(kimi_config(w), session.device_id, session.grant.device_code, http)?
+    _ => return Err("unknown device login provider: " + session.provider)
+  }
+  match res {
+    Pending(slow) => Ok(DevicePollStatus::Pending(slow))
+    Error(msg) => Ok(DevicePollStatus::Failed(msg))
+    Token(tok) => {
+      let now_ms = clock_now_ms(w)
+      let mut rec = oauth_record_from_tokens(now_ms, tok, session.device_id, c::obj())
+      if session.provider == "copilot" {
+        if pion_auth::exchange_copilot_token(copilot_config(w), tok.access_token, http) is Ok(cp) {
+          rec = c::put(rec, "copilot_token", c::str(cp.token))
+          rec = c::put(rec, "copilot_expires_at_ms", c::num(cp.expires_at_ms))
+          if cp.api_base_url != "" { rec = c::put(rec, "api_base_url", c::str(cp.api_base_url)) }
+        }
+      }
+      store_oauth(w, root, session.provider, rec)?
+      maybe_set_default_provider(w, root, session.provider, switch_default)?
+      Ok(DevicePollStatus::Completed(session.provider))
+    }
+  }
+}
+
+pub fn start_codex_login(w : World) -> Result[CodexLoginSession, String] {
+  let pkce = pion_auth::generate_pkce(w)?
+  let cfg = codex_config(w)
+  let loopback = match pion_auth::listen_loopback(w, 1455) {
+    Ok((srv, _)) => Some(srv)
+    Err(_) => None
+  }
+  let authorize_url = pion_auth::codex_authorize_url(cfg, pkce)
+  Ok(CodexLoginSession::{ pkce, authorize_url, redirect_uri: cfg.redirect_uri, loopback })
+}
+
+pub fn wait_codex_loopback(
+  w : World,
+  srv : pion_auth::LoopbackServer,
+  expected_state : String,
+  timeout_ms : Int64,
+) -> Result[String, String] {
+  pion_auth::wait_callback(w, srv, expected_state, timeout_ms)
+}
+
+pub fn cancel_codex_loopback(w : World, port : Int) -> Unit {
+  if port <= 0 { return }
+  if dial::tcp_connect_timeout(w, "127.0.0.1", port, 500) is Ok(fd) {
+    let _ = tcp_write(w, fd, "GET /auth/callback?error=cancelled HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    tcp_close(w, fd)
+  }
+}
+
+pub fn complete_codex_pending(
+  w : World,
+  root : String,
+  raw_callback : String,
+  pending : CodexPending,
+  switch_default : Bool,
+) -> Result[Unit, String] {
+  complete_codex_login(w, root, raw_callback, pending.pkce, switch_default)
+}
+
+pub fn complete_codex_login(
+  w : World,
+  root : String,
+  raw_callback : String,
+  pkce : pion_auth::PkceChallenge,
+  switch_default : Bool,
+) -> Result[Unit, String] {
+  complete_codex_login_with(w, root, raw_callback, pkce, switch_default, default_http(w))
+}
+
+pub fn complete_codex_login_with(
+  w : World,
+  root : String,
+  raw_callback : String,
+  pkce : pion_auth::PkceChallenge,
+  switch_default : Bool,
+  http : (String, String, Array[(String, String)], String) -> Result[(Int, String), String],
+) -> Result[Unit, String] {
+  let code = pion_auth::parse_oauth_callback(raw_callback, pkce.state)?
+  let tok = pion_auth::exchange_codex_code(codex_config(w), code, pkce.verifier, http)?
+  let now_ms = clock_now_ms(w)
+  let rec = oauth_record_from_tokens(now_ms, tok, "", c::obj())
+  store_oauth(w, root, "codex", rec)?
+  let _ = write_codex_token_file(w, root, tok.access_token)?
+  maybe_set_default_provider(w, root, "codex", switch_default)?
+  Ok(())
+}
+
+pub fn codex_cli_auth_path(w : World) -> Option[String] {
+  let codex_home = env_value(w, "CODEX_HOME")
+  let path = if codex_home != "" {
+    codex_home + "/auth.json"
+  } else {
+    match os::home_dir(w) {
+      Ok(h) if h != "" => h + "/.codex/auth.json"
+      _ => return None
+    }
+  }
+  match fs::lstat(w, path) {
+    Ok(info) if info.kind is fs::FileKind::File => Some(path)
+    _ => None
+  }
+}
+
+pub fn import_codex_cli_from(w : World, root : String, path : String, switch_default : Bool = true) -> Result[Unit, String] {
+  let raw = read_text(w, path)?
+  let tok = match pion_auth::parse_codex_cli_auth(raw) {
+    Some(t) => t
+    None => return Err("invalid Codex CLI auth.json")
+  }
+  let now_ms = clock_now_ms(w)
+  let rec = oauth_record_from_tokens(now_ms, tok, "", c::obj())
+  store_oauth(w, root, "codex", rec)?
+  let _ = write_codex_token_file(w, root, tok.access_token)?
+  maybe_set_default_provider(w, root, "codex", switch_default)?
+  Ok(())
+}
+
+pub fn import_codex_cli_login(w : World, root : String, switch_default : Bool = true) -> Result[Unit, String] {
+  let path = match codex_cli_auth_path(w) {
+    Some(p) => p
+    None => return Err("Codex CLI auth.json not found (~/.codex/auth.json)")
+  }
+  import_codex_cli_from(w, root, path, switch_default)
+}

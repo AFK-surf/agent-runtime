@@ -135,17 +135,11 @@ fn to_toml(value : json::Json) -> toml::TomlValue {
   toml::TomlValue::Table(out)
 }
 
-pub fn check_policy(policy : String) -> Result[Unit,String] {
-  if !c::includes(["auto","ask","read_only"],policy) { return Err("expected auto, ask or read_only") }
-  Ok(())
-}
-
 fn validate(config : json::Json) -> Result[Unit,String] {
-  check_policy(c::text(config,"approval_policy","ask"))?
   for name in ["context_window","max_output_tokens"] {
     if config.get(name).is_some() && c::count(config,name)<=0L { return Err("invalid "+name) }
   }
-  for name in ["default_model","default_provider","approval_policy"] {
+  for name in ["default_model","default_provider"] {
     if config.get(name).is_some() && c::text(config,name)=="" { return Err("invalid "+name) }
   }
   for table in ["providers","mcp"] {
@@ -205,9 +199,45 @@ pub fn auth_list(w : World,root : String) -> Result[Array[(String,String)],Strin
   let entries : Array[(String,String)] = []
   for name in c::keys(values) {
     if !valid_name(name) { return Err("invalid provider name") }
-    entries.push((name,if c::field(values,name).get("key_file").is_some() { "key_file" } else { "api_key" }))
+    let entry = c::field(values,name)
+    let kind = if entry.get("oauth").is_some() { "oauth" }
+    else if entry.get("key_file").is_some() { "key_file" }
+    else { "api_key" }
+    entries.push((name,kind))
   }
   Ok(entries)
+}
+
+fn write_private_file(w : World,path : String,raw : String) -> Result[Unit,String] {
+  // For a missing target atomic_create uses 0666 under the umask.
+  // Restrict the empty temporary before the first credential byte.
+  let temp = fs::atomic_create(w,path)?
+  if fs::set_permissions(w,temp.temp_path,384).is_err() || fs::write_str(w,temp.file,raw).is_err() {
+    let _ = fs::atomic_abort(w,temp)
+    return Err("cannot write private credentials")
+  }
+  fs::atomic_commit(w,temp)?
+  Ok(())
+}
+
+pub fn store_oauth(w : World,root : String,name : String,oauth : json::Json) -> Result[Unit,String] {
+  if !valid_name(name) { return Err("invalid provider name") }
+  if oauth.as_obj().is_none() || c::text(oauth,"access_token")=="" {
+    return Err("invalid oauth credential record")
+  }
+  let lock = fs::open_append(w,root+"/auth.lock")?
+  let result = edit_oauth(w,root,name,oauth,lock)
+  fs::close(w,lock)?
+  result
+}
+
+fn edit_oauth(w : World,root : String,name : String,oauth : json::Json,lock : fs::File) -> Result[Unit,String] {
+  fs::lock(w,lock)?
+  let current = credentials(w,root)?
+  let next = c::put(c::remove_keys(current,[name]),name,c::obj([("oauth",oauth)]))
+  let raw = c::encode(next)+"\n"
+  if raw.length()>65536 { return Err("credentials.json exceeds 64 KiB") }
+  write_private_file(w,root+"/credentials.json",raw)
 }
 
 pub fn store_auth(w : World,root : String,name : String,kind : String,value : String) -> Result[Unit,String] {
@@ -234,14 +264,5 @@ fn edit_auth(w : World,root : String,name : String,kind : String,value : String,
   }
   let raw = c::encode(next)+"\n"
   if raw.length()>65536 { return Err("credentials.json exceeds 64 KiB") }
-  let path = root+"/credentials.json"
-  // For a missing target atomic_create uses 0666 under the umask.
-  // Restrict the empty temporary before the first credential byte.
-  let temp = fs::atomic_create(w,path)?
-  if fs::set_permissions(w,temp.temp_path,384).is_err() || fs::write_str(w,temp.file,raw).is_err() {
-    let _ = fs::atomic_abort(w,temp)
-    return Err("cannot write private credentials")
-  }
-  fs::atomic_commit(w,temp)?
-  Ok(())
+  write_private_file(w,root+"/credentials.json",raw)
 }

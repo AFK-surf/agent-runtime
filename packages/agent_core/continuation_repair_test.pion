@@ -1,0 +1,91 @@
+import "json"
+
+fn cr_require(ok : Bool, msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+test "continuation_policy_and_quiesce_boundaries" {
+  cr_require(tool_continuation(ToolRecordState::Recorded) is KeepRecorded, "recorded kept")
+  cr_require(tool_continuation(ToolRecordState::Unrecorded) is MayHavePartlyRun, "unrecorded may have partly run")
+  cr_require(UNFINISHED_TOOL_MESSAGE.contains("may have partly run"), "unfinished tool message")
+  cr_require(RESUME_NOTICE_TEXT.contains("interruption"), "resume notice text")
+
+  cr_require(resume_notice(StopKind::Interrupted, false) is InterruptedNotice, "first interrupted notice")
+  cr_require(resume_notice(StopKind::Interrupted, true) is NoNotice, "interrupted notice emitted once")
+  cr_require(resume_notice(StopKind::Yielded, false) is NoNotice, "yielded has no notice")
+
+  // First ConversationRequest always proceeds even if stop_requested or past deadline
+  let q0 = quiesce_init(Some(1000L))
+  let (q1, d1) = quiesce_step(q0, 2000L, true, StepBoundaryKind::ConversationRequest)
+  cr_require(q1.sent_first && d1 is Proceed, "first conversation request proceeds")
+
+  // Compaction / Other never yield
+  let (_, dc) = quiesce_step(q1, 2000L, true, StepBoundaryKind::Compaction)
+  let (_, do1) = quiesce_step(q1, 2000L, true, StepBoundaryKind::Other)
+  cr_require(dc is Proceed && do1 is Proceed, "compaction and other never yield")
+
+  // Subsequent ConversationRequest respects stop_requested and exact deadline boundary
+  let (_, d_before) = quiesce_step(q1, 999L, false, StepBoundaryKind::ConversationRequest)
+  cr_require(d_before is Proceed, "before deadline proceeds")
+  let (_, d_at) = quiesce_step(q1, 1000L, false, StepBoundaryKind::ConversationRequest)
+  cr_require(d_at is Yield, "at deadline yields")
+  let (_, d_stop) = quiesce_step(q1, 500L, true, StepBoundaryKind::ConversationRequest)
+  cr_require(d_stop is Yield, "stop_requested yields")
+}
+
+test "tool_repair_validate_then_repair_and_parse_call_wait" {
+  // Valid args -> zero modification
+  let valid_read = obj([("path", str("src/a.pion")), ("offset", num(0L)), ("limit", num(100L))])
+  cr_require(repair_builtin_tool_args("file.read", valid_read) is Valid, "valid args untouched")
+
+  // Unknown / MCP tool -> pass-through Valid
+  let mcp_args = obj([("count", str("42")), ("opt", json::Json::Null)])
+  cr_require(repair_builtin_tool_args("mcp.custom_tool", mcp_args) is Valid, "unknown tool untouched")
+
+  // Combined repairs: NullForOptional + TextAsInt + MarkdownAutolinkPath
+  let broken_read = obj([
+    ("path", str("<src/main.pion>")),
+    ("offset", json::Json::Null),
+    ("limit", str("256")),
+  ])
+  match repair_builtin_tool_args("file.read", broken_read) {
+    Repaired(fixed, kinds) => {
+      cr_require(text(fixed, "path") == "src/main.pion", "angle autolink stripped")
+      cr_require(fixed.get("offset").is_none(), "optional null removed")
+      cr_require(count(fixed, "limit") == 256L, "string int parsed")
+      cr_require(kinds.length() == 3, "three repair kinds recorded")
+    }
+    _ => panic("expected Repaired for broken_read")
+  }
+
+  // Markdown [p](p) autolink + TextAsBool
+  let broken_edit = obj([
+    ("path", str("[pkg/a.pion](pkg/a.pion)")),
+    ("old", str("x")),
+    ("new", str("y")),
+    ("all", str("true")),
+  ])
+  match repair_builtin_tool_args("file.edit", broken_edit) {
+    Repaired(fixed, _) => {
+      cr_require(text(fixed, "path") == "pkg/a.pion", "md link path unwrapped")
+      cr_require(enabled(fixed, "all"), "string bool parsed")
+    }
+    _ => panic("expected Repaired for broken_edit")
+  }
+
+  // Unfixable args stay Invalid
+  let bad_int = obj([("seconds", str("12.5"))])
+  cr_require(repair_builtin_tool_args("wait", bad_int) is Invalid, "float string rejected")
+  let missing_req = obj([("limit", str("10"))])
+  cr_require(repair_builtin_tool_args("file.read", missing_req) is Invalid, "missing required stays invalid")
+
+  // parse_call wait: null -> None, "30" -> Some(30000L), "-1" / "1.5" -> Err
+  let call_null = obj([("tool", str("file.list")), ("action", str("list")), ("arguments", obj()), ("wait", json::Json::Null)])
+  cr_require(parse_call(call_null).unwrap_or(Call::{ tool: "", action: "", arguments: obj(), wait_ms: Some(1L) }).wait_ms.is_none(), "wait null ignored")
+  let call_str = obj([("tool", str("file.list")), ("action", str("list")), ("arguments", obj()), ("wait", str("30"))])
+  cr_require(parse_call(call_str).unwrap_or(Call::{ tool: "", action: "", arguments: obj(), wait_ms: None }).wait_ms == Some(30000L), "wait string parsed")
+  let call_neg = obj([("tool", str("file.list")), ("action", str("list")), ("arguments", obj()), ("wait", str("-1"))])
+  cr_require(parse_call(call_neg).is_err(), "negative wait rejected")
+  let call_dec = obj([("tool", str("file.list")), ("action", str("list")), ("arguments", obj()), ("wait", str("1.5"))])
+  cr_require(parse_call(call_dec).is_err(), "decimal wait rejected")
+}

@@ -32,27 +32,24 @@ sums() {
 release="$work/release"
 mkdir -p "$release" "$work/pack"
 cp "$bin" "$work/pack/mar"
-# A stand-in for the desktop client: only its presence and mode are checked.
-printf '#!/bin/sh\necho mar-gui\n' > "$work/pack/mar-gui"
 tar -czf "$release/mar-$version-$platform.tar.gz" -C "$work/pack" mar
-tar -czf "$release/mar-gui-$version-$platform.tar.gz" -C "$work/pack" mar-gui
 sums "$release"
 
 out="$work/bin"
-sh "$root/scripts/install.sh" --from-dir "$release" --dir "$out" --with-gui > "$work/log" 2>&1 ||
+sh "$root/scripts/install.sh" --from-dir "$release" --dir "$out" > "$work/log" 2>&1 ||
   { cat "$work/log" >&2; fail "install from a verified directory failed"; }
 cmp -s "$bin" "$out/mar" || fail "installed mar differs from the archive"
-[ -x "$out/mar" ] && [ -x "$out/mar-gui" ] || fail "installed binaries are not executable"
+[ -x "$out/mar" ] || fail "installed mar is not executable"
 "$out/mar" --version | grep -q "^mar " || fail "installed mar --version"
 want_out="$(CDPATH='' cd -- "$out" && pwd)"
 grep -qF "Add $want_out to PATH" "$work/log" || fail "missing PATH hint"
 for f in "$out"/* "$out"/.[!.]*; do
-  case "$f" in "$out/mar"|"$out/mar-gui"|"$out/*"|"$out/.[!.]*") ;; *) fail "left $f in $out" ;; esac
+  case "$f" in "$out/mar"|"$out/*"|"$out/.[!.]*") ;; *) fail "left $f in $out" ;; esac
 done
 
 sh "$root/scripts/install.sh" --from-dir "$release" --version "$version" --dir "$work/explicit" > /dev/null ||
   fail "install with an explicit version failed"
-[ ! -e "$work/explicit/mar-gui" ] || fail "installed mar-gui without --with-gui"
+[ -x "$work/explicit/mar" ] || fail "explicit version install did not write mar"
 
 # Tampered checksums, archives and missing entries must fail before writing anything.
 bad="$work/bad"

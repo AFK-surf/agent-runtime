@@ -12,9 +12,9 @@ into `~/.local/bin`. The script checks every archive against the release
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh | sh
-# Also install the desktop client, pin a release or choose the directory:
+# Pin a release or choose the directory:
 curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh |
-  sh -s -- --with-gui --version v0.1.0 --dir "$HOME/.local/bin"
+  sh -s -- --version v0.1.1 --dir "$HOME/.local/bin"
 ```
 
 `--from-dir DIR` installs from downloaded release files. `MAR_VERSION`
@@ -58,7 +58,7 @@ the Unix socket and sessions.
 ln -s agent-runtime out/mar
 out/mar config set default_provider ollama
 out/mar config set default_model llama3.2
-out/mar -p "Explain this repository" --approval read_only
+out/mar -p "Explain this repository"
 out/mar run "What did we miss?" --continue --json
 out/mar sessions --limit 10
 out/mar resume
@@ -67,29 +67,25 @@ out/mar daemon stop
 ```
 
 When stdin and stdout are terminals, `mar` opens a full-screen chat.
-Use `mar tui --inline` to keep terminal scrollback, or `mar tui --continue`
-to resume the latest session. Explicit `tui` requires both terminals.
+Use `mar tui --continue` to resume the latest session. Explicit `tui` requires both terminals.
 `mar chat`, redirected input or output, `-p` and `--json` keep the line
 interface. Bare `agent-runtime` prints usage and exits with status 2.
 
 | In the terminal | Action |
 | --- | --- |
 | Enter, Ctrl+J | Send or steer a running turn, insert a newline |
-| Ctrl+Z, Ctrl+Y, Ctrl+E | Undo, redo, edit the draft using the first nonblank setting in `$VISUAL`, `$EDITOR`, then `vi` |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
 | Alt+Enter | Fold or unfold a large bracketed paste |
 | `@`, `/` | Complete a workspace file or command with arrows and Tab |
 | Tab, PgUp/PgDn | Toggle tool details and diff previews, scroll history |
-| Ctrl+P, `/sessions`, `/resume ID`, `/new` | Pick, resume or create a session |
-| `/model [NAME]`, `/approval ask\|auto\|read_only` | Switch model or tool policy |
+| Ctrl+P, `/sessions`, `/new` | Pick, resume or create a session |
+| `/login [PROVIDER]` | Sign in to a subscription provider (`codex`, `copilot`, `opencode-go`, `kimi`) |
+| `/model [NAME]`, `/compact` | Switch model or compact context |
 | Esc | Close the top menu, otherwise interrupt a running turn |
-| Alt+M, Alt+Z | Toggle mouse support, suspend the terminal |
 | Ctrl+C, `/quit` | Disconnect and leave the daemon turn running |
 
-Use `/help` for shortcuts, `/compact` to compact context and `/cancel` to
-interrupt a turn. Approval prompts accept `y`, `s`, `n` or Esc to cancel the
-turn. A decision on another attached client dismisses the same request.
 Send a path such as `/etc/hosts` as ordinary text. Start with `//` to escape a
-command. For example, `//help` sends `/help`.
+command. For example, `//model` sends `/model`.
 File edit previews compare the requested fragments. Write previews show
 submitted content as additions because the log has no previous file body.
 
@@ -97,7 +93,6 @@ The CLI starts a daemon on demand. `mar resume ID` joins a running turn in
 the line interface. `--no-daemon` uses a private socket pair in this process.
 Private turns end with the process. An active writer holds its session
 lock, so a private instance cannot take over a live daemon session.
-Use `mar gui` for the optional desktop client.
 
 After an upgrade the CLI can replace an idle daemon automatically. If a
 turn, background task or attached client is still present, finish the work
@@ -106,69 +101,23 @@ and detach before retrying. Older daemons must have no open sessions.
 stopping the daemon interrupts ongoing work.
 
 Use `--provider`, `--model`, `--session ID` or `--continue`, `--cwd DIR`,
-`--approval auto|ask|read_only`, `--json` and `--no-agents-md` with a prompt.
+`--json` and `--no-agents-md` with a prompt.
 JSON mode emits notifications, including the session ID, to stdout. Diagnostics
-and approval questions go to stderr. The default policy is `ask`. Enter
-`y` for a single use, `s` to trust that tool for the current live session,
-or `n` to refuse. An unanswered request at EOF is denied. `read_only` denies
-file mutation, commands and MCP calls. `auto` permits execution under your OS
-identity. Review configured MCP programs before enabling them. Discovery can
-start those programs even before a model makes a call. The working directory
-and approval policy do not sandbox a shell command.
+go to stderr. Tools run directly under your OS identity without interactive
+approval prompts. Review configured MCP programs before enabling them.
+Discovery can start those programs even before a model makes a call. The
+working directory does not sandbox a shell command.
 
 Run `agent-runtime` without arguments to print usage and exit with code 2.
 Resuming a live session keeps its current settings unless you explicitly
 override them. Instruction files may link to regular files inside the
 repository. Each canonical file is included once.
 
-### Desktop client
-
-Build the GPU host separately. The CLI and the normal workspace tests do
-not link a window system. The Linux desktop build requires GTK4, EGL,
-GLES3 and Pango/Cairo development files. On macOS the host uses Metal.
-
-```sh
-pionc build --locked --release apps/mar_gui_app -o out/mar-gui
-out/mar gui --cwd . --theme dark --approval ask
-```
-
-`mar gui` looks for an executable at `MAR_GUI_BIN`, beside the running CLI,
-then on `PATH`. It forwards the private home and its own executable path.
-When starting `mar-gui` directly, use `--mar-home DIR` and `--mar-bin PATH`
-to override `MAR_HOME` and the default `mar` on `PATH`. Both forms accept
-`--session ID`, `--cwd DIR`, `--provider NAME`, `--model MODEL`,
-`--approval ask|auto|read_only`, `--no-agents-md` and `--theme light|dark`.
-
-Open a session in the sidebar or start a new one. Press Enter to submit
-or Shift+Enter for a new line. During a turn, use **Steer** for another
-instruction or **Stop** to cancel. Expand a tool to inspect its arguments
-and result. Successful edits preview the submitted replacement and writes
-show the submitted content as additions. Line numbers are relative to the
-preview because the tool reports only the byte count.
-
-Approval decisions from another attached client dismiss the same request
-here. Settings shows configured providers and MCP tool counts and lets you
-toggle repository instructions for the current session. Manage credentials
-and servers with `mar auth` and `mar mcp`.
-
-For deterministic 3x desktop previews, run the separate offscreen target.
-It renders the shared view with sample data and needs no running daemon.
-
-```sh
-mkdir -p out/shots
-pionc build --locked apps/mar_gui_shots -o out/mar-gui-shots
-MAR_SHOTS="$PWD/out/shots" out/mar-gui-shots
-```
-
-On headless Linux, set `EGL_PLATFORM=surfaceless` and
-`LIBGL_ALWAYS_SOFTWARE=1` for Mesa. The light, dark and settings pictures
-are 3600 × 2280 pixels. The narrow picture is 2460 × 2040 pixels.
-
 ### Providers and secrets
 
 Run `mar config path` to locate `config.toml`. The built-in providers are
 `openai` (default), `anthropic`, `deepseek`, `openrouter`, `gemini`, `kimi`,
-`opencode-go`, `opencode-zen`, `ollama` and `codex`. Environment keys take
+`copilot`, `opencode-go`, `opencode-zen`, `ollama` and `codex`. Environment keys take
 precedence over saved keys. Use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
 `MOONSHOT_API_KEY` or `KIMI_API_KEY`, `OPENCODE_GO_API_KEY` or
@@ -183,7 +132,6 @@ set `image = true` for a local vision model. Chat Completions omits
 ```toml
 default_provider = "local"
 default_model = "local-model"
-approval_policy = "ask"
 context_window = 32768
 max_output_tokens = 4096
 
@@ -201,12 +149,16 @@ bearer_env = "DOCS_TOKEN"
 ```
 
 Protocols are `openai_responses`, `openai_chat`, `anthropic_messages` and
-`codex_responses`. Use `mar auth set NAME --key-env VAR` or pipe the key
-to `mar auth set NAME --stdin`. `mar auth list` shows the saved names and
-credential types. `mar auth remove NAME` removes an entry. The file is
-`credentials.json`, mode 0600. For Codex use `mar auth set codex --key-file PATH`
-with an absolute path to a 0600 regular file containing a short-lived access
-token. An external account manager rotates it. Claude.ai subscription
+`codex_responses`. Sign in to supported subscription providers with
+`mar auth login [codex|copilot|opencode-go|kimi]` (or `mar auth login codex --import`
+to import `~/.codex/auth.json`, or `/login` inside the TUI). OAuth tokens are
+stored in `credentials.json` (mode 0600) and refreshed automatically by the
+standalone shell while `agent_core` and `agent_runtime` stay OAuth-stateless.
+Use `mar auth set NAME --key-env VAR` or pipe an API key to
+`mar auth set NAME --stdin`. `mar auth list` shows the saved names and
+credential types (`oauth`, `api_key`, `key_file`). `mar auth remove NAME`
+removes an entry. Codex also accepts `mar auth set codex --key-file PATH`
+with an absolute path to a 0600 regular file. Claude.ai subscription
 authentication is unsupported. Keep secrets out of prompts, headers,
 command arguments and workspace instructions.
 
@@ -309,7 +261,6 @@ open or retune time.
 | `agent_runtime` | Session slots, timers, command dispatch and durable transitions |
 | `agent_testkit` | Virtual ports, deterministic replay and fault injection |
 | `mar_tui` | Interactive terminal client and transcript projection |
-| `mar_gui` | Desktop workspace, conversation view and daemon worker |
 | `agent_cli` | Command-line and stdio hosts |
 | `agent_bench` | Opt-in Release benchmarks for sessions, storage and history |
 

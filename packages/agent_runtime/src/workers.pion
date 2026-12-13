@@ -3,7 +3,7 @@ import "agent_tools" as tools
 import "json"
 
 fn interrupted(inv : json::Json,now : Int64) -> json::Json {
-  tools::terminal(inv,"Interrupted",c::obj([("error",c::str("Execution interrupted. Actual result unknown."))]),now)
+  tools::terminal(inv,"Interrupted",c::obj([("error",c::str(c::UNFINISHED_TOOL_MESSAGE))]),now)
 }
 
 fn find_pending(s : c::SessionState,id : String) -> json::Json {
@@ -16,10 +16,6 @@ fn request_stop(r : Runner,id : String) -> Result[Unit,String] {
   if inv.is_null() || !c::field(inv,"result").is_null() || c::enabled(inv,"cancel_requested") { return Ok(()) }
   let event = c::obj([("invocation_id",c::str(id)),("requested_at_ms",c::num(r.ports.clock.now()))])
   r.log.commit([c::SessionEvent::ToolCancelRequested(event)])?
-  if r.approvals.get(id).is_some() {
-    resolve_approval(r,id,"cancelled")
-    return r.tool_done(tools::terminal(inv,"Cancelled",c::obj([("error",c::str("cancelled"))]),r.ports.clock.now()))
-  }
   r.ports.executor.cancel(id)
   Ok(())
 }
@@ -56,7 +52,7 @@ fn dispatch(r : Runner,batch : Array[json::Json]) -> Result[Unit,String] {
         Err(e) => r.tool_done(tools::failed(inv,e,now))?
       }
     } else {
-      gate(r,inv)?
+      launch(r,inv)
     }
   }
   Ok(())

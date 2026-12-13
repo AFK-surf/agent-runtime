@@ -1,118 +1,197 @@
 import "agent_core" as c
 import "json"
 import "cellbuf"
-import "richtext"
 import "widgets"
 import "agent_shell" as shell
 
+enum EntryKind {
+  User
+  Assistant
+  Thinking
+  Tool
+}
+
 struct Entry {
+  kind : EntryKind
   title : String
+  detail : String
   mut body : String
   tool : String
   mut result : String
   mut outcome : String
+  mut duration_ms : Int64
   mut width : Int
   mut expanded : Bool
-  mut rows : Array[richtext::StyledLine]
+  mut theme_name : String
+  mut rows : Array[StyledLine]
 }
 
-fn entry(title : String,body : String,tool : String = "") -> Entry {
-  Entry::{title,body,tool,result:"",outcome:"",width:0,expanded:false,rows:[]}
+fn entry(kind : EntryKind, title : String, body : String, tool : String = "", detail : String = "") -> Entry {
+  Entry::{
+    kind,
+    title: terminal_safe_line(title),
+    detail: terminal_safe_line(detail),
+    body: terminal_safe(body),
+    tool: terminal_safe_line(tool),
+    result: "",
+    outcome: "",
+    duration_ms: 0L,
+    width: 0,
+    expanded: false,
+    theme_name: "",
+    rows: [],
+  }
 }
 
 struct Transcript {
   entries : Array[Entry]
-  tools : Map[String,Entry]
+  tools : Map[String, Entry]
   mut stream_id : String
   mut stream : Entry
+  mut thinking_id : String
+  mut thinking : Entry
+  mut thinking_started_ms : Int64
   mut scroll : Int
 }
 
 fn Transcript::new() -> Transcript {
-  Transcript::{entries:[],tools:Map::new(),stream_id:"",stream:entry("Assistant",""),scroll:0}
+  Transcript::{
+    entries: [],
+    tools: Map::new(),
+    stream_id: "",
+    stream: entry(EntryKind::Assistant, "Assistant", ""),
+    thinking_id: "",
+    thinking: entry(EntryKind::Thinking, "Thinking…", ""),
+    thinking_started_ms: 0L,
+    scroll: 0,
+  }
 }
 
 // Live text blocks use <step_id>-<seq>. A thinking block can separate
 // consecutive text blocks belonging to one assistant message.
 fn stream_step(id : String) -> String {
   let mut i = id.length()
-  while i>0 {
-    i-=1
-    if id.code_unit_at(i)==45 { return id.slice(0,i) }
+  while i > 0 {
+    i -= 1
+    if id.code_unit_at(i) == 45 { return id.slice(0, i) }
   }
   id
 }
 
-fn Transcript::live(self : Transcript,v : json::Json) -> Unit {
-  let id = c::text(v,"id")
-  match c::text(v,"kind") {
-    "start" => if c::text(v,"step")=="text" {
-      if self.stream_id=="" || stream_step(self.stream_id)!=stream_step(id) { self.stream=entry("Assistant","") }
-      self.stream_id=id
+fn Transcript::live(self : Transcript, v : json::Json) -> Unit {
+  let id = c::text(v, "id")
+  let step = c::text(v, "step")
+  match c::text(v, "kind") {
+    "start" => {
+      if step == "text" {
+        if self.stream_id == "" || stream_step(self.stream_id) != stream_step(id) {
+          self.stream = entry(EntryKind::Assistant, "Assistant", "")
+        }
+        self.stream_id = id
+      } else if step == "thinking" {
+        self.thinking_id = id
+        self.thinking = entry(EntryKind::Thinking, "Thinking…", "")
+        self.thinking_started_ms = clock_monotonic_us() / 1000L
+      }
     }
-    "delta" => if id!="" && id==self.stream_id {
-      self.stream.body+=c::text(v,"text")
-      self.stream.width=0
+    "delta" => {
+      if id != "" && id == self.stream_id {
+        self.stream.body += terminal_safe(c::text(v, "text"))
+        self.stream.width = 0
+      } else if id != "" && id == self.thinking_id {
+        self.thinking.body += terminal_safe(c::text(v, "text"))
+        self.thinking.width = 0
+      }
+    }
+    "end" => {
+      if id != "" && id == self.thinking_id {
+        let now = clock_monotonic_us() / 1000L
+        let dur = (now - self.thinking_started_ms).max(0L)
+        if self.thinking.body.trim() != "" {
+          let done = entry(EntryKind::Thinking, "Thought for " + format_duration(dur), self.thinking.body)
+          done.duration_ms = dur
+          done.outcome = "Succeeded"
+          self.entries.push(done)
+        }
+        self.thinking_id = ""
+      }
     }
     _ => ()
   }
 }
 
-fn tool_entry(inv : json::Json) -> Entry {
-  let tool = c::text(inv,"tool")
-  let args = c::field(inv,"arguments")
-  let title = tool+"  "+c::text(args,"command",c::text(args,"path",c::text(inv,"action")))
-  let body = if tool=="file.edit" || tool=="file.write" {
-    shell::file_diff(tool,args)
-  } else if tool=="shell.run" { c::text(args,"command") }
-  else { shell::preview(c::encode(args)) }
-  entry(title,body,tool)
+fn is_path_tool(tool : String) -> Bool {
+  c::includes(["file.read", "file.write", "file.edit", "file.list", "file.glob", "file.grep"], tool)
 }
 
-fn Entry::finish(self : Entry,event : json::Json) -> Unit {
-  let data = c::field(event,"data")
-  self.outcome=c::text(event,"outcome")
-  self.width=0
-  self.result=if self.tool=="shell.run" {
+fn tool_entry(inv : json::Json) -> Entry {
+  let tool = c::text(inv, "tool")
+  let args = c::field(inv, "arguments")
+  let detail = c::text(args, "command", c::text(args, "path", c::text(inv, "action")))
+  let title = if detail != "" { tool + "  " + detail } else { tool }
+  let body = if tool == "file.edit" || tool == "file.write" {
+    shell::file_diff(tool, args)
+  } else if tool == "shell.run" {
+    c::text(args, "command")
+  } else {
+    shell::preview(c::encode(args))
+  }
+  entry(EntryKind::Tool, title, body, tool, detail)
+}
+
+fn Entry::finish(self : Entry, event : json::Json) -> Unit {
+  let data = c::field(event, "data")
+  self.outcome = terminal_safe_line(c::text(event, "outcome"))
+  self.width = 0
+  let raw_result = if self.tool == "shell.run" {
     let details = []
     if data.get_str("error") is Some(message) { details.push(message) }
-    if data.get_i64("exit_code") is Some(code) { details.push("exit "+code.to_string()) }
+    if data.get_i64("exit_code") is Some(code) { details.push("exit " + code.to_string()) }
     if data.get_str("tail") is Some(tail) { details.push(tail) }
     details.join("\n")
-  } else if data.get_str("error").is_some() { c::text(data,"error") }
-  else if self.tool=="file.read" && data.get_str("content").is_some() { shell::preview(c::text(data,"content")) }
-  else if self.tool=="file.write" || self.tool=="file.edit" { c::count(data,"bytes").to_string()+" bytes" }
-  else { shell::preview(c::encode(data)) }
+  } else if data.get_str("error").is_some() {
+    c::text(data, "error")
+  } else if self.tool == "file.read" && data.get_str("content").is_some() {
+    shell::preview(c::text(data, "content"))
+  } else if self.tool == "file.write" || self.tool == "file.edit" {
+    // Suppress noisy "0 bytes" output when edit/write has no byte count.
+    let bytes = c::count(data, "bytes")
+    if bytes > 0L { bytes.to_string() + " bytes" } else { "" }
+  } else {
+    shell::preview(c::encode(data))
+  }
+  self.result = terminal_safe(raw_result)
 }
 
 // Durable rows arrive once in ascending event order. A live prefix can
 // precede its commit or arrive while fetching an earlier page.
-fn Transcript::history(self : Transcript,row : json::Json) -> String {
-  let kind = c::text(row,"type")
+fn Transcript::history(self : Transcript, row : json::Json) -> String {
+  let kind = c::text(row, "type")
   match kind {
     "InputAppended" => {
-      let text = c::text(c::field(row,"input"),"content")
-      self.entries.push(entry("You",text))
-      return "You · "+text
+      let text = c::text(c::field(row, "input"), "content")
+      self.entries.push(entry(EntryKind::User, "You", text))
+      return "You · " + text
     }
     "StepCompleted" | "StepInterrupted" | "StepFailed" => {
-      if stream_step(self.stream_id)==c::text(row,"step_id") { self.stream_id="" }
-      if c::text(row,"purpose")!="Conversation" { return "" }
-      let text = c::text(row,"assistant_text")
-      if text!="" { self.entries.push(entry("Assistant",text)) }
-      for inv in c::items(row,"invocations") {
+      if stream_step(self.stream_id) == c::text(row, "step_id") { self.stream_id = "" }
+      if stream_step(self.thinking_id) == c::text(row, "step_id") { self.thinking_id = "" }
+      if c::text(row, "purpose") != "Conversation" { return "" }
+      let text = c::text(row, "assistant_text")
+      if text != "" { self.entries.push(entry(EntryKind::Assistant, "Assistant", text)) }
+      for inv in c::items(row, "invocations") {
         let card = tool_entry(inv)
-        self.tools.set(c::text(inv,"invocation_id"),card)
+        self.tools.set(c::text(inv, "invocation_id"), card)
         self.entries.push(card)
       }
-      if text!="" { return "Assistant · "+text }
+      if text != "" { return "Assistant · " + text }
     }
     "ToolResult" => {
-      let id = c::text(row,"invocation_id")
+      let id = c::text(row, "invocation_id")
       if self.tools.get(id) is Some(card) {
         card.finish(row)
         let _ = self.tools.remove(id)
-        return card.title+" · "+card.outcome
+        return card.title + " · " + card.outcome
       }
     }
     _ => ()
@@ -120,52 +199,169 @@ fn Transcript::history(self : Transcript,row : json::Json) -> String {
   ""
 }
 
-fn Entry::lines(self : Entry,width : Int,expanded : Bool,theme : widgets::Theme) -> Array[richtext::StyledLine] {
-  if self.width==width && (self.tool=="" || self.expanded==expanded) { return self.rows }
-  self.width=width
-  self.expanded=expanded
-  let rows : Array[richtext::StyledLine] = []
-  let tool = self.tool!=""
-  let color = if !tool { if self.title=="You" { theme.accent } else { theme.active_green } }
-  else if self.outcome=="" { theme.warning_amber } else if self.outcome=="Succeeded" { theme.muted } else { theme.error_red }
-  let prefix = if !tool { "" } else if expanded { "[-] " } else { "[+] " }
-  let status = if tool { "  "+(if self.outcome=="" { "pending" } else { self.outcome }) } else { "" }
-  let title = widgets::truncate(self.title.replace("\n"," "), (width-prefix.length()-status.length()).max(1))
-  rows.push(richtext::StyledLine::{spans:[richtext::span(prefix+title+status,widgets::style(color,-1,1))],background:-1})
-  if !tool {
-    for line in richtext::markdown_lines(self.body,markdown_tree(self.body),width,theme) { rows.push(line) }
-  } else if expanded {
-    let details = if self.tool=="file.edit" || self.tool=="file.write" { richtext::diff_lines(self.body,width,theme) }
-    else { richtext::code_lines(self.body,"","",width,theme) }
-    for line in details { rows.push(line) }
-    if self.result!="" {
-      for line in richtext::code_lines(self.result,"","",width,theme) { rows.push(line) }
-    }
-  }
-  self.rows=rows
+fn Entry::render_user(self : Entry, width : Int, theme : Theme) -> Array[StyledLine] {
+  let rows : Array[StyledLine] = []
+  let bg = theme.elevated
+  // Spec §6: one filled blank row above and below, full-width ELEVATED band.
+  rows.push(styled_line([], bg))
+  let body_w = (width - 6).max(1)
+  let first_pfx = [
+    span("  ", cell_style(theme.text, bg, 0)),
+    span("❯ ", cell_style(theme.purple_bright, bg, 0)),
+  ]
+  let cont_pfx = [span("    ", cell_style(theme.text, bg, 0))]
+  let body_spans = [span(self.body, cell_style(theme.text, bg, 0))]
+  let content_lines = wrap_spans(body_spans, width - 2, bg, first_pfx, cont_pfx)
+  for line in content_lines { rows.push(line) }
+  rows.push(styled_line([], bg))
   rows
 }
 
-fn Transcript::draw(self : Transcript,screen : cellbuf::ScreenBuf,area : cellbuf::Rect,expanded : Bool,theme : widgets::Theme) -> Unit {
-  if area.empty() { return }
-  let mut y = area.h+self.scroll
-  let visible : Array[(Int,Array[richtext::StyledLine])] = []
-  let mut i = self.entries.length()
-  if self.stream_id=="" { i-=1 }
-  while i>=0 && y>0 {
-    let e = if i==self.entries.length() { self.stream } else { self.entries[i] }
-    let rows = e.lines(area.w,expanded,theme)
-    y-=rows.length()
-    visible.push((y,rows))
-    y-=1
-    i-=1
+fn Entry::render_assistant(self : Entry, width : Int, theme : Theme) -> Array[StyledLine] {
+  let inner_w = (width - 2).max(1)
+  let rendered = render_markdown(self.body, inner_w, theme)
+  let rows : Array[StyledLine] = []
+  for line in rendered {
+    let indent_bg = if line.bg >= 0 { line.bg } else { theme.base }
+    let prefixed = [span("  ", cell_style(theme.text, indent_bg, 0))]
+    for s in line.spans { prefixed.push(s) }
+    rows.push(styled_line(prefixed, line.bg))
   }
-  let overshoot = (y+1).max(0).min(self.scroll)
-  self.scroll-=overshoot
+  if rows.length() == 0 {
+    rows.push(styled_line([], theme.base))
+  }
+  rows
+}
+
+fn Entry::render_thinking(self : Entry, width : Int, expanded : Bool, theme : Theme) -> Array[StyledLine] {
+  let rows : Array[StyledLine] = []
+  let rail = span("┃  ", cell_style(theme.subtle, theme.base, 0))
+  let label = widgets::truncate(self.title, (width - 3).max(1))
+  rows.push(styled_line([rail, span(label, cell_style(theme.muted, theme.base, cellbuf::attr_bold))], theme.base))
+  if expanded && self.body.trim() != "" {
+    let inner_w = (width - 3).max(1)
+    let body_spans = [span(self.body.trim(), cell_style(theme.muted, theme.base, 0))]
+    for line in wrap_spans(body_spans, inner_w, theme.base, [], []) {
+      let prefixed = [rail]
+      for s in line.spans { prefixed.push(s) }
+      rows.push(styled_line(prefixed, theme.base))
+    }
+  }
+  rows
+}
+
+fn Entry::render_tool(self : Entry, width : Int, expanded : Bool, theme : Theme) -> Array[StyledLine] {
+  let rows : Array[StyledLine] = []
+  let rail_fg = if self.outcome == "" {
+    theme.purple_dim
+  } else if self.outcome == "Succeeded" {
+    theme.teal
+  } else {
+    theme.red
+  }
+  let rail = span("┃  ", cell_style(rail_fg, theme.base, 0))
+  let bullet_fg = if expanded { theme.text_dim } else { theme.muted }
+  let name_fg = if expanded { theme.text_dim } else { theme.muted }
+  let detail_fg = if self.tool == "shell.run" {
+    theme.gold
+  } else if is_path_tool(self.tool) {
+    theme.amber
+  } else {
+    theme.muted
+  }
+  let status_text = if self.outcome == "" {
+    " …"
+  } else if self.outcome == "Succeeded" {
+    ""
+  } else {
+    " · " + self.outcome
+  }
+  let status_fg = if self.outcome == "" { theme.purple_dim } else { theme.red }
+  let header_spans : Array[Span] = [
+    rail,
+    span("◆ ", cell_style(bullet_fg, theme.base, 0)),
+    span(self.tool, cell_style(name_fg, theme.base, if expanded { cellbuf::attr_bold } else { 0 })),
+  ]
+  let used_cols = 5 + widgets::columns(self.tool) + widgets::columns(status_text)
+  let detail_clean = self.detail.replace("\n", " ").trim()
+  if detail_clean != "" && width > used_cols + 2 {
+    let avail = (width - used_cols - 1).max(1)
+    header_spans.push(span(" " + widgets::truncate(detail_clean, avail), cell_style(detail_fg, theme.base, 0)))
+  }
+  if status_text != "" {
+    header_spans.push(span(status_text, cell_style(status_fg, theme.base, 0)))
+  }
+  rows.push(styled_line(header_spans, theme.base))
+
+  if expanded {
+    let inner_w = (width - 3).max(1)
+    let details = if self.tool == "file.edit" || self.tool == "file.write" {
+      render_diff(self.body, inner_w, theme)
+    } else if self.body.trim() != "" {
+      highlight_code_lines(self.body, if self.tool == "shell.run" { "sh" } else { "json" }, inner_w, theme)
+    } else {
+      []
+    }
+    for d in details {
+      let prefixed = [rail]
+      for s in d.spans { prefixed.push(s) }
+      rows.push(styled_line(prefixed, d.bg))
+    }
+    if self.result.trim() != "" {
+      let res_lines = highlight_code_lines(self.result, "", inner_w, theme)
+      for rl in res_lines {
+        let prefixed = [rail]
+        for s in rl.spans { prefixed.push(s) }
+        rows.push(styled_line(prefixed, rl.bg))
+      }
+    }
+  }
+  rows
+}
+
+fn Entry::lines(self : Entry, width : Int, expanded : Bool, theme : Theme) -> Array[StyledLine] {
+  let kind_uses_expanded = self.kind is EntryKind::Tool || self.kind is EntryKind::Thinking
+  if self.width == width && self.theme_name == theme.name && (!kind_uses_expanded || self.expanded == expanded) {
+    return self.rows
+  }
+  self.width = width
+  self.expanded = expanded
+  self.theme_name = theme.name
+  let rows = match self.kind {
+    User => self.render_user(width, theme)
+    Assistant => self.render_assistant(width, theme)
+    Thinking => self.render_thinking(width, expanded, theme)
+    Tool => self.render_tool(width, expanded, theme)
+  }
+  self.rows = rows
+  rows
+}
+
+fn Transcript::draw(self : Transcript, screen : cellbuf::ScreenBuf, area : cellbuf::Rect, expanded : Bool, theme : Theme) -> Unit {
+  if area.empty() { return }
+  let all : Array[Entry] = []
+  for e in self.entries { all.push(e) }
+  if self.thinking_id != "" { all.push(self.thinking) }
+  if self.stream_id != "" { all.push(self.stream) }
+  let mut y = area.h + self.scroll
+  let visible : Array[(Int, Array[StyledLine])] = []
+  let mut i = all.length() - 1
+  while i >= 0 && y > 0 {
+    let e = all[i]
+    let rows = e.lines(area.w, expanded, theme)
+    y -= rows.length()
+    visible.push((y, rows))
+    y -= 1
+    i -= 1
+  }
+  let overshoot = (y + 1).max(0).min(self.scroll)
+  self.scroll -= overshoot
   for item in visible {
-    let (top,rows) = item
-    let start = top-overshoot
-    if start>=area.h { continue }
-    for j in (-start).max(0)..rows.length().min(area.h-start) { rows[j].draw(screen,area,start+j) }
+    let (top, rows) = item
+    let start = top - overshoot
+    if start >= area.h { continue }
+    for j in (-start).max(0)..rows.length().min(area.h - start) {
+      rows[j].draw(screen, area, start + j)
+    }
   }
 }

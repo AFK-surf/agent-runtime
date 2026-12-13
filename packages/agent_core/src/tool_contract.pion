@@ -24,8 +24,14 @@ pub fn parse_call(value : json::Json) -> Result[Call,String] {
     return Err("call requires tool, action (1–80 characters) and arguments object")
   }
   let mut wait_ms : Option[Int64] = None
-  if value.get("wait").is_some() {
-    let seconds = count(value,"wait",-1L)
+  if value.get("wait") is Some(wval) && !wval.is_null() {
+    let seconds = match wval.as_i64() {
+      Some(n) => n
+      None => match wval.as_str() {
+        Some(s) => parse_strict_i64(s).unwrap_or(-1L)
+        None => -1L
+      }
+    }
     if seconds < 0L || seconds > 9223372036854775L { return Err("invalid wait") }
     wait_ms = Some(seconds * 1000L)
   }

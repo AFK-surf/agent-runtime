@@ -10,7 +10,8 @@ test "stdio_mcp_initialized_discovery_and_call" (w : World) {
   #|    q=json.loads(line)
   #|    method=q["method"]
   #|    if method=="initialize":
-  #|        result={"protocolVersion":q["params"]["protocolVersion"]}
+  #|        assert q["params"]["protocolVersion"]=="2025-11-25"
+  #|        result={"protocolVersion":"2025-03-26"}
   #|    elif method=="notifications/initialized":
   #|        ready=True
   #|        continue
@@ -25,15 +26,18 @@ test "stdio_mcp_initialized_discovery_and_call" (w : World) {
   #|        raise ValueError()
   #|    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
   let server = c::obj([("standalone",c::flag(true)),("env",c::obj([("MCP_SETTING",c::str("present"))])),("name",c::str("test")),("command",c::str("python3")),("args",c::arr([c::str("-c"),c::str(script)]))])
+  let unknown = script.replace("2025-03-26","2099-01-01")
+  let invalid = c::put(server,"args",c::arr([c::str("-c"),c::str(unknown)]))
+  require(discover(w,invalid,m::cancellation()) is Err("incompatible MCP version"),"unknown version")
   let registry = registry(c::obj())
   match discover(w,server,m::cancellation()) {
     Ok((active,tools)) => mount(registry,active,tools)
-    Err(e) => debug_assert(false,e)
+    Err(e) => panic(e)
   }
   let actual = c::field(registry.servers,"mcp.test.echo")
   let answer = mcp_call(w,actual,c::obj([("message",c::str("fixture-reply"))]),m::cancellation())
   let state = health()
   let timeout = invoke_mcp(w,c::put(actual,"timeout_ms",c::num(10L)),c::obj([("message",c::str("slow"))]),m::cancellation(),state)
-  debug_assert(timeout is Err("MCP stdio timeout") && !state.disconnected,"call timeout is not a disconnect")
-  debug_assert(answer is Ok(reply) && c::encode(reply).contains("fixture-reply"),"stdio echo")
+  require(timeout is Err("MCP stdio timeout") && !state.disconnected,"call timeout is not a disconnect")
+  require(answer is Ok(reply) && c::encode(reply).contains("fixture-reply"),"stdio echo")
 }

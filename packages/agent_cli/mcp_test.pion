@@ -95,9 +95,9 @@ test "mcp_http_sse_and_dependent_tools" (w : World) {
     Ok(f) => {
       let result = chain(w,f)
       cleanup(w,f)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(e) => debug_assert(false,e)
+    Err(e) => panic(e)
   }
 }
 
@@ -121,8 +121,8 @@ test "mcp_disconnect_reports_tools_lost" (w : World) {
     Ok(f) => {
       let result = lost(w,f)
       cleanup(w,f)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(e) => debug_assert(false,e)
+    Err(e) => panic(e)
   }
 }

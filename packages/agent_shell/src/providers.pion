@@ -18,7 +18,12 @@ fn preset(name : String) -> json::Json {
     "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
     _ => return c::obj()
   }
-  c::obj([("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
+  let caps = match name {
+    "ollama" => c::obj()
+    "deepseek" | "kimi" => c::obj([("parallel_tool_calls",c::flag(true))])
+    _ => c::obj([("image",c::flag(true)),("parallel_tool_calls",c::flag(true))])
+  }
+  c::obj([("capabilities",caps),("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
     ("default_model",c::str(model)),("context_window",c::num(window)),("max_output_tokens",c::num(output))])
 }
 
@@ -33,7 +38,13 @@ fn provider_env(w : World,name : String,p : json::Json) -> String {
 }
 
 pub fn provider(w : World,config : json::Json,name : String,model : String,auth : json::Json) -> Result[json::Json,String] {
-  let p = preset(name).merge_object(c::field(config,"providers").get(name).unwrap_or(c::obj()))?
+  let defaults = preset(name)
+  let overrides = c::field(config,"providers").get(name).unwrap_or(c::obj())
+  let p = defaults.merge_object(overrides)?
+  let caps = defaults.get("capabilities").unwrap_or(c::obj()).merge_object(overrides.get("capabilities").unwrap_or(c::obj()))?
+  for key in c::keys(caps) {
+    if caps.get_bool(key).is_none() { return Err("expected a boolean provider capability: "+key) }
+  }
   let protocol = match c::text(p,"protocol") {
     "openai_chat" => "openai_chat_completions"
     "codex_responses" => "openai_codex_responses"
@@ -50,7 +61,7 @@ pub fn provider(w : World,config : json::Json,name : String,model : String,auth 
     ("max_output_tokens",c::num(c::count(config,"max_output_tokens",c::count(p,"max_output_tokens"))))])
   let selected = if model!="" { model } else { c::text(p,"default_model") }
   let mut exec = c::obj([("profile_id",c::str(name)),("protocol",c::str(protocol)),("model",c::str(selected)),
-    ("base_url",c::field(p,"base_url")),("limits",limits),("execution_revision",c::str("1")),("headers",headers)])
+    ("base_url",c::field(p,"base_url")),("capabilities",caps),("limits",limits),("execution_revision",c::str("1")),("headers",headers)])
   let _ = c::selection(exec)?
   let entry = c::field(auth,name)
   let file = c::text(entry,"key_file")

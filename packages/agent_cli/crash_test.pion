@@ -97,9 +97,9 @@ test "crash_sigkill_four_windows" (w : World) {
       Ok(f) => {
         let result = cold_case(w,f,window)
         cleanup(w,f)
-        if result is Err(e) { debug_assert(false,window+" "+e) }
+        if result is Err(e) { panic(window+" "+e) }
       }
-      Err(e) => debug_assert(false,e)
+      Err(e) => panic(e)
     }
   }
 }

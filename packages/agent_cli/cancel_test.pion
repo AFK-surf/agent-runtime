@@ -44,8 +44,8 @@ test "cancellation_persisted_order" (w : World) {
     Ok(f) => {
       let result = cancellation_case(w,f)
       cleanup(w,f)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(e) => debug_assert(false,e)
+    Err(e) => panic(e)
   }
 }

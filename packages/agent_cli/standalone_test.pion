@@ -230,9 +230,9 @@ fn standalone_case(w : World,run : (World,Fixture) -> Result[Unit,String]) -> Un
     Ok(f) => {
       let result = run(w,f)
       cleanup(w,f)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(e) => debug_assert(false,e)
+    Err(e) => panic(e)
   }
 }
 
@@ -330,3 +330,28 @@ fn oauth_case(w : World,f : Fixture) -> Result[Unit,String] {
 }
 
 test "standalone_reject_cross_protocol_oauth" (w : World) { standalone_case(w,oauth_case) }
+
+fn image_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let cfg = "default_provider='openai'\n[providers.openai]\nbase_url='"+f.origin+"'\n"+
+  "[providers.openai.capabilities]\nparallel_tool_calls=false\n"
+  fs::write_file(w,f.dir+"/config.toml",cfg.to_bytes())?
+  fs::write_file(w,f.dir+"/sample.png","\x89PNG\r\n\x1a\n".to_bytes())?
+  let cli = peer(w,f)?
+  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir)),("approval",c::str("auto"))]))?
+  let _ = peer_request(w,cli,2L,"prompt",input(1L))?
+  let (fd,_,_) = take_request(w,f)?
+  respond(w,fd,"text/event-stream",invoke("file.read",c::obj([("path",c::str("sample.png"))]),60L))
+  let (next,_,body) = take_request(w,f)?
+  respond(w,next,"text/event-stream",transcript("openai_responses"))
+  let _ = reply(w,cli,0L,"turn_ended")?
+  stop_daemon(w,f,cli)?
+  for item in c::items(body,"input") {
+    if c::text(item,"type")!="function_call_output" { continue }
+    for part in c::items(item,"output") {
+      if c::text(part,"type")=="input_image" && c::text(part,"image_url")=="data:image/png;base64,iVBORw0KGgo=" { return Ok(()) }
+    }
+  }
+  Err("file.read image missing from model request")
+}
+
+test "standalone_file_read_preserves_image_with_partial_capability_override" (w : World) { standalone_case(w,image_case) }

@@ -46,7 +46,8 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
   if c::text(thinking,"mode")=="effort" { out=c::put(out,"reasoning_effort",c::field(thinking,"value")) }
   if tools {
     let def = c::obj([("type",c::str("function")),("function",tool_definition())])
-    out=c::put(c::put(out,"tools",c::arr([def])),"parallel_tool_calls",c::flag(c::enabled(caps,"parallel_tool_calls")))
+    out=c::put(out,"tools",c::arr([def]))
+    if caps.get_bool("parallel_tool_calls") is Some(parallel) { out=c::put(out,"parallel_tool_calls",c::flag(parallel)) }
   }
   out
 }

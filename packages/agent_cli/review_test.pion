@@ -28,8 +28,8 @@ test "review_stream_errors" (w : World) {
     if fixture(w,"monoid-rpc") is Ok(f) {
       let result = failed_stream(w,f,protocol)
       cleanup(w,f)
-      if result is Err(e) { debug_assert(false,e) }
-    } else { debug_assert(false,"fixture") }
+      if result is Err(e) { panic(e) }
+    } else { panic("fixture") }
   }
 }
 
@@ -65,8 +65,8 @@ fn cold(w : World,f : Fixture) -> Result[Unit,String] {
 
 test "review_cold_no_discovery" (w : World) {
   match fixture(w,"monoid-rpc") {
-    Ok(f) => { let result = cold(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
-    Err(e) => debug_assert(false,e)
+    Ok(f) => { let result = cold(w,f); cleanup(w,f); if result is Err(e) { panic(e) } }
+    Err(e) => panic(e)
   }
 }
 
@@ -94,8 +94,8 @@ fn error_body(w : World,f : Fixture) -> Result[Unit,String] {
 
 test "review_mcp_error_body" (w : World) {
   match fixture(w,"monoid-rpc") {
-    Ok(f) => { let result = error_body(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
-    Err(e) => debug_assert(false,e)
+    Ok(f) => { let result = error_body(w,f); cleanup(w,f); if result is Err(e) { panic(e) } }
+    Err(e) => panic(e)
   }
 }
 
@@ -103,12 +103,13 @@ fn initialize_peer(w : World,f : Fixture,session : String) -> Result[Unit,String
   let (fd,head,req) = take_request(w,f)?
   if !head.starts_with("POST /mcp/x/ext-demo ") || !head.contains("Authorization: Bearer loopback-fixture") ||
   head.contains("Mcp-Session-Id") || c::text(req,"method")!="initialize" { return Err("unexpected initialize") }
-  let body = c::encode(c::obj([("jsonrpc",c::str("2.0")),("id",c::field(req,"id")),("result",c::obj([("protocolVersion",c::str("2025-11-25"))]))]))
+  let version = if session=="first" { "2025-06-18" } else { "2025-03-26" }
+  let body = c::encode(c::obj([("jsonrpc",c::str("2.0")),("id",c::field(req,"id")),("result",c::obj([("protocolVersion",c::str(version))]))]))
   let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nMcp-Session-Id: "+session+"\r\nContent-Length: "+body.length().to_string()+"\r\n\r\n"+body)
   tcp_close(w,fd)
   let (notice,h,n) = take_request(w,f)?
   respond(w,notice,"application/json","")
-  if !h.contains("Mcp-Session-Id: "+session) || c::text(n,"method")!="notifications/initialized" { return Err("missing session notice") }
+  if !h.contains("MCP-Protocol-Version: "+version) || !h.contains("Mcp-Session-Id: "+session) || c::text(n,"method")!="notifications/initialized" { return Err("missing session notice") }
   Ok(())
 }
 
@@ -134,7 +135,7 @@ fn renew_case(w : World,f : Fixture) -> Result[Unit,String] {
     }
     let (active,head,call) = take_request(w,f)?
     respond(w,active,"application/json",c::encode(c::obj([("id",c::field(call,"id")),("result",c::obj())])))
-    if !head.contains("Mcp-Session-Id: second") || c::text(call,"method")!="tools/call" { return Err("did not adopt fresh session") }
+    if !head.contains("MCP-Protocol-Version: 2025-03-26") || !head.contains("Mcp-Session-Id: second") || c::text(call,"method")!="tools/call" { return Err("did not adopt fresh session") }
   }
   let (final,_,_) = take_request(w,f)?
   respond(w,final,"text/event-stream",transcript("openai_responses"))
@@ -144,8 +145,8 @@ fn renew_case(w : World,f : Fixture) -> Result[Unit,String] {
 
 test "runtime_mcp_reinitialize_404" (w : World) {
   match fixture(w,"monoid-rpc") {
-    Ok(f) => { let result = renew_case(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
-    Err(e) => debug_assert(false,e)
+    Ok(f) => { let result = renew_case(w,f); cleanup(w,f); if result is Err(e) { panic(e) } }
+    Err(e) => panic(e)
   }
 }
 
@@ -168,8 +169,8 @@ fn timeout_case(w : World,f : Fixture) -> Result[Unit,String] {
 
 test "runtime_configurable_read_timeout" (w : World) {
   match fixture(w,"monoid-rpc") {
-    Ok(f) => { let result = timeout_case(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
-    Err(e) => debug_assert(false,e)
+    Ok(f) => { let result = timeout_case(w,f); cleanup(w,f); if result is Err(e) { panic(e) } }
+    Err(e) => panic(e)
   }
 }
 
@@ -199,8 +200,8 @@ fn during_refresh(w : World,f : Fixture) -> Result[Unit,String] {
 
 test "runtime_retune_during_discovery" (w : World) {
   match fixture(w,"monoid-rpc") {
-    Ok(f) => { let result = during_refresh(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
-    Err(e) => debug_assert(false,e)
+    Ok(f) => { let result = during_refresh(w,f); cleanup(w,f); if result is Err(e) { panic(e) } }
+    Err(e) => panic(e)
   }
 }
 
@@ -259,7 +260,7 @@ fn cold_catalog(w : World,f : Fixture) -> Result[Unit,String] {
 
 test "hardening_cold_catalog_barrier" (w : World) {
   match fixture(w,"monoid-rpc") {
-    Ok(f) => { let result = cold_catalog(w,f); cleanup(w,f); if result is Err(e) { debug_assert(false,e) } }
-    Err(e) => debug_assert(false,e)
+    Ok(f) => { let result = cold_catalog(w,f); cleanup(w,f); if result is Err(e) { panic(e) } }
+    Err(e) => panic(e)
   }
 }

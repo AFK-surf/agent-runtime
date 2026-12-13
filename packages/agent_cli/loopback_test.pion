@@ -18,7 +18,7 @@ fn start(w : World,bin : String,mode : String) -> Result[proc::Child,String] {
   let opts = proc::SpawnOptions::{..proc::spawn_options(),new_process_group:true,kill_group_on_reap:true,
     stdin:proc::Stdio::Pipe,stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Inherit}
   let child = proc::start(w,[bin,mode],opts)?
-  debug_assert(proc::child_pid(child)>0,"positive supervised child")
+  if proc::child_pid(child)<=0 { panic("positive supervised child") }
   Ok(child)
 }
 
@@ -178,9 +178,9 @@ test "loopback_four_streaming_protocols" (w : World) {
       Ok(f) => {
         let result = protocol_case(w,f,protocol)
         cleanup(w,f)
-        if result is Err(e) { debug_assert(false,protocol+" "+e) }
+        if result is Err(e) { panic(protocol+" "+e) }
       }
-      Err(e) => debug_assert(false,e)
+      Err(e) => panic(e)
     }
   }
 }
@@ -230,8 +230,37 @@ test "loopback_busy_status_steer_cancel" (w : World) {
     Ok(f) => {
       let result = busy(w,f)
       cleanup(w,f)
-      if result is Err(e) { debug_assert(false,e) }
+      if result is Err(e) { panic(e) }
     }
-    Err(e) => debug_assert(false,e)
+    Err(e) => panic(e)
+  }
+}
+
+fn rotated_key(w : World,f : Fixture) -> Result[Unit,String] {
+  let path = f.dir+"/access"
+  fs::write_atomic(w,path,"original\n".to_bytes())?
+  fs::set_permissions(w,path,384)?
+  let opts = config(f,"openai_responses")
+  let auth = c::obj([("kind",c::str("key_file")),("path",c::str(path))])
+  let exec = c::put(c::put(c::field(opts,"execution"),"auth",auth),"expires_at_ms",c::num(1L))
+  rpc_send(w,f,1L,"open",c::put(opts,"execution",exec))?
+  let _ = until(w,f,1L,"")?
+  fs::write_atomic(w,path,"refreshed\n".to_bytes())?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (fd,head,_) = take_request(w,f)?
+  respond(w,fd,"text/event-stream",transcript("openai_responses"))
+  if !head.contains("Authorization: Bearer refreshed\r\n") { return Err("stale key file") }
+  if c::text(until(w,f,0L,"turn_ended")?,"outcome")!="completed" { return Err("rotated request failed") }
+  Ok(())
+}
+
+test "loopback_rotated_key_file_overrides_stale_expiry" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = rotated_key(w,f)
+      cleanup(w,f)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
   }
 }

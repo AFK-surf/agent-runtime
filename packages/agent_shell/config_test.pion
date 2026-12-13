@@ -179,3 +179,34 @@ test "daemon_handshake_checks_protocol_and_release" {
     require(!compatible(c::response(c::num(0L),Ok(c::put(info,key,c::str("incompatible"))))),"reject mismatched daemon")
   }
 }
+
+fn capabilities_case(w : World,dir : String) -> Result[Unit,String] {
+  let raw = "[providers.gemini]\napi_key_env=''\nanonymous=true\n"+
+  "[providers.gemini.capabilities]\nparallel_tool_calls=false\nsingle_system_message=true\n"+
+  "[providers.ollama.capabilities]\nimage=true\n"
+  fs::write_file(w,dir+"/config.toml",raw.to_bytes())?
+  let cfg = config(w,dir)?
+  let exec = provider(w,cfg,"gemini","",c::obj())?
+  let caps = c::field(c::selection(exec)?,"capabilities")
+  if !c::enabled(caps,"image") || caps.get_bool("parallel_tool_calls")!=Some(false) ||
+  !c::enabled(caps,"single_system_message") { return Err("incomplete capability merge") }
+  let local = provider(w,cfg,"ollama","",c::obj())?
+  if !c::enabled(c::field(local,"capabilities"),"image") { return Err("missing local image override") }
+  Ok(())
+}
+
+test "standalone_provider_capabilities" (w : World) {
+  for name in ["anthropic","openai","openrouter","gemini","codex","deepseek","kimi","ollama"] {
+    let caps = c::field(preset(name),"capabilities")
+    require(c::enabled(caps,"image")== !c::includes(["ollama","deepseek","kimi"],name),"preset image "+name)
+    require(c::enabled(caps,"parallel_tool_calls")==(name!="ollama"),"preset parallel "+name)
+  }
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-caps-*") {
+    Ok(dir) => {
+      let result = capabilities_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}

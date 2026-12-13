@@ -85,5 +85,5 @@ fn upgrade_case(w : World) -> Result[Unit,String] {
 }
 
 test "standalone_cross_version_daemon_control_and_idle_upgrade" (w : World) {
-  if upgrade_case(w) is Err(e) { debug_assert(false,e) }
+  if upgrade_case(w) is Err(e) { panic(e) }
 }

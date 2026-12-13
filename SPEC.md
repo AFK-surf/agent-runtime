@@ -1,6 +1,6 @@
-# Monoid 自研 Agent Runtime 架构与行为规范（SPEC v1）
+# Agent Runtime 架构与行为规范（SPEC v1）
 
-> 本文是自研 Agent Runtime（暂代号 `agent-runtime`，独立纯 Pion 仓 `AFK-surf/agent-runtime`，作为 Monoid 一等原生运行时接入）的现行架构契约。设计吸收 `HOOLC/zork` (`docs/design/agent-runtime.md`) 的事件溯源纯核与 `AFK-surf/harness3` (`SPEC.md`) 的崩溃安全原则，并针对 `AFK-surf/monoid` 的热交接、多账号池/借号、`pion/sched` 与本地 MCP 体系做了原生边界重构。
+> 本文定义纯 Pion 实现的 `agent-runtime` 行为契约。运行时以事件溯源实现崩溃恢复，支持独立运行和宿主集成。宿主负责账号池、额度、调度、本地 MCP 服务与进程热交接。
 >
 > 本文中的契约编号（如 `[PERSIST-01]`、`[HOST-01]`）同时作为实现、测试与独立审查的唯一语义入口。
 
@@ -9,11 +9,11 @@
 ## 1. 目标、定位与架构红线
 
 ### 1.1 第一性原理目标
-自研 Runtime 的目标不是再包一层第三方 CLI，而是夺回 Coding Agent 执行层里第三方黑盒（Claude Code / Codex / Antigravity CLI / fx 等）无法保证的四项核心控制权：
-1. **持久事实与崩溃不重放**：进程被杀、机器断电、Station 升级重启后，状态精确可还原，绝不静默重复执行有副作用的工具；
+运行时直接管理模型请求、工具执行与会话状态，保证以下四项行为。
+1. **持久事实与崩溃不重放**：进程被杀、机器断电、宿主升级重启后，状态精确可还原，绝不静默重复执行有副作用的工具；
 2. **Prompt Cache 稳定与可控上下文交接**：已发送的 generation 前缀只追加不改写；基于真实 API Token Anchor 做独立摘要/交接与无文档安全降级；
 3. **非阻塞工具并发与实时插话/取消**：统一 `auto-wait` 语义让长耗时命令后台运行不阻塞决策；运行中插话即时唤醒、取消秒级中断上游流并回收进程组；
-4. **与 Monoid 零摩擦的一等宿主集成**：直接复用 Monoid 的账号/OAuth/借号/额度/`pion/sched`/本地 MCP 与 `stillfail-runner` 双向热交接，消除 `agy-upstream-proxy`、13 套 stdout 解析器、正则猜错误和脆弱的 subagent hook 绕过。
+4. **宿主集成**：复用宿主的账号、OAuth、借号、额度、调度和本地 MCP 服务。通过统一的结构化协议和进程托管器实现双向热交接，无需额外代理、逐供应商解析 stdout、正则推断错误或子任务钩子。
 
 ### 1.2 七条不可违背的架构红线
 - `[CORE-01]` **Event 是会话持久事实的唯一来源（SSOT）**：`SessionState`、执行概览、Provider transcript 均为纯派生投影，不引入第二事实源。
@@ -22,14 +22,14 @@
 - `[CORE-04]` **已发 Generation 前缀不可改写**：同一 generation 内已提交给模型的消息序列只能追加，不得删除、重排或事后回填，确保 Prompt Cache 稳定。
 - `[CORE-05]` **不重放未知副作用**：已落盘但未落盘结果的外部调用，崩溃恢复时一律记为「执行中断，结果未知」，绝不自动重跑；HTTP 400 永不盲重试。
 - `[CORE-06]` **可恢复即继续**：只要还能构造合法模型请求，格式/顺序/工具/摘要异常都以持久事件告知模型继续执行，不无故锁死会话。
-- `[CORE-07]` **不重复造 Monoid 已有基础设施**：账号存储、OAuth 刷新、跨站借号、额度采样、`pion/sched` 调度、Chat 投递、Vault 与第三方托管 MCP 全部归 Monoid Station 独占；Runtime 只做执行内核、协议网关、本地工具与 MCP 客户端。
+- `[CORE-07]` **复用宿主基础设施**：账号存储、OAuth 刷新、跨站借号、额度采样、调度、Chat 投递、Vault 与第三方托管 MCP 全部归宿主独占；Runtime 只做执行内核、协议网关、本地工具与 MCP 客户端。
 
 ---
 
 ## 2. 技术栈、代码归属与包边界
 
 ### 2.1 技术栈与已核实的 Pion 底座
-采用 **100% 纯 Pion** 实现（与 `pion/station-host`、`pion/app` 同栈，零 LLVM、2–5s 增量编译、原生跨 macOS/Linux/Windows 5 端单二进制，纯核兼容 `#verify` + `pionc extract-lean`）。
+采用 **100% 纯 Pion** 实现（零 LLVM、2–5s 增量编译、原生跨 macOS/Linux/Windows 5 端单二进制，纯核兼容 `#verify` + `pionc extract-lean`）。
 
 基于 `AFK-surf/pion` 与 `AFK-surf/pion-packages` 现行源码核实，底座复用清单如下：
 
@@ -42,7 +42,7 @@
 | 编解码与检索 | `pion-packages/{json,uuid,crypto,base64,glob,regex}` | 含 ULID（`uuid`）、SHA-256（`crypto`）、`.gitignore` 语义（`glob`） |
 
 ### 2.2 仓库与包分层（`[EMBED-01]`）
-建议新建独立仓库 `AFK-surf/agent-runtime`（与 `AFK-surf/monoid` 解耦，保持 3 分钟内独立极速 CI，且核心库可复用到 Open Loop 等其他项目），内部按以下职责分包：
+`AFK-surf/agent-runtime` 独立于宿主仓库，CI 限时 3 分钟。各宿主可复用以下核心包。
 
 ```text
 AFK-surf/agent-runtime/
@@ -78,21 +78,21 @@ AFK-surf/agent-runtime/
 │   │   ├── runner.pion        # 单写者驱动循环（消费 Decision → 执行副作用 → 落盘 → fold）
 │   │   ├── supervisor.pion    # 会话槽位、有界队列、连续故障指纹熔断、清理
 │   │   ├── deadline.pion      # 全局时间堆调度器（仅唤醒 runner 复核 state）
-│   │   └── host_rpc.pion      # Monoid 宿主 NDJSON JSON-RPC 协议驱动
+│   │   └── host_rpc.pion      # 宿主 NDJSON JSON-RPC 协议驱动
 │   ├── agent_testkit/     # 6 个可替换副作用端口的虚拟实现 + 确定性故障注入框架
 │   ├── agent_shell/       # 独立配置、审批接入、守护进程与 DaemonClient
 │   ├── mar_tui/           # 交互终端、输入与历史投影
 │   └── agent_cli/         # 独立二进制入口：`agent-runtime monoid-rpc | run | acp | inspect`
 ```
 
-- **嵌入无关保证**：`agent_core`、`agent_store`、`agent_model`、`agent_tools`、`agent_runtime` 不绑定端口、不注册进程信号、不改全局环境。当前通过 `agent_cli monoid-rpc` 跑在 Monoid 的 `stillfail-runner` 下；未来若 Monoid 需要进程内嵌入，可直接作为 Pion 包链接进 `pion/station-host`。
+- **嵌入无关保证**：`agent_core`、`agent_store`、`agent_model`、`agent_tools`、`agent_runtime` 不绑定端口、不注册进程信号、不改全局环境。宿主可托管 `agent_cli monoid-rpc` 子进程，也可将库直接链接到 Pion 进程中。
 
 ---
 
-## 3. 所有权、锁粒度与 Monoid 双状态机边界
+## 3. 所有权、锁粒度与宿主双状态机边界
 
 ### 3.1 持久目录与锁粒度（`[PERSIST-01]`、`[PERSIST-02]`）
-为兼容 Monoid 的**每会话独立 runner 进程**及共享 `<data>/transcripts/<runtime>` 归档布局，放弃 Zork 的全局 `data-root` 排他锁，将锁粒度下沉到 **per-session**：
+宿主可为每个会话启动独立 runner，并共享 `<data>/transcripts/<runtime>` 归档目录。排他锁按会话获取，不锁整个 `data-root`。
 
 ```text
 <sessions-root>/<session-id>/
@@ -100,33 +100,33 @@ AFK-surf/agent-runtime/
 ├── segments/
 │   ├── 00000000000001<vc><sc>.jsonl.zst   # 封存的旧段（多帧 RFC 8878 zstd）
 │   └── 00000000004821<vc><sc>.jsonl       # 当前活动未压缩 JSONL 段
-└── artifacts/                       # 或外部注入的 tmpDir（如 Monoid session tmp/）
+└── artifacts/                       # 或外部注入的 tmpDir（如宿主会话临时目录）
     └── live-<invocation-id>.log     # shell.run 等大结果实时日志
 ```
 
 - `session-id` 为 26 字符 ULID，仅作不透明身份；
 - 打开会话写权限前必须 `fs::try_lock(.session.lock)`；获取失败立即返回明确错误 `SessionLocked`，绝不破坏性覆写；
-- **Workspace 不是安全边界**（对齐 Zork `[ENV-01]` 与 Monoid 原则）：`workspace` 仅作为相对路径基准与 `shell.run` 默认 `cwd`，不设伪路径沙箱。
+- `[ENV-01]` **Workspace 不是安全边界**：`workspace` 仅作为相对路径基准与 `shell.run` 默认 `cwd`，不设伪路径沙箱。
 
-### 3.2 Monoid Station 与 Runtime 的权威分工（`[HOST-01]`）
+### 3.2 宿主与 Runtime 的权威分工（`[HOST-01]`）
 
 | 职责 | 唯一权威（SSOT） | 说明 |
 |---|---|---|
-| Chat/Thread/Slack/Feishu/Comma 消息收发与展示 | **Monoid Station** | 普通 assistant 文本只进执行历史，只有 `chat_post` 发给用户 |
-| 账号、OAuth 刷新、跨站借号、额度、`pion/sched` 路由 | **Monoid Station** | 启动与回合间通过 `ProviderExecution` / `retune` 下发给 Runtime |
-| 会话级准入（何时开 turn、stop、switch、clear） | **Monoid Station** | 决定谁有权开始/停止，通过单调 `input_id` 水位投递输入 |
-| 进程托管与站升级热交接 | **Monoid `stillfail-runner`** | 站升级/Node↔Pion 切换时 runner 保活子进程与 stdout 缓冲，新站 `adopt` 续读 |
+| 会话、线程和外部消息渠道的收发与展示 | **宿主** | 普通 assistant 文本只进执行历史，只有 `chat_post` 发给用户 |
+| 账号、OAuth 刷新、跨站借号、额度、调度路由 | **宿主** | 启动与回合间通过 `ProviderExecution` / `retune` 下发给 Runtime |
+| 会话级准入（何时开 turn、stop、switch、clear） | **宿主** | 决定谁有权开始/停止，通过单调 `input_id` 水位投递输入 |
+| 进程托管与站升级热交接 | **进程托管器** | 站升级/Node↔Pion 切换时 runner 保活子进程与 stdout 缓冲，新站 `adopt` 续读 |
 | 回合内执行事实（step/tool/compaction/usage/故障） | **Agent Runtime** | 原子批次落盘到 `segments/*.jsonl`，崩溃恢复唯一真相 |
-| 工具并发、`auto-wait`、运行中插话消费、上下文交接 | **Agent Runtime** | 按纯 `decide()` 驱动，向 Station 推送实时 `live` 与状态事件 |
+| 工具并发、`auto-wait`、运行中插话消费、上下文交接 | **Agent Runtime** | 按纯 `decide()` 驱动，向宿主推送实时 `live` 与状态事件 |
 
 ### 3.3 崩溃重启防双跑契约（`[HOST-02]`、`[PERSIST-03]`）
-Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜绝「两边各自续跑导致同一指令执行两次」：
-1. **带水位的幂等投递**：Station 每次 `prompt` 或 `steer` 必带 `(input_id, request_id, content_hash)`；Runtime 在 `SessionState` 中仅保留**最近一条** `last_input_receipt { request_id, content_hash, input_id }`（对齐 Zork `PERSIST-03`）。其中 `content_hash` 是原始 `text` UTF-8 字节的 SHA-256 小写十六进制。三项完全一致的紧邻重试直接 ACK，拒绝水位回退、同 ID 异内容与请求身份冲突，新输入覆盖旧回执。只有 `StepStarted.input_ids` 消费输入，`TurnFinished` 即使失败或取消也保留未消费的插话。空闲时以相同三元组重投尚未消费的最后一条输入作为 `prompt`，只写 `TurnStarted` 并返回 `{accepted:true, duplicate:true}`。已消费的重复输入不启动回合。
-2. **热交接（仅 Station 重启，runner 存活）**：`stillfail-runner` 持续保活 `agent-runtime` 进程并缓存未确认行；新 Station 接管后从上次确认字节偏移续读 stdout，无需重发 `prompt`，正在跑的模型流和长 `shell.run` 零中断。
-3. **冷恢复（Runtime 自身崩溃或整机重启）**：新 Station 以原 `session_id` 拉起新 `agent-runtime` 进程并发送 `open { session_id, recover_only: true }`：
+宿主的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜绝「两边各自续跑导致同一指令执行两次」：
+1. **带水位的幂等投递**：宿主每次 `prompt` 或 `steer` 必带 `(input_id, request_id, content_hash)`；Runtime 在 `SessionState` 中仅保留**最近一条** `last_input_receipt { request_id, content_hash, input_id }`。其中 `content_hash` 是原始 `text` UTF-8 字节的 SHA-256 小写十六进制。三项完全一致的紧邻重试直接 ACK，拒绝水位回退、同 ID 异内容与请求身份冲突，新输入覆盖旧回执。只有 `StepStarted.input_ids` 消费输入，`TurnFinished` 即使失败或取消也保留未消费的插话。空闲时以相同三元组重投尚未消费的最后一条输入作为 `prompt`，只写 `TurnStarted` 并返回 `{accepted:true, duplicate:true}`。已消费的重复输入不启动回合。
+2. **热交接（仅宿主重启，runner 存活）**：进程托管器持续保活 `agent-runtime` 进程并缓存未确认行；新宿主接管后从上次确认字节偏移续读 stdout，无需重发 `prompt`，正在跑的模型流和长 `shell.run` 零中断。
+3. **冷恢复（Runtime 自身崩溃或整机重启）**：新宿主以原 `session_id` 拉起新 `agent-runtime` 进程并发送 `open { session_id, recover_only: true }`：
    - 冷恢复无需提供有效的 `execution`，不执行 MCP 发现，不写 `ConfigUpdated`。成功 `retune` 前拒绝 `prompt`、`steer` 和 `compact`。
-   - Runtime 执行恢复折叠：把未完成的 `active_step` 结算为 `StepInterrupted(Recovery)`，把所有无结果的 `pending_tools` 结算为 `ToolResult(Interrupted, "执行被中断，实际结果未知")` 并落盘；若当时有 `active_turn`，将 turn 结为 `Cancelled/Interrupted` 并向 Station 返回结构化恢复摘要；
-   - **硬规则**：冷恢复阶段 Runtime **绝不自主发起新模型请求或重跑任何工具**。由 Monoid Station 按既有 `adopt_turn.pion` 策略标记为中断待人确认，或在成功调参且收到新用户输入后显式发下一次 `prompt`。
+   - Runtime 执行恢复折叠：把未完成的 `active_step` 结算为 `StepInterrupted(Recovery)`，把所有无结果的 `pending_tools` 结算为 `ToolResult(Interrupted, "执行被中断，实际结果未知")` 并落盘；若当时有 `active_turn`，将 turn 结为 `Cancelled/Interrupted` 并向宿主返回结构化恢复摘要；
+   - **硬规则**：冷恢复阶段 Runtime **绝不自主发起新模型请求或重跑任何工具**。由宿主按回合接管策略标记为中断待人确认，或在成功调参且收到新用户输入后显式发下一次 `prompt`。
 
 ---
 
@@ -143,7 +143,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
   "event": { "type": "...", ... }
 }
 ```
-- `event_id` 固定 16 位十进制 ASCII：前 14 位零填充递增序号（`00000000000001`..`99999999999999`）+ 第 15 位 Verhoeff 校验位 + 第 16 位 `SHA-256("monoid-agent:event-id:v1\0" || ulid_16B_be || seq_u64_be) mod 10`。不接受短写或隐式补零。
+- `event_id` 固定 16 位十进制 ASCII：前 14 位零填充递增序号（`00000000000001`..`99999999999999`）+ 第 15 位 Verhoeff 校验位 + 第 16 位 `SHA-256(domain || ulid_16B_be || seq_u64_be) mod 10`。其中 `domain` 是固定字节串（十六进制 `6d6f6e6f69642d6167656e743a6576656e742d69643a763100`，含末尾零字节）。不接受短写或隐式补零。
 - **原子批次**：同批事件连续写入，`batch_index` 依次覆盖 `0..batch_count-1`，整批写入并完成 `fs::sync` 后才算持久化确认；`write` 本身不构成确认。恢复时任何尾行截断（torn tail）或末尾不完整批次整体丢弃。
 - **Schema 演进**：读取时在内存中逐级纯函数迁移到最新 `schema_version`，绝不回写旧历史文件。
 
@@ -221,7 +221,7 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
    - 估算输入触及上下文维护阈值（默认 `input_budget * 0.85`）→ `StartStep(Compaction | Handoff)`；文档尝试耗尽（默认 3 次）→ 无文档降级 `ApplyContext(doc=None)`
    - 否则 `StartStep(Conversation)`
 7. 模型返回无工具调用的纯文本响应：
-   - 若开启 Monoid 显式结束确认（`end_confirmation`）且未声明结束状态，或 `world.outstanding` 非空且未确认 → 追加确认提醒并继续（提醒次数有界，默认上限 3 次，超限 `FinishTurn(Failed, "end_confirmation_exhausted")`）
+   - 若开启宿主显式结束确认（`end_confirmation`）且未声明结束状态，或 `world.outstanding` 非空且未确认 → 追加确认提醒并继续（提醒次数有界，默认上限 3 次，超限 `FinishTurn(Failed, "end_confirmation_exhausted")`）
    - 否则 `FinishTurn(Finished)`
 8. 空闲无事 → `Park(until=None)`
 
@@ -230,10 +230,12 @@ Station 的 SQLite `turns` 表与 Runtime 的 `segments/*.jsonl` 之间必须杜
 
 ---
 
-## 6. 模型网关（`ModelGateway`）与 Monoid 凭据对接
+<a id="model-gateway"></a>
+
+## 6. 模型网关（`ModelGateway`）与宿主凭据对接
 
 ### 6.1 凭据注入与热更新（`[PROVIDER-01]`）
-Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和 `retune` 中下发不可变 `ProviderExecution`：
+Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune` 中下发不可变 `ProviderExecution`：
 ```json
 {
   "profile_id": "p_anthropic_1",
@@ -254,19 +256,20 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
   }
 }
 ```
-- `auth.kind == "key_file"`：每次发请求前从 `path` 重读最新令牌（0600 文件，`O_NOFOLLOW`），天然支持 Monoid 的 Kimi 登录续期与跨站借号 `hot_reloadable` 令牌刷新，无需重启进程。
-- `context_window` 与 `max_output_tokens` 必须由 Station 或目录显式确定；缺失则拒绝 selection，不做猜测性全局兜底（对齐 Zork `[PROVIDER-02]`）。
+- `auth.kind == "key_file"`：每次发请求前从 `path` 重读最新令牌（0600 文件，`O_NOFOLLOW`），支持宿主登录续期和跨站借号时热更新令牌。文件轮换后旧的 `expires_at_ms` 不再有效，以服务端实际返回的 401 为准。其他凭据到期时在本地返回 401 `credential_expired`。独立模式和宿主协议均拒绝 Claude 订阅令牌与带 OAuth 标记的 `anthropic-beta` 请求头，包括匿名模式下的自定义请求头。
+- `context_window` 与 `max_output_tokens` 必须由宿主或目录显式确定；缺失则拒绝 selection，不做猜测性全局兜底（`[PROVIDER-02]`）。
 
-每个请求使用启动时的不可变配置。仅持久化 `profile_id`、`protocol`、`model`、`thinking`、`limits`、`capabilities`、`execution_revision`。认证信息、请求头、凭据路径及 MCP 令牌仅存在内存中，禁止进入事件、快照、落盘文件或状态应答。只有宿主明确配置 `none` 时允许匿名请求。可选的 `expires_at_ms` 为凭据到期时间。宿主提前展开 `headers`，Runtime 按原值发送。认证头名按大小写无关规则去重，已有 `Bearer ` 前缀时不得重复添加。`limits.read_timeout_ms` 默认 300000 毫秒，适用于 TCP 与 TLS 流读取。`base_url` 为协议根地址，按协议追加 `/v1/messages`、`/responses`、`/chat/completions`，已有端点不重复追加（Anthropic 识别 `/messages` 后缀）。
+每个请求使用启动时的不可变配置。仅持久化 `profile_id`、`protocol`、`model`、`thinking`、`limits`、`capabilities`、`execution_revision`。认证信息、请求头、凭据路径及 MCP 令牌仅存在内存中，禁止进入事件、快照、落盘文件或状态应答。只有宿主明确配置 `none` 时允许匿名请求。可选的 `expires_at_ms` 为凭据到期时间。宿主提前展开 `headers`，Runtime 按原值发送。认证头名按大小写无关规则去重，已有 `Bearer ` 前缀时不得重复添加。`limits.read_timeout_ms` 默认 300000 毫秒，适用于 TCP 与 TLS 流读取。`base_url` 为协议根地址，按协议追加 `/v1/messages`、`/responses`、`/chat/completions`，已有端点不重复追加（去掉尾部斜杠后，Anthropic 对 `/v1` 只追加 `/messages`，对 `/messages` 原样使用）。
 
 `retune` 指明 `reason`。仅续期 `credential_refresh` 保持 Token Anchor 与当前代次，换模型或账号 `model_change` 使旧锚点失效。新会话的 `config_revision` 为 1。异步 `retune` 在 `ConfigUpdated` 持久化并递增版本后确认，只作用于后续请求。
 
 ### 6.2 四条首期协议适配器（`[PROVIDER-03]`、`[PROVIDER-04]`）
 所有适配器归一化为统一中性流式事件：`MessageStart` / `TextDelta` / `ReasoningDelta` / `ReasoningEncrypted` / `ToolCallStart` / `ToolCallArgsDelta` / `UsageSnapshot` / `Finished(reason)` / `MessageStop`：
 
-目录中的 Portato、`ollama-local`、`llama-cpp`、`lmstudio` 使用 Anthropic，手填地址 `ollama` 使用 Chat Completions，`splash` 可使用 Anthropic、Responses 或 Chat Completions。实际路由只看显式协议。
+目录中使用 Anthropic 兼容接口的本地服务（如 `ollama-local`、`llama-cpp`、`lmstudio`）选择 Messages，手填地址的 `ollama` 预设选择 Chat Completions。多协议服务可选 Messages、Responses 或 Chat Completions。实际路由只看显式协议。
 
 1. **`anthropic_messages`**（`POST /v1/messages` + SSE）：
+   - 相邻同角色消息合并成一条。并行调用的所有 `tool_result` 块按原顺序置于紧随 `assistant` 的同一条 `user` 消息中，排在用户文本块之前。
    - 原样保留 `thinking` block 及其 `signature` 至 `provider_context`；
    - 按可用内容设置至多三个 `cache_control: {"type": "ephemeral"}` 断点，分别位于最后的 system 块、启用工具时的 `call` 定义和从对话尾部回溯的首个有效内容块。跳过空文本、`thinking` 和 `redacted_thinking`。
    - 图片直接走 `tool_result` 内的 `image` base64 块。
@@ -275,9 +278,9 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
    - 图片走 `function_call_output` 的 `input_image`。
 3. **`openai_codex_responses`**（ChatGPT Codex 订阅协议，支持 SSE 及 WebSocket beta）：
    - 遵循协议限制：不发送协议不支持的 `max_output_tokens` 字段（仅用于本地输入预算）；
-   - 取消时立即关闭并丢弃未完成 response 所在连接，防止串读旧帧（对齐 Zork 生命周期规则）。
-4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama·Splash）：
-   - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，不按供应商名硬编码猜测；
+   - 取消时立即关闭并丢弃未完成 response 所在连接，防止串读旧帧。
+4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama）：
+   - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，仅在启用工具且明确配置布尔值时发送 `parallel_tool_calls`；
    - `capabilities.use_max_completion_tokens` 启用时使用 `max_completion_tokens`，否则使用 `max_tokens`。`thinking.mode == "effort"` 时将 `thinking.value` 映射到 `reasoning_effort`。
    - 图片通过紧随完整 tool-result 块的 user 消息传递（传输层适配，领域事件仍为 `ToolResult`）；
    - 带 `runtime_generated = true` 的合成调用在思考模式下按模型显式配置补兼容 reasoning 说明（只存在于 wire 请求，不写入持久记录）。
@@ -286,14 +289,14 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 
 ### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
 - 传输层基于 `std/tls` `TlsWaker` 实现：收到 `cancel` 时立刻调用 `tls_waker_wake` 中断阻塞中的读操作，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
-- 错误直接输出结构化 `FailureReason`（与 Monoid `station/src/agents/runtime.ts` `FailureReason` 1:1 对齐：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
-- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 402 或供应商 code/type 为 `insufficient_quota`、`quota_exceeded` 时优先上报不可重试的 `rate_limit`，包括 HTTP 429，由宿主换号。其余 429 均为可重试的 `rate_limit`，即使文案包含 too many tokens 也不触发压缩。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由 Station 处理。临时限流、过载、普通 429、529、5xx 和网络中断按上限退避重试。
+- 错误直接输出结构化 `FailureReason`（与宿主逐项对应：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
+- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 402 或供应商 code/type 为 `insufficient_quota`、`quota_exceeded` 时优先上报不可重试的 `rate_limit`，包括 HTTP 429，由宿主换号。其余 429 均为可重试的 `rate_limit`，即使文案包含 too many tokens 也不触发压缩。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由宿主处理。临时限流、过载、普通 429、529、5xx 和网络中断按上限退避重试。
 
 ---
 
 ## 7. 上下文管理（Token Anchor、Compaction、Handoff 与安全降级）
 
-完全对齐 Zork `[CONTEXT-01]`、`[CONTEXT-02]`、`[COMPACTION-01]`、`[HANDOFF-01..03]`：
+以下约束适用于 `[CONTEXT-01]`、`[CONTEXT-02]`、`[COMPACTION-01]`、`[HANDOFF-01..03]`：
 1. **Token Anchor**：每个 generation 首轮直发不估算；用首轮真实响应的 `input_tokens` 落盘为 `token_anchor`，此后仅估算锚点后的新增消息（文本按字节启发式估算，图片固定按 **8,192 token/图**估算，绝不把 base64 字符串当文本）。换模型或切换 generation 使旧锚点失效。
 2. **Compaction（默认策略）**：
    - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不外发流式 delta、usage 单独记账但不更新主锚点）；
@@ -305,23 +308,23 @@ Runtime 不维护账号文件或 OAuth 刷新器。Monoid Station 在 `open` 和
 4. **统一 `ContextApplied` 与无文档降级**：
    - 原子写入 `ContextApplied` + `Snapshot`（此时若段超 32 MiB 触发切段），开启新 generation 并冻结当时未完成工具为 `carried_tools`（新 generation 不伪造旧 call/result 对，后到结果仅追加通知）；
    - 摘要/交接连续失败耗尽（默认 3 次）时，原子写 `ContextFailed` + `ContextApplied(document=None)`，**保留未消费输入、carried tools、tool_states 与 `history.list` 查阅指引**，保证会话永不死锁；
-   - 支持 Monoid 的 `OpenOptions.context` 上限覆盖与手动 `compact()` 请求，完成后向宿主上报 `compacted` 事件。
+   - 支持宿主的 `OpenOptions.context` 上限覆盖与手动 `compact()` 请求，完成后向宿主上报 `compacted` 事件。
 
 ---
 
-## 8. 动态工具系统与 Monoid MCP 集成
+## 8. 动态工具系统与宿主 MCP 集成
 
 ### 8.1 固定单 `call` 协议与版本化 `ToolRegistry`（`[TOOL-01]`..`[TOOL-09]`）
-Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列表增删改对 Prompt Cache 的破坏，并彻底绕开 Codex 5KB 单工具与 Monoid 67KB 总 schema 字节上限：
+Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列表增删改对 Prompt Cache 的破坏，并彻底绕开 Codex 5KB 单工具与宿主 67KB 总 schema 字节上限：
 ```json
 {
   "tool": "file.read",
   "action": "读取 host_sessions 的交接逻辑",
-  "arguments": { "path": "pion/station-host/host_sessions/src/adopt_turn.pion", "offset": 0, "limit": 8192 },
+  "arguments": { "path": "src/main.pion", "offset": 0, "limit": 8192 },
   "wait": 10
 }
 ```
-- `action`（1–80 字，用户语言简短动词短语）直接驱动 Monoid 实时活动胶囊显示，不传给具体工具；
+- `action`（1–80 字，用户语言简短动词短语）直接驱动宿主实时活动胶囊显示，不传给具体工具；
 - `wait`（可选，非负秒数，允许 `0`）控制本批 `auto-wait` 提前唤醒时间，不取消也不限制工具本身运行时长；
 - 每个工具独立持有 opaque `ToolVersion`：初始 generation 与交接时下发全部工具的简短初始说明并记入 `known_tools`；模型按需调 `tool.help` 获取完整说明与 TypeScript 风格参数定义（结果投递到模型请求后才更新 `known_tools`）；`announced_tools` 与 `known_tools` 在创建及切代时均从初始目录版本初始化并写入快照。每步对照 `announced_tools` 计算增删改，通过 `runtime.notice` 通告一次并折入已通告版本。移除同时删除已读版本，改版通告不代表已读新版本。执行前版本不匹配则拒执行并返回版本更新提示，绝不产生脏副作用。
 - *(演进预留)*：因 `projection` 是纯函数，后续如基准测试发现某些前沿模型对高频核心工具原生 schema 显著提效，可在 `projection` 层低成本做 A/B 对照实测，不改动内核与事件格式。
@@ -340,17 +343,18 @@ Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列
 | `history.list` | 基于 `SessionQuery` 分页检索历史事件摘要与 `event_id` |
 | `end` | 独立 CLI 模式或需显式确认结束时，确认（含 `acknowledge_outstanding`）本轮结束 |
 
-### 8.3 Monoid Station MCP 客户端与权限硬门禁（`[MCP-01]`、`[MCP-02]`）
-- `open` 和 `retune` 分别控制 `text_only`（禁用全部工具）、`no_local_tools`（禁用本地文件与 shell 工具）、`host_isolated`（隔离上下文，保留 Station 授权工具）及 `mcp_servers: Array[{ name, unix_sock?, url?, path?, token? }]`（含主 stillfail 服务和多个托管 MCP）。显式指定 Unix 套接字时失败不得静默回退。
-- 默认连接 Station 聚合的 `/mcp` 端点。服务数组也支持 `/mcp/core`、`/mcp/x/<server>` 分拆，不在本地重复挂载第三方 MCP。
+### 8.3 宿主 MCP 客户端与权限硬门禁（`[MCP-01]`、`[MCP-02]`）
+- `open` 和 `retune` 分别控制 `text_only`（禁用全部工具）、`no_local_tools`（禁用本地文件与 shell 工具）、`host_isolated`（隔离上下文，保留宿主授权工具）及 `mcp_servers: Array[{ name, unix_sock?, url?, path?, token? }]`（含主服务和多个托管 MCP）。显式指定 Unix 套接字时失败不得静默回退。
+- 默认连接宿主聚合的 `/mcp` 端点。服务数组也支持 `/mcp/core`、`/mcp/x/<server>` 分拆，不在本地重复挂载第三方 MCP。
 - **双传输优先级**：
   1. 首选 POSIX Unix Domain Socket `unix://<data>/run/mcp.sock`，路径依次取显式 `path`、`url` 的路径、默认 `/mcp`。只允许上述三类路径。配置非空 token 时必须携带 `Authorization: Bearer <mcpToken>`。
   2. 回退 `http://127.0.0.1:<port>/mcp` + `Authorization: Bearer <mcpToken>`（未提供 sock 时，强制非空 token）。
-- 协议实现 MCP `2025-11-25` Streamable HTTP（含 SSE 响应与 `tools/list` 分页），把 `stillfail` 全部工具（`chat_post`、`chat_state`、`chat_create`、`session_send`、`station_task`、`vault_*`、`job_*` 等）及 Station 挂载的全部第三方托管 MCP 动态投影进 `ToolRegistry`（命名空间如 `stillfail.<tool>` 与 `mcp.<server>.<tool>`）。
+- MCP Streamable HTTP 支持 SSE 响应和 `tools/list` 分页。HTTP 与 stdio 初始化均提议 `2025-11-25`，也接受 `2025-06-18`、`2025-03-26`、`2024-11-05`。缺失或未知版本使握手失败。后续 HTTP 请求的 `MCP-Protocol-Version` 使用协商结果，重新初始化后随会话一起更新。
+- 将宿主全部工具（`chat_post`、`chat_state`、`chat_create`、`session_send`、`station_task`、`vault_*`、`job_*` 等）和托管 MCP 的工具动态投影进 `ToolRegistry`。主服务沿用既有宿主命名空间，第三方使用 `mcp.<server>.<tool>`，已具备命名空间的工具名原样保留。
 - 带 `Mcp-Session-Id` 请求收到 404 时，清除旧 ID 并重新执行一次 `initialize`、`notifications/initialized` 和原请求，失败则上报 `tools_lost`。连接断开时禁止重放副作用。`isError` 的文本块或无文本时序列化的 content 经脱敏和截断（4096 字节）后进入失败结果的 `data.error`。
 - `retune` 立即移除被撤销的服务与工具，保留仍获授权的存活目录，异步发现完成后原子切换。冷恢复后首次启用 MCP 的调参在落盘后应答，随后首轮模型步骤等待当前目录发现完成。等待期间照常接收输入并响应 `status` 和取消请求，不消费输入或误报移除。共用调度器限制首次发现总时长为 10 秒，超时取消发现并报告 `tools_lost`，以可用目录继续，过期发现结果不得覆盖新目录。后续热更新不阻塞模型步骤。
-- **不可达上报**：MCP 端点连接拒绝/断开时，向 Station 上报 `tools_lost` 事件（对齐 Monoid `RuntimeEvent::toolsLost`）。
-- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重 Station 的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，无 `arguments` 时允许省略 `name` 或以空名列举，带名称时仅允许查阅策略准许的目标说明。显式非字符串名称或有参数却缺少目标时拒绝。实际调用递归校验写权限，最多八层。
+- **不可达上报**：MCP 端点连接拒绝/断开时，向宿主上报 `tools_lost` 事件（对齐宿主 `RuntimeEvent::toolsLost`）。
+- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重宿主的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，无 `arguments` 时允许省略 `name` 或以空名列举，带名称时仅允许查阅策略准许的目标说明。显式非字符串名称或有参数却缺少目标时拒绝。实际调用递归校验写权限，最多八层。
 
 ### 8.4 受监督 `ToolExecutor`（`[TOOL-10]`..`[TOOL-12]`）
 - 一批 `ToolInvocation` 落盘后并发派发到独立受监督工作线程，不设全局工具并发名额；
@@ -367,15 +371,15 @@ Provider 侧只注册**唯一一个固定工具 `call`**，彻底消除工具列
 2. 达到最短 `wait` 期限（未完成工具继续后台运行，以「仍未完成」合法占位交付本轮，后续完成时追加运行时通知）；
 3. 收到新的唤醒 mailbox 输入（用户 `steer` 插话）。
 
-### 9.2 核心验收故障场景时序（「执行中叫停 + Station 重启 + 迟到结果」）
+### 9.2 核心验收故障场景时序（「执行中叫停 + 宿主重启 + 迟到结果」）
 ```mermaid
 sequenceDiagram
     participant User as 用户
-    participant St1 as Monoid Station (旧)
-    participant Run as stillfail-runner
+    participant St1 as 宿主 (旧)
+    participant Run as 进程托管器
     participant Ag as agent-runtime
     participant Tool as shell.run 进程组
-    participant St2 as Monoid Station (新)
+    participant St2 as 宿主 (新)
 
     St1->>Run: prompt(input_id=101)
     Run->>Ag: prompt(input_id=101)
@@ -390,7 +394,7 @@ sequenceDiagram
     Ag->>Ag: fsync(TurnCancelRequested)
     Ag->>Tool: SIGTERM(-pgid) -> grace -> SIGKILL(-pgid)
 
-    Note over St1,St2: Station 此时升级/重启 (Handover)
+    Note over St1,St2: 宿主此时升级/重启 (Handover)
     St1--xRun: 断开连接 (detach, 不杀 runner)
     Tool-->>Ag: 进程退出 / 迟到结果到达
     Ag->>Ag: fsync(ToolResult#T1[Cancelled], TurnFinished[Cancelled])
@@ -400,16 +404,18 @@ sequenceDiagram
     Run-->>St2: 重放未确认行 turn_ended(aborted)
     St2->>St2: 更新 turns.outcome='aborted'，保持停工不重跑
 ```
-*(若在 `Tool` 运行期间是 `agent-runtime` 自身被 `SIGKILL` 杀掉，则新拉起的 `agent-runtime` 以 `open(session_id, recover_only=true)` 启动：反向扫描段尾发现 `#T1` 无 `ToolResult` → 落盘 `ToolResult#T1[Interrupted, "结果未知"]` + `TurnFinished[Interrupted]` → 回报 Station，绝不重跑 `#T1`。)*
+*(若在 `Tool` 运行期间是 `agent-runtime` 自身被 `SIGKILL` 杀掉，则新拉起的 `agent-runtime` 以 `open(session_id, recover_only=true)` 启动：反向扫描段尾发现 `#T1` 无 `ToolResult` → 落盘 `ToolResult#T1[Interrupted, "结果未知"]` + `TurnFinished[Interrupted]` → 回报宿主，绝不重跑 `#T1`。)*
 
 ---
 
-## 10. Monoid 宿主协议与双引擎接入契约
+<a id="host-protocol"></a>
+
+## 10. 宿主协议与双引擎接入契约
 
 ### 10.1 宿主通信协议（NDJSON JSON-RPC over stdio，参考 `pi --mode rpc` + Codex）
-所有消息为单行 UTF-8 JSON，经 `stillfail-runner` 托管 stdin/stdout，行级确认偏移以支持无损热交接：
+所有消息为单行 UTF-8 JSON，由进程托管器维护 stdin/stdout，行级确认偏移以支持无损热交接：
 
-**Station → Runtime 请求**
+**宿主 → Runtime 请求**
 
 无副作用探测 `agent-runtime --version` 输出 `agent-runtime <version> (protocol=monoid-rpc/1)`，不访问网络或写盘。
 
@@ -424,29 +430,29 @@ sequenceDiagram
 - `query_history { before?, after?, limit }` 按 §4.4 分页。
 - `shutdown { grace_ms }` 请求优雅退出。
 
-**Runtime → Station 通知与应答**
+**Runtime → 宿主通知与应答**
 
 - 应答为 `{ id, result | error }`。以 `prompt` 的成功应答确认输入已提交。
 - 每条通知含进程内严格单调递增的 `seq: Int64`、`session_id` 和适用时的 `host_turn_id`。`turn_started` 含 `unprompted: Bool`，宿主 prompt 触发时为 false。宿主以 `last_event_seq` 去除重复通知。持久事件可附 `event_id`，瞬时 live 增量永不落盘。
-- `live` 携带 Monoid `LiveEvent`（`start`、`delta`、`end`、`phase`、`tasks`、`plan`）。内部以 `kind` 区分事件，`start`、`delta`、`end` 共用同一 `id`，起始项带 `step`，增量带 `field` 与 `text`。使用扁平结构 `{ event: "live", seq, session_id, host_turn_id, live: LiveEvent }`。
+- `live` 携带宿主 `LiveEvent`（`start`、`delta`、`end`、`phase`、`tasks`、`plan`）。内部以 `kind` 区分事件，`start`、`delta`、`end` 共用同一 `id`，起始项带 `step`，增量带 `field` 与 `text`。使用扁平结构 `{ event: "live", seq, session_id, host_turn_id, live: LiveEvent }`。
 - 每次真实模型请求终态（包括带计量的失败、摘要与交接）发一次 `{ event: "usage", seq, session_id, host_turn_id, final: true, usage: Usage }`，按 §4.2 的 `call_id` 去重计费。`turn_ended.usage` 仅为本轮汇总，不再计费。
 - `turn_ended` 含 `{ outcome: "completed" | "aborted" | "failed", failure_reason?, status_code?, message?, usage }`。Runtime 只给出 §6.3 的九种原因，`exited` 与 `other` 由宿主合成。
 - `tools_lost` 必含 `why: String`，`fault` 必含 `fatal: Bool` 区分进程级不可恢复故障与单回合失败。
 
-### 10.2 Monoid 仓库集成触点清单（遵守 Node ↔ Pion 双端同步红线）
-后续 Milestone 2 接入 `AFK-surf/monoid` 时，严格按现有驱动边界一并更新（先核对 `stillfail` skill 的全量 runtime 清单规则）：
-1. **Runtime 枚举与路由**：`station/src/agents/runtime.ts`、`profiles.ts`（`profileRuntimes` / `piRoute` 复用全部 API Provider + 本地模型服务 + OAuth 透传）、`pion/station/packages/station_drivers/`、`client/core-ts/` 与 `pion/client-core/`（`PP_RUNTIMES` 对齐）。
+### 10.2 宿主集成清单（Node ↔ Pion 双端同步）
+接入或调整运行时时，须同时核对宿主和客户端的完整运行时清单。
+1. **运行时枚举与路由**：两套驱动与两端客户端使用相同的运行时标识和路由规则，复用全部 API 供应商、本地模型服务与宿主 OAuth 凭据下发机制。
 2. **双引擎驱动与热交接**：
-   - Node 端：`station/src/agents/<name>.ts`（复用 `OwnProcessDriver` + `stillfail-runner`）
-   - Pion 端：`pion/station-host/host_sessions/src/`（`warm_agents.pion`、`launch.pion`、`runner_identity.pion`、`adopt_turn.pion`）+ `pion/station/packages/sessions_agents/` 独立解析包
-3. **Transcript 与冷归档复用**：在 `agent_transcripts.pion` 登记 `<data>/transcripts/<runtime>` 共享目录映射，直接把 `<session-id>/segments/*.jsonl(.zst)` 作为权威执行历史，不再维护冗余的第二份 `KeptTranscript`。
-4. **独立 CLI 与可选薄 ACP 入口**：`agent-runtime run` 支持脱离 Monoid 独立运行；`agent-runtime acp` 可选作为薄适配层供外部 ACP 宿主使用，不反向污染核心协议。
+   - Node 端使用受监督的子进程驱动和可跨重启保活的进程托管器。
+   - Pion 端实现预热、启动、进程身份校验、回合接管和独立的消息解析。双端均须支持 §3.3 的双向热交接。
+3. **执行历史与冷归档复用**：宿主登记 `<data>/transcripts/<runtime>` 共享目录映射，直接以 `<session-id>/segments/*.jsonl(.zst)` 为权威执行历史，不维护第二份副本。
+4. **独立 CLI 与可选薄 ACP 入口**：`agent-runtime run` 支持脱离宿主独立运行；`agent-runtime acp` 可选作为薄适配层供外部 ACP 宿主使用，不反向污染核心协议。
 
 <a id="standalone"></a>
 ### 10.3 独立宿主与本地客户端（`[SHELL-01]`.. `[SHELL-06]`）
 
 1. `agent_shell` 是独立宿主。仅独立模式读取 `$MAR_HOME`（默认 `~/.mar`），`monoid-rpc`、无参数的 JSON `run`、`inspect`、`--version` 继续走原入口。发布可将同一入口命名为 `mar` 和 `agent-runtime`。`mar` 无子命令且未指定 `-p` 或 `--json` 时，仅在标准输入与输出都是终端时进入 TUI，否则保留行式聊天。`mar chat` 总是使用行式入口。无参数 `agent-runtime` 打印用法并返回 2。两个版本探针都包含 `(protocol=monoid-rpc/1)`。工作区取规范绝对路径，指令边界为最近含 `.git` 的祖先目录（包括当前目录）。仓库外，当前目录位于规范化的 `$HOME` 下时以该主目录为界，否则以当前目录为界。仅当前目录为 `/` 时允许以 `/` 为界。自边界到当前目录依次加载 `AGENTS.md` 和 `CLAUDE.md`，按规范路径去重，用不跟随链接的句柄读取。跳过边界外目标、坏链、非常规文件、不可读或非 UTF-8 文件，以及加入后总长度会超过 1 MiB 的段落，继续加载后续文件。`--no-agents-md` 关闭本次发现，已写入历史的内容遵守前缀不变原则。
-2. `config.toml` 的四个协议名 `openai_responses | openai_chat | anthropic_messages | codex_responses` 映射至 §6 对应协议。预设定义模型、端点和预算，自定义服务显式提供预算。客户端从环境或按名称保存的 `credentials.json` 构造内存中的 execution。凭据文件先锁定编辑，临时文件在写入前收紧至 0600，同目录原子替换。读取检查同一不跟随链接的文件句柄。仅 Codex 支持 `key_file`，每次请求重读。Anthropic 只接受 API key。独立宿主没有订阅 OAuth 登录和刷新流程。所有协议均拒绝 Claude 订阅令牌与 OAuth 请求头。独立模式按认证值、令牌和敏感头提取长度至少 8 字节的保护值。敏感名忽略大小写，匹配 `cookie`、含 `token`、`secret`、`key`、`password`、`credential` 或 `auth` 的名称，以及单独或由连字符、下划线分隔的首尾词 `pat`。普通请求头不影响提示和工具参数。参数含保护值时该调用失败，不执行改写后的参数。
+2. `config.toml` 的四个协议名 `openai_responses | openai_chat | anthropic_messages | codex_responses` 映射至 §6 对应协议。预设定义模型、端点、能力和预算，自定义服务显式提供预算。`openai`、`anthropic`、`gemini`、`openrouter` 和 `codex` 预设启用图片和并行工具调用，`deepseek` 和 `kimi` 仅预设并行调用，`ollama` 和自定义服务默认不声明能力。`[providers.<name>.capabilities]` 的布尔字段逐项覆盖预设，未指定的字段沿用默认值。客户端从环境或按名称保存的 `credentials.json` 构造内存中的 execution。凭据文件先锁定编辑，临时文件在写入前收紧至 0600，同目录原子替换。读取检查同一不跟随链接的文件句柄。仅 Codex 支持 `key_file`，每次请求重读。Anthropic 只接受 API key。独立宿主没有订阅 OAuth 登录和刷新流程。所有协议均拒绝 Claude 订阅令牌与 OAuth 请求头。独立模式按认证值、令牌和敏感头提取长度至少 8 字节的保护值。敏感名忽略大小写，匹配 `cookie`、含 `token`、`secret`、`key`、`password`、`credential` 或 `auth` 的名称，以及单独或由连字符、下划线分隔的首尾词 `pat`。普通请求头不影响提示和工具参数。参数含保护值时该调用失败，不执行改写后的参数。
    Shell 和 stdio MCP 继承宿主环境，剥离已知供应商的凭据变量及配置指定的 `api_key_env` 和 `bearer_env` 变量。宿主可通过 `env_unset` 追加要剥离的名称。stdio 支持 `env` 字符串表和 `env_passthrough` 名称列表，显式值优先，剥离规则始终生效。初始化和工具列表逐请求限时 10 秒，`tools/call` 默认仅受取消控制，可用服务配置 `timeout_ms` 设置调用时限，调用超时按工具失败处理。工具拒读已知凭据文件，模型增量及命令日志按已知明文跨块脱敏。这不为可任意读写文件的已批准命令提供隔离。MCP 复用 §8.3 HTTP 客户端，独立配置还支持 HTTPS、自定义路径和 stdio。stdio 每次发现或调用在独立进程中完成初始化及本次请求，无跨调用状态。配置中的命令视为受信任程序。
 3. `approval_policy` 在持久化调用后、启动工具工作线程前生效。`monoid-rpc` 缺省 `auto`，独立模式缺省 `ask`。`read_only` 放行文件读取、检索、历史和内部控制，拒绝文件变更、命令及 MCP 调用。MCP 注解不作为只读授权依据。拒绝返回失败的 `ToolResult`，`data.code` 为 `read_only` 或 `approval_denied`。`ask` 发出 `approval_required {approval_id, tool, arguments_summary, turn_id}`，其余公共字段见 §10.1。调用留在单写者的待批表，暂停后续模型步骤，仍处理状态、插话及取消。客户端发送 `approve_tool {approval_id, decision: allow_once | allow_session | deny}`。批准、拒绝或取消时向所有附着端广播 `approval_resolved {approval_id, decision}`，decision 为实际决定或 `cancelled`，各端按 ID 从待批队列移除。一次性决定按调用 ID 消费，重复或过期决定拒绝。会话授权按工具名、定义和服务绑定校验，只保存在当前槽位。取消与关闭落盘取消结果，崩溃恢复遵守 §3.3。
 4. Unix 端点 `$MAR_HOME/daemon.sock` 权限 0600，`daemon.lock` 持有排他锁，`daemon.pid` 指示进程。每连接一次附着一个槽位，同一会话可有多个订阅者。帧格式、通知和请求 ID 沿用 §10.1。应答仅送请求来源，通知按会话广播。断连、`detach` 或慢客户端超出 8 MiB 写队列只解除该连接，不取消回合。无订阅且无活动任务的槽位空闲一分钟后可关闭，历史仍保存在 `$MAR_HOME/sessions/<ulid>/`。关停时停止监听并移除套接字，有界冲刷停止应答，再中断在途操作、等待写者释放锁并清理 PID 文件。终止信号由 CLI 安装处理器。
@@ -485,8 +491,8 @@ sequenceDiagram
   - 真实进程组 `SIGKILL` 4 个崩溃窗口验证（附外部副作用计数器严格等于 1）；
   - 真实 `TlsWaker` 静音挂起流毫秒级取消测试（`< 200 ms` 返回）；
   - 真实模型端到端（至少 2 次相互依赖工具调用 + 真实 MCP 调用 + 重启后接着做）；
-  - Monoid 双引擎（Node ↔ Pion）进行中 turn 热交接黑盒验收。
-- **性能门槛（Release 独立按需验收，对标 Zork `[PERF-03]`、`[PERF-04]`）**：
+  - 宿主双引擎（Node ↔ Pion）进行中 turn 热交接黑盒验收。
+- **性能门槛（Release 独立按需验收，`[PERF-03]`、`[PERF-04]`）**：
   - 10,000 个完整虚拟 session 压测（验证吞吐与精确 event 总数）；
   - 32 MiB 高熵 segment 多帧 zstd 压缩与流式解压，峰值 RSS `<= 128 MiB`；
   - 100,000 session 目录启动发现：精准单 session 恢复 `<= 0.1 s`，后台全量扫尾 `<= 10 s`，峰值 RSS `<= 512 MiB`；
@@ -505,9 +511,9 @@ sequenceDiagram
 
 1. **Milestone 1：独立完整可用的 `AFK-surf/agent-runtime`**
    - 交付 `agent_core` + `agent_store` + `agent_model`（4 协议适配器 + `TlsWaker` 流式客户端）+ `agent_tools`（全部内置工具 + Unix/HTTP MCP 客户端）+ `agent_runtime` + `agent_cli`（`monoid-rpc` 与 `run`）+ `agent_testkit` 虚拟/真实全套验收。
-   - **完成定义（DoD）**：独立 CLI 跑通真实模型多步工具任务 + 真实 Monoid MCP 调用 + `SIGKILL` 4 窗口不重放验收 + 异构评审（Opus ↔ Astra）零 P0/P1。
-2. **Milestone 2：Monoid 一等原生运行时接入**
-   - 在 `AFK-surf/monoid` 按单个完整功能 PR 接入 Node + Pion `station-host` 双引擎驱动、`stillfail-runner` 双向热交接、`profiles.ts` 全供应商/OAuth/本地模型复用与 `client-core` 枚举对齐。
-   - **完成定义（DoD）**：Monoid 真实聊天选该运行时完成端到端任务 + 进行中 turn 执行 Node↔Pion 双向热交接不断流 + 全量双端 parity/CI 绿 + 异构评审通过。
+   - **完成定义（DoD）**：独立 CLI 跑通真实模型多步工具任务 + 真实宿主 MCP 调用 + `SIGKILL` 4 窗口不重放验收 + 异构评审（Opus ↔ Astra）零 P0/P1。
+2. **Milestone 2：宿主一等原生运行时接入**
+   - 在同一个功能 PR 中接入 Node 和 Pion 双引擎驱动、进程托管器双向热交接、全部供应商与本地模型路由、OAuth 凭据下发和客户端枚举。
+   - **完成定义（DoD）**：宿主真实聊天选该运行时完成端到端任务 + 进行中 turn 执行 Node↔Pion 双向热交接不断流 + 全量双端 parity/CI 绿 + 异构评审通过。
 3. **Milestone 3：规模性能达标与扩展能力**
    - 跑满 Section 11.2 的 4 项规模性能门槛（10k 虚拟、32 MiB zstd、100k 启动、131k 随机查询）；按需补齐薄 ACP 适配与 `agent_core` `#verify` Lean 4 关键不变量提取证明。

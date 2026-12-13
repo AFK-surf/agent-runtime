@@ -3,32 +3,57 @@ import "json"
 
 fn block(kind : String,value : String) -> json::Json { c::obj([("type",c::str(kind)),("text",c::str(value))]) }
 
+fn anthropic_blocks(entry : json::Json,role : String) -> Array[json::Json] {
+  let blocks : Array[json::Json] = []
+  if role=="assistant" {
+    for context in c::items(entry,"provider_context") {
+      if c::includes(["thinking","redacted_thinking"],c::text(context,"type")) { blocks.push(context) }
+    }
+    if content(entry)!="" { blocks.push(block("text",content(entry))) }
+    for inv in c::items(entry,"invocations") {
+      blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str("call")),("input",arguments(inv))]))
+    }
+  } else if role=="tool" {
+    let parts = [block("text",c::encode(c::field(entry,"data")))]
+    for image in c::items(entry,"images") {
+      let source = c::obj([("type",c::str("base64")),("media_type",c::field(image,"mime")),("data",c::field(image,"base64"))])
+      parts.push(c::obj([("type",c::str("image")),("source",source)]))
+    }
+    blocks.push(c::obj([("type",c::str("tool_result")),("tool_use_id",c::str(call_id(entry))),("content",c::arr(parts))]))
+  } else { blocks.push(block("text",content(entry))) }
+  blocks
+}
+
+// Keep tool results ahead of any user text in the same wire message.
+fn append_message(messages : Array[json::Json],role : String,blocks : Array[json::Json],texts : Array[json::Json]) -> Unit {
+  if role=="" { return }
+  for item in texts { blocks.push(item) }
+  messages.push(message(role,c::arr(blocks)))
+}
+
 fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
   let messages : Array[json::Json] = []
   let systems : Array[json::Json] = []
   let cache = c::obj([("type",c::str("ephemeral"))])
+  let mut current = ""
+  let mut texts : Array[json::Json] = []
+  let mut blocks : Array[json::Json] = []
   for entry in entries {
     let role = c::text(entry,"role")
     if role=="system" { if content(entry).trim()!="" { systems.push(block("text",content(entry))) }; continue }
-    let blocks : Array[json::Json] = []
-    if role=="assistant" {
-      for context in c::items(entry,"provider_context") {
-        if c::includes(["thinking","redacted_thinking"],c::text(context,"type")) { blocks.push(context) }
-      }
-      if content(entry)!="" { blocks.push(block("text",content(entry))) }
-      for inv in c::items(entry,"invocations") {
-        blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str("call")),("input",arguments(inv))]))
-      }
-    } else if role=="tool" {
-      let parts = [block("text",c::encode(c::field(entry,"data")))]
-      for image in c::items(entry,"images") {
-        let source = c::obj([("type",c::str("base64")),("media_type",c::field(image,"mime")),("data",c::field(image,"base64"))])
-        parts.push(c::obj([("type",c::str("image")),("source",source)]))
-      }
-      blocks.push(c::obj([("type",c::str("tool_result")),("tool_use_id",c::str(call_id(entry))),("content",c::arr(parts))]))
-    } else { blocks.push(block("text",content(entry))) }
-    if blocks.length()>0 { messages.push(message(if role=="tool" { "user" } else { role },c::arr(blocks))) }
+    let parts = anthropic_blocks(entry,role)
+    if parts.length()==0 { continue }
+    let mapped = if role=="assistant" { "assistant" } else { "user" }
+    if mapped!=current {
+      append_message(messages,current,blocks,texts)
+      current=mapped
+      texts=[]
+      blocks=[]
+    }
+    let target = if mapped=="user" && role!="tool" { texts } else { blocks }
+    for item in parts { target.push(item) }
   }
+  append_message(messages,current,blocks,texts)
   let last = systems.length()-1
   if last>=0 { systems[last]=c::put(systems[last],"cache_control",cache) }
   cache_conversation(messages,cache)

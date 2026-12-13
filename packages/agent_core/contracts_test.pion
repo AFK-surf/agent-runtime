@@ -1,6 +1,10 @@
 import "json"
 import "crypto"
 
+fn require(ok : Bool,msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
 fn active() -> SessionState {
   let limits = obj([("context_window",num(16000L)),("max_output_tokens",num(2000L))])
   SessionState::{..initial_state(),session_id:"00000000000000000000000000",generation:1L,
@@ -13,16 +17,16 @@ test "contracts_decision_recovery_wait_and_cancel" {
   let wait = obj([("step_id",str("a")),("deadline_ms",num(60000L))])
   let s = SessionState::{..active(),pending_tools:[inv],auto_wait:wait}
   let w = facts(s,5L,["i"])
-  debug_assert(decide(s,w) is Decision::Park(_),"wait")
+  require(decide(s,w) is Decision::Park(_),"wait")
   let steer = SessionState::{..s,unconsumed_inputs:[obj([("wake",flag(true))])]}
-  debug_assert(decide(steer,w) is Decision::EndAutoWait(_),"steer")
+  require(decide(steer,w) is Decision::EndAutoWait(_),"steer")
   let cancel = fold(s,SessionEvent::TurnCancelRequested(obj()))
-  debug_assert(decide(cancel,w) is Decision::FinishTurn(_,_),"cancel")
+  require(decide(cancel,w) is Decision::FinishTurn(_,_),"cancel")
   let crash = facts(cancel,5L,[])
-  debug_assert(decide(cancel,crash) is Decision::InterruptTools(_),"missing worker")
-  debug_assert(decide(SessionState::{..cancel,active_step:obj()},crash) is Decision::InterruptStep(_),"step first")
-  debug_assert(auto_deadline([obj([("wait",num(75L))]),obj([("wait",num(90L))])],1L)==75001L,"explicit")
-  debug_assert(auto_deadline([obj([("wait",num(0L))])],11L)==11L,"zero")
+  require(decide(cancel,crash) is Decision::InterruptTools(_),"missing worker")
+  require(decide(SessionState::{..cancel,active_step:obj()},crash) is Decision::InterruptStep(_),"step first")
+  require(auto_deadline([obj([("wait",num(75L))]),obj([("wait",num(90L))])],1L)==75001L,"explicit")
+  require(auto_deadline([obj([("wait",num(0L))])],11L)==11L,"zero")
 }
 
 test "contracts_context_and_prefix" {
@@ -34,41 +38,41 @@ test "contracts_context_and_prefix" {
   let before = encode(arr(project(s,true)))
   let done = SessionEvent::ToolResult(obj([("invocation_id",str("i")),("data",num(42L))]))
   let after = fold(fold(s,done),step)
-  debug_assert(encode(arr(project(s,true)))==before,"fold keeps input")
-  debug_assert(after.entries.length()==s.entries.length()+2,"late synthetic notice")
-  for i in 0..s.entries.length() { debug_assert(s.entries[i].eq(after.entries[i]),"unchanged prefix") }
-  debug_assert(enabled(after.entries[s.entries.length()],"runtime_generated"),"marked")
-  debug_assert(after.pending_tools.length()==0,"bounded tools")
-  debug_assert(estimate(after)>500L && estimate(active())==0L,"anchor")
+  require(encode(arr(project(s,true)))==before,"fold keeps input")
+  require(after.entries.length()==s.entries.length()+2,"late synthetic notice")
+  for i in 0..s.entries.length() { require(s.entries[i].eq(after.entries[i]),"unchanged prefix") }
+  require(enabled(after.entries[s.entries.length()],"runtime_generated"),"marked")
+  require(after.pending_tools.length()==0,"bounded tools")
+  require(estimate(after)>500L && estimate(active())==0L,"anchor")
   let image = obj([("images",arr([str("a")]))])
-  debug_assert(entry_tokens(image)==entry_tokens(obj())+8192L,"image budget")
+  require(entry_tokens(image)==entry_tokens(obj())+8192L,"image budget")
   let (cut,_) = keep_range(after,1L)
-  debug_assert(cut==after.entries.length(),"small context")
-  debug_assert(summary_material(after,after.entries.length(),14L).length()<=14,"bounded")
+  require(cut==after.entries.length(),"small context")
+  require(summary_material(after,after.entries.length(),14L).length()<=14,"bounded")
   let snapshot_data = event_json(snapshot(after))
   let restored = migrate_snapshot(snapshot_data).unwrap_or(initial_state())
-  debug_assert(event_json(snapshot(restored)).eq(snapshot_data),"snapshot roundtrip")
+  require(event_json(snapshot(restored)).eq(snapshot_data),"snapshot roundtrip")
 }
 
 test "contracts_host_receipts" {
   let params = obj([("host_turn_id",str("turn")),("request_id",str("r")),("input_id",num(7L)),
     ("content_hash",str(crypto::sha256_hex("hello".to_bytes()))),("text",str("hello"))])
   let idle = initial_state()
-  debug_assert(admit(idle,params,true) is Ok(Admission::NotRunning),"no implicit turn")
+  require(admit(idle,params,true) is Ok(Admission::NotRunning),"no implicit turn")
   let s = fold(active(),SessionEvent::InputAppended(obj([("input",params)])))
-  debug_assert(admit(s,params,true) is Ok(Admission::Duplicate),"idempotent")
-  debug_assert(admit(s,put(params,"text",str("different")),true).is_err(),"conflict")
-  debug_assert(!targeted(s,put(params,"host_turn_id",str("old"))),"stale cancel")
-  debug_assert(count(status(s,json::Json::Null),"config_revision")==0L,"status")
-  debug_assert(parse_request("{\"method\":\"status\",\"id\":1,\"params\":{}}").is_ok(),"status request")
+  require(admit(s,params,true) is Ok(Admission::Duplicate),"idempotent")
+  require(admit(s,put(params,"text",str("different")),true).is_err(),"conflict")
+  require(!targeted(s,put(params,"host_turn_id",str("old"))),"stale cancel")
+  require(count(status(s,json::Json::Null),"config_revision")==0L,"status")
+  require(parse_request("{\"method\":\"status\",\"id\":1,\"params\":{}}").is_ok(),"status request")
 }
 
 test "contracts_http400_and_context_exhaustion" {
   let err = obj([("status_code",num(400L)),("retryable",flag(true)),("failure_reason",str("context"))])
   let s = fold(active(),SessionEvent::StepFailed(obj([("error",err)])))
-  debug_assert(decide(s,facts(s,10L,[])) is Decision::StartStep("Compaction"),"overflow changes request")
+  require(decide(s,facts(s,10L,[])) is Decision::StartStep("Compaction"),"overflow changes request")
   let exhausted = SessionState::{..active(),context_attempts:3L}
-  debug_assert(decide(exhausted,facts(exhausted,1L,[])) is Decision::ApplyContext,"fallback")
+  require(decide(exhausted,facts(exhausted,1L,[])) is Decision::ApplyContext,"fallback")
 }
 
 test "contracts_tool_result_block_before_late_notice" {
@@ -81,11 +85,11 @@ test "contracts_tool_result_block_before_late_notice" {
   let projected = begin_step(s,step).entries
   let handoff = handoff_request(s,"handoff")
   for entries in [projected,handoff] {
-    debug_assert(text(entries[2],"role")=="tool" && text(entries[2],"provider_id")=="p","fresh pair first")
-    debug_assert(text(field(entries[2],"data"),"invocation_id")=="fresh","model can cancel by invocation id")
-    debug_assert(enabled(entries[3],"runtime_generated"),"late notice follows")
+    require(text(entries[2],"role")=="tool" && text(entries[2],"provider_id")=="p","fresh pair first")
+    require(text(field(entries[2],"data"),"invocation_id")=="fresh","model can cancel by invocation id")
+    require(enabled(entries[3],"runtime_generated"),"late notice follows")
   }
-  debug_assert(s.entries.length()==2,"preview kept prefix immutable")
+  require(s.entries.length()==2,"preview kept prefix immutable")
 }
 
 test "overflow_counter_reset_and_migration" {
@@ -94,21 +98,21 @@ test "overflow_counter_reset_and_migration" {
   let data = event_json(snapshot(applying))
   let old = put(data,"state",remove_keys(field(data,"state"),["overflow_pending","consecutive_overflow_compactions"]))
   let migrated = migrate_snapshot(old)
-  debug_assert(migrated.is_ok() && migrated.unwrap_or(active()).consecutive_overflow_compactions==0L,"pre-counter snapshot")
+  require(migrated.is_ok() && migrated.unwrap_or(active()).consecutive_overflow_compactions==0L,"pre-counter snapshot")
   let restored = migrate_snapshot(data).unwrap_or(active())
   let summary = fold(restored,SessionEvent::StepCompleted(obj([("purpose",str("Compaction"))])))
   let apply = SessionEvent::ContextApplied(obj([("new_generation",num(2L))]))
   let s = fold(summary,apply)
-  debug_assert(s.consecutive_overflow_compactions==1L && !s.overflow_pending,"count only applied maintenance")
-  debug_assert(fold(s,apply).consecutive_overflow_compactions==1L,"unrelated compaction")
+  require(s.consecutive_overflow_compactions==1L && !s.overflow_pending,"count only applied maintenance")
+  require(fold(s,apply).consecutive_overflow_compactions==1L,"unrelated compaction")
   let refresh = SessionEvent::ConfigUpdated(obj([("reason",str("credential_refresh"))]))
-  debug_assert(fold(s,refresh).consecutive_overflow_compactions==1L,"refresh does not erase the cap")
+  require(fold(s,refresh).consecutive_overflow_compactions==1L,"refresh does not erase the cap")
   let input = SessionEvent::InputAppended(obj([("input",obj([("input_id",num(2L))]))]))
   let change = SessionEvent::ConfigUpdated(obj([("reason",str("model_change"))]))
   let done = SessionEvent::StepCompleted(obj([("purpose",str("Conversation"))]))
   for event in [input,change,done] {
-    debug_assert(fold(s,event).consecutive_overflow_compactions==0L,"new work resets the counter")
-    debug_assert(fold(fold(applying,event),apply).consecutive_overflow_compactions==0L,"old summary cannot charge new work")
+    require(fold(s,event).consecutive_overflow_compactions==0L,"new work resets the counter")
+    require(fold(fold(applying,event),apply).consecutive_overflow_compactions==0L,"old summary cannot charge new work")
   }
 }
 
@@ -118,11 +122,11 @@ test "m3_restarted_turn_has_new_overflow_budget" {
   let exhausted = SessionState::{..queued,consecutive_overflow_compactions:2L,overflow_pending:true}
   let idle = fold(exhausted,SessionEvent::TurnFinished(obj([("outcome",str("Failed")),("detail",str("context_overflow_persisted"))])))
   let req = put(put(input,"host_turn_id",str("next")),"text",str("go"))
-  debug_assert(admit(idle,req,false) is Ok(Admission::Duplicate),"same receipt")
+  require(admit(idle,req,false) is Ok(Admission::Duplicate),"same receipt")
   let start = SessionEvent::TurnStarted(obj([("host_turn_id",str("next"))]))
   let next = fold(idle,start)
-  debug_assert(next.consecutive_overflow_compactions==0L && !fold(exhausted,start).overflow_pending,"turn inherited overflow")
-  debug_assert(next.unconsumed_inputs.length()==1,"preserve queued input")
+  require(next.consecutive_overflow_compactions==0L && !fold(exhausted,start).overflow_pending,"turn inherited overflow")
+  require(next.unconsumed_inputs.length()==1,"preserve queued input")
   let failed = fold(next,SessionEvent::StepFailed(obj([("error",obj([("failure_reason",str("context"))]))])))
-  debug_assert(decide(failed,facts(failed,0L,[])) is Decision::StartStep("Compaction"),"new budget")
+  require(decide(failed,facts(failed,0L,[])) is Decision::StartStep("Compaction"),"new budget")
 }

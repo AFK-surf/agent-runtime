@@ -11,7 +11,7 @@ pub enum Mail {
   Model(String,Bool,String)
   Delta(String,String,String)
   Tool(String,String)
-  Renew(String,String)
+  Renew(String,String,String)
   Compression(String)
   Catalog(Int64,String,String,String)
   Tick(Int64)
@@ -81,9 +81,9 @@ fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[St
       let task = c::decode(raw).unwrap_or(c::obj())
       let health = tools::health()
       let result = tools::execute(w,task,stop,health)
-      if health.renewed is Some(session) {
+      if health.renewed is Some(pair) {
         let binding = c::remove_keys(c::field(task,"server"),["remote_name"])
-        let _ = mailbox.send(Mail::Renew(c::hash(binding),session))
+        let _ = mailbox.send(Mail::Renew(c::hash(binding),pair.0,pair.1))
       }
       let _ = mailbox.send(Mail::Tool(id,c::encode(result)))
     })
@@ -186,13 +186,13 @@ fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mai
       r.model_done(id,if ok { Ok(value) } else { Err(value) })?
       let _ = active.remove(id)
     }
-    Renew(binding,session) => {
+    Renew(binding,session,version) => {
       // A retune or another worker may have replaced this session already.
       for key in c::keys(r.registry.servers) {
         let old = c::field(r.registry.servers,key)
         if c::hash(c::remove_keys(old,["remote_name"]))!=binding { continue }
         let fresh = if session=="" { c::remove_keys(old,["session_id"]) } else { c::put(old,"session_id",c::str(session)) }
-        r.registry.servers=c::put(r.registry.servers,key,fresh)
+        r.registry.servers=c::put(r.registry.servers,key,c::put(fresh,"protocolVersion",c::str(version)))
       }
       return Ok(())
     }

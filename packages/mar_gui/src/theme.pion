@@ -1,0 +1,151 @@
+import "shadcn_tokens" as tokens
+import "invar_markdown" as md
+import "view"
+
+pub struct MarPalette {
+  pub sidebar_bg : Int64
+  pub sidebar_divider : Int64
+  pub canvas_bg : Int64
+  pub surface_bg : Int64
+  pub surface_border : Int64
+  pub surface_shadow : (Double, Double, Int64)
+  pub bubble_bg : Int64
+  pub popover_bg : Int64
+  pub popover_border : Int64
+  pub hover_bg : Int64
+  pub tray_bg : Int64
+  pub text_primary : Int64
+  pub text_secondary : Int64
+  pub text_muted : Int64
+  pub status_running : Int64
+  pub status_pending : Int64
+  pub status_error : Int64
+  pub status_running_bg : Int64
+  pub status_pending_bg : Int64
+  pub status_error_bg : Int64
+}
+
+pub fn mar_palette(dark : Bool) -> MarPalette {
+  if dark {
+    // Deep Obsidian Studio (OKLCH 4-layer dark ramp with lifted popover edge)
+    MarPalette::{
+      sidebar_bg: 0x111216FFL,
+      sidebar_divider: 0x22242CFFL,
+      canvas_bg: 0x16171CFFL,
+      surface_bg: 0x1D1F26FFL,
+      surface_border: 0x2E313DFFL,
+      surface_shadow: (16.0, 4.0, 0x00000038L),
+      bubble_bg: 0x252833FFL,
+      popover_bg: 0x242731FFL,
+      popover_border: 0x363A48FFL,
+      hover_bg: 0x22252FFFL,
+      tray_bg: 0x21242DFFL,
+      text_primary: 0xF2F3F7FFL,
+      text_secondary: 0x9DA3B4FFL,
+      text_muted: 0x6E7485FFL,
+      status_running: 0x34D399FFL,
+      status_pending: 0xFBBF24FFL,
+      status_error: 0xF87171FFL,
+      status_running_bg: 0x34D3991FL,
+      status_pending_bg: 0xFBBF2422L,
+      status_error_bg: 0xF871711FL,
+    }
+  } else {
+    // Warm Precision Studio (OKLCH 4-layer light ramp)
+    MarPalette::{
+      sidebar_bg: 0xF4F4F6FFL,
+      sidebar_divider: 0xE6E6EBFFL,
+      canvas_bg: 0xFCFCFDFFL,
+      surface_bg: 0xFFFFFFFFL,
+      surface_border: 0xE3E4EAFFL,
+      surface_shadow: (12.0, 2.0, 0x18181B0DL),
+      bubble_bg: 0xEFEFF4FFL,
+      popover_bg: 0xFFFFFFFFL,
+      popover_border: 0xE3E4EAFFL,
+      hover_bg: 0xEAEAF0FFL,
+      tray_bg: 0xF7F7FAFFL,
+      text_primary: 0x18181BFFL,
+      text_secondary: 0x646875FFL,
+      text_muted: 0x8C909EFFL,
+      status_running: 0x10B981FFL,
+      status_pending: 0xF59E0BFFL,
+      status_error: 0xEF4444FFL,
+      status_running_bg: 0x10B98118L,
+      status_pending_bg: 0xF59E0B1AL,
+      status_error_bg: 0xEF444418L,
+    }
+  }
+}
+
+pub fn mar_tokens(dark : Bool) -> tokens::ShadcnTokens {
+  let base = tokens::ShadcnTokens::new(mode=if dark { .Dark } else { .Light })
+  let p = mar_palette(dark)
+  let primary = p.text_primary
+  let primary_fg = p.canvas_bg
+  let palette = tokens::ShadcnPalette::{
+    ..base.palette,
+    background: p.canvas_bg,
+    foreground: p.text_primary,
+    card: p.surface_bg,
+    card_foreground: p.text_primary,
+    popover: p.popover_bg,
+    popover_foreground: p.text_primary,
+    primary,
+    primary_foreground: primary_fg,
+    secondary: p.bubble_bg,
+    secondary_foreground: p.text_primary,
+    muted: p.bubble_bg,
+    muted_foreground: p.text_secondary,
+    accent: p.hover_bg,
+    accent_foreground: p.text_primary,
+    destructive: p.status_error,
+    border: p.surface_border,
+    input: p.surface_border,
+    ring: p.text_muted,
+    sidebar: p.sidebar_bg,
+    sidebar_foreground: p.text_primary,
+    sidebar_primary: primary,
+    sidebar_primary_foreground: primary_fg,
+    sidebar_accent: p.hover_bg,
+    sidebar_accent_foreground: p.text_primary,
+    sidebar_border: p.sidebar_divider,
+    sidebar_ring: p.text_muted,
+  }
+  let bubble = tokens::BubbleScale::{ ..base.scale.chat.bubble, radius: tokens::Radius::of(1.6) }
+  let chat_scale = tokens::ChatScale::{ ..base.scale.chat, bubble }
+  let scale = tokens::ShadcnScale::{ ..base.scale, chat: chat_scale }
+  tokens::ShadcnTokens::{ ..base, palette, scale }
+}
+
+fn mar_palette_of(v : view::View) -> MarPalette {
+  mar_palette(tokens::tokens(v).dark())
+}
+
+fn mar_ghost_control_tokens(v : view::View) -> tokens::ShadcnTokens {
+  let base = mar_tokens(tokens::tokens(v).dark())
+  let palette = tokens::ShadcnPalette::{ ..base.palette, input: 0L }
+  tokens::ShadcnTokens::{ ..base, palette }
+}
+
+fn md_theme_for(v : view::View) -> md::MdTheme {
+  let dark = tokens::tokens(v).dark()
+  let base = if dark { md::MdTheme::dark() } else { md::MdTheme::light() }
+  let p = mar_palette(dark)
+  md::MdTheme::{
+    ..base,
+    bg: 0L,
+    text: p.text_primary,
+    muted: p.text_secondary,
+    subtle: p.text_muted,
+    line: p.surface_border,
+    line_strong: p.popover_border,
+    surface: p.bubble_bg,
+    code_bg: p.surface_bg,
+    code_border: p.surface_border,
+    code_header_bg: p.tray_bg,
+    inline_code_bg: p.bubble_bg,
+    quote_bar: p.surface_border,
+    table_head_bg: p.tray_bg,
+    table_border: p.surface_border,
+  }
+}

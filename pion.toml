@@ -19,6 +19,7 @@ regex = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27
 flate = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27576853867a4d6df69895f783c20ee766", subdir = "packages/flate" }
 toml = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27576853867a4d6df69895f783c20ee766", subdir = "packages/toml" }
 markdown = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27576853867a4d6df69895f783c20ee766", subdir = "packages/markdown" }
+highlight = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "6fe1eb27576853867a4d6df69895f783c20ee766", subdir = "packages/highlight" }
 cellbuf = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "26eb28af4370a72f8cd065d2e42409527c8dd447", subdir = "packages/cellbuf" }
 diff = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "26eb28af4370a72f8cd065d2e42409527c8dd447", subdir = "packages/diff" }
 app = { git = "https://github.com/AFK-surf/pion-tui.git", tag = "v0.1.0", subdir = "packages/app" }

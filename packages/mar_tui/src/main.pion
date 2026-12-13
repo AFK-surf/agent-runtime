@@ -27,6 +27,7 @@ enum Notice {
   Listed(String)
   Files(String,ImmArray[String])
   Model(String)
+  Policy(String)
   Info(String)
   Error(String,String)
   Editor(String,String)
@@ -102,6 +103,7 @@ fn Worker::open(self : Worker,w : World,chat : shell::ShellClient,id : String,in
   let binding = c::field(status,"binding")
   self.cwd=c::text(binding,"workspace")
   self.bridge.post(Notice::Model(c::text(binding,"model")))
+  self.bridge.post(Notice::Policy(c::text(status,"approval_policy",c::text(chat.args,"approval","ask"))))
   Ok(())
 }
 
@@ -175,7 +177,7 @@ fn Worker::execute(self : Worker,w : World,chat : shell::ShellClient,req : Reque
     Cancel => chat.cancel(w)?
     Compact => chat.compact(w)?
     Model(name) => { chat.set_model(w,name)?; ui.post(Notice::Model(name)) }
-    Policy(policy) => { chat.set_approval(w,policy)?; ui.post(Notice::Info("Approval · "+policy)) }
+    Policy(policy) => { chat.set_approval(w,policy)?; ui.post(Notice::Policy(policy)); ui.post(Notice::Info("Approval "+policy)) }
     Answer(id,decision) => chat.approve_tool(w,id,decision)?
     Files => {
       if self.cwd=="" {

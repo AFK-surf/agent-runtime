@@ -1,66 +1,175 @@
 import "agent_core" as c
 import "json"
 import "markdown" as md
+import "highlight" as hl
 
 // Convert the shared GFM parser's AST to richtext's literal-run tree.
 // Literal strings avoid mixing UTF-8 byte offsets with UTF-16 source spans.
-fn node(tag : String,children : Array[json::Json],attrs : json::Json = c::obj()) -> json::Json {
-  c::arr([c::str(tag),c::arr(children),attrs])
+fn node(tag : String, children : Array[json::Json], attrs : json::Json = c::obj()) -> json::Json {
+  c::arr([c::str(tag), c::arr(children), attrs])
 }
 
-fn inlines(parts : Array[md::Inline],depth : Int) -> Array[json::Json] {
+fn utf16_units(text : String, start : Int, end : Int) -> Int {
+  let mut units = 0
+  let mut i = start
+  while i < end {
+    let b = text.code_unit_at(i)
+    if b < 0x80 {
+      units += 1
+      i += 1
+    } else if b >= 0xF0 {
+      units += 2
+      i += 4
+    } else if b >= 0xE0 {
+      units += 1
+      i += 3
+    } else if b >= 0xC0 {
+      units += 1
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  units
+}
+
+fn ink_category(kind : hl::TokenKind) -> String {
+  match kind {
+    Comment => "b"
+    Punctuation | Operator => "c"
+    String | DiffAdd => "d"
+    Number | Constant => "f"
+    Type | Namespace => "k"
+    Tag | DiffDel => "h"
+    Keyword | Function | Attribute | Property | Variable | DiffHeader => "i"
+    Plain => "a"
+  }
+}
+
+fn hl_category(kind : hl::TokenKind) -> String {
+  match kind {
+    Keyword => "keyword"
+    Type | Namespace => "type"
+    Function => "function"
+    String | DiffAdd => "string"
+    Number | Constant => "number"
+    Comment => "comment"
+    Operator | Punctuation => "operator"
+    Attribute | Property => "attribute"
+    Tag | DiffDel => "tag"
+    Variable => "variable"
+    DiffHeader => "header"
+    Plain => ""
+  }
+}
+
+fn code_attrs(lang : String, code : String) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("lang", c::str(lang)), ("code", c::str(code))]
+  if hl::resolve_language(lang) is Some(resolved) {
+    let spans = hl::highlight(resolved, code)
+    let ink = StringBuilder::new()
+    let tokens : Array[json::Json] = []
+    let mut byte_at = 0
+    let mut u16_at = 0
+    for sp in spans {
+      if sp.start > byte_at {
+        let gap = utf16_units(code, byte_at, sp.start)
+        if gap > 0 {
+          ink.write_string("a")
+          ink.write_string(gap.to_string())
+          u16_at += gap
+        }
+        byte_at = sp.start
+      }
+      if sp.end > byte_at {
+        let len = utf16_units(code, byte_at, sp.end)
+        if len > 0 {
+          ink.write_string(ink_category(sp.kind))
+          ink.write_string(len.to_string())
+          let cat = hl_category(sp.kind)
+          if cat != "" {
+            tokens.push(c::arr([c::num(u16_at.to_int64()), c::num((u16_at + len).to_int64()), c::str(cat)]))
+          }
+          u16_at += len
+        }
+        byte_at = sp.end
+      }
+    }
+    let ink_str = ink.to_string()
+    if ink_str != "" {
+      pairs.push(("ink", c::str(ink_str)))
+    }
+    if tokens.length() > 0 {
+      pairs.push(("hl", c::arr(tokens)))
+    }
+  }
+  c::obj(pairs)
+}
+
+fn inlines(parts : Array[md::Inline], depth : Int) -> Array[json::Json] {
   let out = []
-  if depth>64 { return [c::str("…")] }
+  if depth > 64 {
+    return [c::str("…")]
+  }
   for part in parts {
     out.push(match part {
-      Text(s) | HtmlInline(s) | FootnoteReference(s) | Math(_,s) => c::str(s)
-      Code(s) => node("code",[],c::obj([("content",c::str(s))]))
-      SoftBreak | HardBreak => node("br",[])
-      Strong(xs) => node("b",inlines(xs,depth+1))
-      Emphasis(xs) => node("i",inlines(xs,depth+1))
-      Strikethrough(xs) => node("s",inlines(xs,depth+1))
-      Link(url,_,xs) => node("a",inlines(xs,depth+1),c::obj([("href",c::str(url))]))
-      Image(_,_,xs) => node("i",inlines(xs,depth+1))
+      Text(s) | HtmlInline(s) | FootnoteReference(s) | Math(_, s) => c::str(s)
+      Code(s) => node("code", [], c::obj([("content", c::str(s))]))
+      SoftBreak | HardBreak => node("br", [])
+      Strong(xs) => node("b", inlines(xs, depth + 1))
+      Emphasis(xs) => node("i", inlines(xs, depth + 1))
+      Strikethrough(xs) => node("s", inlines(xs, depth + 1))
+      Link(url, _, xs) => node("a", inlines(xs, depth + 1), c::obj([("href", c::str(url))]))
+      Image(_, _, xs) => node("i", inlines(xs, depth + 1))
     })
   }
   out
 }
 
-fn table_row(cells : Array[md::TableCell],tag : String) -> json::Json {
+fn table_row(cells : Array[md::TableCell], tag : String) -> json::Json {
   let row = []
-  for cell in cells { row.push(node(tag,inlines(cell.inlines,0))) }
-  node("tr",row)
+  for cell in cells {
+    row.push(node(tag, inlines(cell.inlines, 0)))
+  }
+  node("tr", row)
 }
 
-fn blocks(items : Array[md::Block],depth : Int) -> Array[json::Json] {
+fn blocks(items : Array[md::Block], depth : Int) -> Array[json::Json] {
   let out = []
-  if depth>32 { return [node("p",[c::str("…")])] }
+  if depth > 32 {
+    return [node("p", [c::str("…")])]
+  }
   for block in items {
     out.push(match block {
-      Paragraph(xs) => node("p",inlines(xs,0))
-      Heading(n,xs) => node("h",inlines(xs,0),c::obj([("depth",c::num(n.to_int64()))]))
-      BlockQuote(xs) | FootnoteDefinition(_,xs) => node("quote",blocks(xs,depth+1))
-      CodeBlock(_,lang,code) => node("pre",[],c::obj([("lang",c::str(lang)),("code",c::str(code))]))
-      List(start,_,entries) => {
+      Paragraph(xs) => node("p", inlines(xs, 0))
+      Heading(n, xs) => node("h", inlines(xs, 0), c::obj([("depth", c::num(n.to_int64()))]))
+      BlockQuote(xs) | FootnoteDefinition(_, xs) => node("quote", blocks(xs, depth + 1))
+      CodeBlock(_, lang, code) => node("pre", [], code_attrs(lang, code))
+      List(start, _, entries) => {
         let children = []
         for item in entries {
-          let attrs = match item.checked { Some(b) => c::obj([("checked",c::flag(b))]); None => c::obj() }
-          children.push(node("li",blocks(item.blocks,depth+1),attrs))
+          let attrs = match item.checked {
+            Some(b) => c::obj([("checked", c::flag(b))])
+            None => c::obj()
+          }
+          children.push(node("li", blocks(item.blocks, depth + 1), attrs))
         }
-        node("list",children,c::obj([("ordered",c::flag(start.is_some())),("start",c::num(start.unwrap_or(1L)))]))
+        node("list", children, c::obj([("ordered", c::flag(start.is_some())), ("start", c::num(start.unwrap_or(1L)))]))
       }
-      Table(_,header,rows) => {
-        let children = [table_row(header,"th")]
-        for row in rows { children.push(table_row(row,"td")) }
-        node("table",children)
+      Table(_, header, rows) => {
+        let children = [table_row(header, "th")]
+        for row in rows {
+          children.push(table_row(row, "td"))
+        }
+        node("table", children)
       }
-      ThematicBreak => node("hr",[])
-      HtmlBlock(html) => node("p",[c::str(html)])
+      ThematicBreak => node("hr", [])
+      HtmlBlock(html) => node("p", [c::str(html)])
     })
   }
   out
 }
 
 fn markdown_tree(text : String) -> json::Json {
-  c::arr(blocks(md::parse_document(text,md::Options::gfm()).blocks,0))
+  c::arr(blocks(md::parse_document(text, md::Options::gfm()).blocks, 0))
 }

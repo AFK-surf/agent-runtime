@@ -81,7 +81,10 @@ fn Entry::finish(self : Entry,event : json::Json) -> Unit {
     details.join("\n")
   } else if data.get_str("error").is_some() { c::text(data,"error") }
   else if self.tool=="file.read" && data.get_str("content").is_some() { shell::preview(c::text(data,"content")) }
-  else if self.tool=="file.write" || self.tool=="file.edit" { c::count(data,"bytes").to_string()+" bytes" }
+  else if self.tool=="file.write" || self.tool=="file.edit" {
+    let n = c::count(data,"bytes")
+    if n>0L { n.to_string()+" bytes" } else { "" }
+  }
   else { shell::preview(c::encode(data)) }
 }
 
@@ -93,7 +96,7 @@ fn Transcript::history(self : Transcript,row : json::Json) -> String {
     "InputAppended" => {
       let text = c::text(c::field(row,"input"),"content")
       self.entries.push(entry("You",text))
-      return "You · "+text
+      return "You: "+text
     }
     "StepCompleted" | "StepInterrupted" | "StepFailed" => {
       if stream_step(self.stream_id)==c::text(row,"step_id") { self.stream_id="" }
@@ -105,14 +108,14 @@ fn Transcript::history(self : Transcript,row : json::Json) -> String {
         self.tools.set(c::text(inv,"invocation_id"),card)
         self.entries.push(card)
       }
-      if text!="" { return "Assistant · "+text }
+      if text!="" { return "Assistant: "+text }
     }
     "ToolResult" => {
       let id = c::text(row,"invocation_id")
       if self.tools.get(id) is Some(card) {
         card.finish(row)
         let _ = self.tools.remove(id)
-        return card.title+" · "+card.outcome
+        return card.title+"  "+card.outcome
       }
     }
     _ => ()
@@ -126,12 +129,30 @@ fn Entry::lines(self : Entry,width : Int,expanded : Bool,theme : widgets::Theme)
   self.expanded=expanded
   let rows : Array[richtext::StyledLine] = []
   let tool = self.tool!=""
-  let color = if !tool { if self.title=="You" { theme.accent } else { theme.active_green } }
-  else if self.outcome=="" { theme.warning_amber } else if self.outcome=="Succeeded" { theme.muted } else { theme.error_red }
-  let prefix = if !tool { "" } else if expanded { "[-] " } else { "[+] " }
-  let status = if tool { "  "+(if self.outcome=="" { "pending" } else { self.outcome }) } else { "" }
-  let title = widgets::truncate(self.title.replace("\n"," "), (width-prefix.length()-status.length()).max(1))
-  rows.push(richtext::StyledLine::{spans:[richtext::span(prefix+title+status,widgets::style(color,-1,1))],background:-1})
+  if !tool {
+    let color = if self.title=="You" { theme.accent } else { theme.active_green }
+    let title = widgets::truncate(self.title.replace("\n"," "),width.max(1))
+    rows.push(richtext::StyledLine::{spans:[richtext::span(title,widgets::style(color,-1,1))],background:-1})
+  } else {
+    let fold = if expanded { "▾ " } else { "▸ " }
+    let (dot, dot_color, status_text) = if self.outcome=="" {
+      ("● ", theme.warning_amber, "pending")
+    } else if self.outcome=="Succeeded" {
+      ("● ", theme.active_green, "done")
+    } else {
+      ("✗ ", theme.error_red, self.outcome)
+    }
+    let status = "  "+status_text
+    let title_budget = (width-widgets::columns(fold)-widgets::columns(dot)-widgets::columns(status)).max(1)
+    let title = widgets::truncate(self.title.replace("\n"," "),title_budget)
+    let title_color = if self.outcome=="Succeeded" { theme.muted } else if self.outcome=="" { theme.text } else { theme.error_red }
+    rows.push(richtext::StyledLine::{spans:[
+      richtext::span(fold,widgets::style(theme.muted,-1,0)),
+      richtext::span(dot,widgets::style(dot_color,-1,1)),
+      richtext::span(title,widgets::style(title_color,-1,1)),
+      richtext::span(status,widgets::style(dot_color,-1,0)),
+    ],background:-1})
+  }
   if !tool {
     for line in richtext::markdown_lines(self.body,markdown_tree(self.body),width,theme) { rows.push(line) }
   } else if expanded {

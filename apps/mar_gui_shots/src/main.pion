@@ -1,46 +1,95 @@
 import "host"
 import "film"
-import "shadcn_tokens" as tokens
 import "mar_gui" as gui
 import "ui"
 import "view"
 
-fn example(root : view::View,dark : Bool,narrow : Bool) -> Unit {
-  let worker : ui::Worker[gui::Command,gui::Update] = ui::Worker::inline(fn(_ : gui::Command,emit : (gui::Update) -> Unit) -> Unit { emit(.Ready) })
-  let d = gui::Desktop::new(worker,dark)
-  let current = gui::Session::{id:"1",title:"Handle empty search results",cwd:"~/Projects/atlas",provider:"openai",model:"gpt-4.1",running:true}
-  d.apply(.Current(current,"ask",true))
-  d.apply(.Sessions([current,
-    gui::Session::{..current,id:"2",title:"Simplify the query parser",running:false,provider:"anthropic",model:"sonnet"},
-    gui::Session::{..current,id:"3",title:"Update keyboard shortcuts",running:false},
-    gui::Session::{..current,id:"4",title:"Index workspace files",running:false,provider:"local",model:"llama3.2"},
-    gui::Session::{..current,id:"5",title:"Review sync conflicts",running:false}]))
-  d.apply(.Settings([("openai","gpt-4.1","Configured"),("anthropic","sonnet","Configured"),("local","llama3.2","Not required"),("staging","preview","Missing")],
-    [("docs","http","4 tools"),("workspace","stdio","2 tools")]))
-  let request = if narrow { "搜索没有匹配项时，请保留键盘焦点并显示空状态。Keep the search input focused when a long query returns no matching files, including names with 中文字符 and nested folders." } else { "Keep focus in the search field when there are no matching files." }
-  d.apply(.History([gui::item("input","user",request)]))
-  d.apply(.Live(gui::item("response","assistant","")))
-  d.apply(.Delta("response","The empty state remounts **SearchField**. I moved the guard below the input so it stays focused:\n\n"))
-  d.apply(.Delta("response","- Keep the input mounted when `files` is empty\n- Render the empty state inside the results pane\n\n"))
-  d.apply(.Delta("response","| Case | Focus |\n| --- | --- |\n| Empty query | Preserved |\n| No matches | Preserved |"))
-  d.apply(.Live(gui::item("read","tool","src/search.ts","file.read","export function search(query: string) { … }")))
-  d.apply(.Live(gui::item("edit","tool","src/search.ts","file.edit","@@ -24,2 +24,2 @@\n- if (!files.length) return empty()\n+ if (!files.length) return showEmptyResults()")))
-  d.apply(.Pending([gui::item("check","approval","{\"command\":\"npm test -- search\"}","shell.run")]))
-  if !narrow { d.expanded.set("edit") }
-  gui::mount(root,d)
+fn example(root : view::View, dark : Bool, narrow : Bool) -> Unit {
+  let worker : ui::Worker[gui::Command, gui::Update] = ui::Worker::inline(fn(_ : gui::Command, emit : (gui::Update) -> Unit) -> Unit { emit(.Ready) })
+  let d = gui::Desktop::new(worker, dark)
+  let current = gui::Session::{ id: "1", title: "Handle empty search results", cwd: "~/Projects/atlas", provider: "openai", model: "gpt-4.1", running: true }
+  d.apply(.Current(current, "ask", true))
+  d.apply(.Sessions([
+    current,
+    gui::Session::{ ..current, id: "2", title: "Simplify the query parser", running: false, provider: "anthropic", model: "sonnet" },
+    gui::Session::{ ..current, id: "3", title: "Update keyboard shortcuts", running: false },
+    gui::Session::{ ..current, id: "4", title: "Index workspace files", running: false, provider: "local", model: "llama3.2" },
+    gui::Session::{ ..current, id: "5", title: "Review sync conflicts", running: false },
+  ]))
+  d.apply(.Settings(
+    [("openai", "gpt-4.1", "Configured"), ("anthropic", "sonnet", "Configured"), ("local", "llama3.2", "Not required"), ("staging", "preview", "Missing")],
+    [("docs", "http", "4 tools"), ("workspace", "stdio", "2 tools")],
+  ))
+  let request = if narrow {
+    "搜索没有匹配项时，请保留键盘焦点并显示空状态。Keep the search input focused when a long query returns no matching files, including names with 中文字符 and nested folders."
+  } else {
+    "Keep focus in the search field when there are no matching files."
+  }
+  d.apply(.History([gui::item("input", "user", request)]))
+  d.apply(.Live(gui::item("response", "assistant", "")))
+  d.apply(.Delta("response", "The empty state remounted **SearchField**. I moved the guard below the input:\n\n"))
+  d.apply(.Delta("response", "- Keep `<SearchField>` mounted when `files` is empty\n- Render the empty state inside the results pane\n\n"))
+  d.apply(.Delta("response", "| Case | Focus |\n| --- | --- |\n| Empty query | Preserved |\n| No matches | Preserved |"))
+  d.apply(.Live(gui::item("read", "tool", "src/search.ts", "file.read", "export function search(query: string) { … }")))
+  d.apply(.Live(gui::item("edit", "tool", "src/search.ts", "file.edit", "@@ -24,2 +24,2 @@\n- if (!files.length) return empty()\n+ if (!files.length) return showEmptyResults()")))
+  d.apply(.Pending([gui::item("check", "approval", "{\"command\":\"npm test -- search\"}", "shell.run")]))
+  // Keep traces collapsed in desktop shot so user bubble, rich Markdown table, traces, approval card and composer all frame cleanly inside 1200x760.
+  gui::mount(root, d)
+}
+
+fn markdown_example(root : view::View, dark : Bool) -> Unit {
+  let worker : ui::Worker[gui::Command, gui::Update] = ui::Worker::inline(fn(_ : gui::Command, emit : (gui::Update) -> Unit) -> Unit { emit(.Ready) })
+  let d = gui::Desktop::new(worker, dark)
+  let current = gui::Session::{ id: "md", title: "Markdown rendering showcase", cwd: "~/Projects/atlas", provider: "anthropic", model: "sonnet", running: false }
+  d.apply(.Current(current, "ask", true))
+  d.apply(.Sessions([current]))
+  d.apply(.Settings([("anthropic", "sonnet", "Configured")], []))
+  d.apply(.History([gui::item("u", "user", "Summarize the search focus fix with a table and Pion snippet.")]))
+  let body = "## Search Focus Fix\n\nKeep **SearchField** mounted when `files` is empty so keyboard focus never drops:\n\n- Move the empty guard inside `ResultsPane`\n- Preserve IME composition and caret offset\n\n| Scenario | Input Mounted | Focus |\n| --- | --- | --- |\n| Empty query | Yes | Preserved |\n| Zero matches | Yes | Preserved |\n\n```pion\nfn render_results(files : Array[String]) -> String {\n  if files.length() == 0 { \"No matching files\" } else { \"Matches\" }\n}\n```"
+  d.apply(.Live(gui::item("a", "assistant", body)))
+  gui::mount(root, d)
 }
 
 fn main() -> Int {
   host::install()
   let out = ui::env("MAR_SHOTS")
-  let dir = if out=="" { "." } else { out }
-  for name in ["desktop-light","desktop-dark","settings-dark","narrow-light"] {
-    let narrow = name=="narrow-light"
+  let dir = if out == "" { "." } else { out }
+  for name in ["desktop-light", "desktop-dark", "settings-dark", "narrow-light"] {
+    let narrow = name == "narrow-light"
     let dark = name.ends_with("dark")
-    let prepare = if name=="settings-dark" { "tap Settings\nwait 500" } else { "" }
-    let tree = fn(root : view::View) -> Unit { example(root,dark,narrow) }
-    let theme = tokens::ShadcnTokens::new(mode=if dark { .Dark } else { .Light })
-    if !film::picture(tree,path=dir+"/mar-gui-"+name+"-3x.png",prepare~,w=if narrow { 820.0 } else { 1200.0 },h=if narrow { 680.0 } else { 760.0 },scale=3.0,dark~,at=800.0,theme=fn() -> ui::Theme { theme.ui_theme() }) { return 1 }
+    let prepare = if name == "settings-dark" { "tap Settings\nwait 500" } else { "" }
+    let tree = fn(root : view::View) -> Unit { example(root, dark, narrow) }
+    let theme = gui::mar_tokens(dark)
+    if !film::picture(
+      tree,
+      path=dir + "/mar-gui-" + name + "-3x.png",
+      prepare~,
+      w=if narrow { 820.0 } else { 1200.0 },
+      h=if narrow { 680.0 } else { 760.0 },
+      scale=3.0,
+      dark~,
+      at=800.0,
+      theme=fn() -> ui::Theme { theme.ui_theme() },
+    ) {
+      return 1
+    }
+  }
+  for name in ["markdown-light", "markdown-dark"] {
+    let dark = name.ends_with("dark")
+    let tree = fn(root : view::View) -> Unit { markdown_example(root, dark) }
+    let theme = gui::mar_tokens(dark)
+    if !film::picture(
+      tree,
+      path=dir + "/mar-gui-" + name + "-3x.png",
+      w=1200.0,
+      h=760.0,
+      scale=3.0,
+      dark~,
+      at=800.0,
+      theme=fn() -> ui::Theme { theme.ui_theme() },
+    ) {
+      return 1
+    }
   }
   0
 }

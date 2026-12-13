@@ -437,3 +437,24 @@ test "desktop_long_conversation_bounds_sidebar_and_composer" {
   require(d.settings.get(),"Settings button must remain clickable with long conversation")
   t.dispose()
 }
+
+test "desktop_composer_and_reading_column_centered_with_right_aligned_send" {
+  let (d,t,_) = fixture(1200.0)
+  d.apply(.Live(item("a","assistant","Centered reading column check.")))
+  t.frame()
+  let msg = t.rect_of("Message…").unwrap_or((0.0,0.0,0.0,0.0))
+  let send = t.rect_of("Send").unwrap_or((0.0,0.0,0.0,0.0))
+  let model = t.rect_of("small").unwrap_or((0.0,0.0,0.0,0.0))
+  let prose = t.rect_of("Centered reading column check.").unwrap_or((0.0,0.0,0.0,0.0))
+  require(msg.0>320.0 && msg.0<380.0,"composer must be horizontally centered in main canvas")
+  require(prose.0>320.0 && prose.0<380.0,"reading column must be horizontally centered in main canvas")
+  require(send.0>980.0 && send.0+send.2<1130.0,"Send button must be right-aligned inside centered composer")
+  require(send.0-model.0>600.0,"Spacer must separate left controls from right Send button")
+  require(t.find("studio").is_none(),"sidebar header must not show studio subtitle")
+  d.apply(.Phase("Running"))
+  d.apply(.Pending([item("req","approval","{}","shell.run")]))
+  t.frame()
+  let steer = t.rect_of("Steer").unwrap_or((0.0,0.0,0.0,0.0))
+  require(steer.0>980.0 && steer.0+steer.2<1130.0,"Steer button must stay right-aligned when busy")
+  t.dispose()
+}

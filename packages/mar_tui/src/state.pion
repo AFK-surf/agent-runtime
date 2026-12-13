@@ -26,6 +26,7 @@ struct State {
   model_input : widgets::TextInput
   mut session : String
   mut model : String
+  mut policy : String
   mut busy : Bool
   mut approval_offset : Int
   mut pending : Array[json::Json]
@@ -40,7 +41,7 @@ fn State::new(inline : Bool) -> State {
   State::{stopped:AtomicInt::new(0),inbox:Channel::new(0),requests:Channel::new(0),inline,mouse:!inline,width:80,height:24,
     theme:widgets::Theme::dark(),composer:widgets::Composer::new(),files:[],scanning:false,completing:"",panel:"",
     sessions_loaded:false,sessions:[],list:widgets::VirtualList::new(),selected:0,model_input:widgets::TextInput::new("New model name",false),
-    session:"",model:"",busy:false,approval_offset:0,pending:[],notice:"Connecting…",failure:"",expanded:false,log:Transcript::new()}
+    session:"",model:"",policy:"ask",busy:false,approval_offset:0,pending:[],notice:"Connecting…",failure:"",expanded:false,log:Transcript::new()}
 }
 
 fn State::send(self : State,req : Request) -> Unit {
@@ -114,6 +115,7 @@ fn State::receive(self : State,n : Notice,out : Array[app::Cmd]) -> Unit {
       if self.completing=="@" { self.composer.completions(self.files) }
     }
     Model(name) => self.model=name
+    Policy(policy) => self.policy=policy
     Info(text) => self.notice=text
     Error(panel,text) => {
       self.notice=text
@@ -179,7 +181,7 @@ fn State::submit(self : State,line : String,out : Array[app::Cmd]) -> Unit {
     "/compact" => self.send(Request::Compact)
     "/cancel" => self.send(Request::Cancel)
     _ => {
-      if head.starts_with("/") && !head.slice(1,head.length()).contains("/") { self.notice="Unknown command · /help"; self.composer.replace(line); return }
+      if head.starts_with("/") && !head.slice(1,head.length()).contains("/") { self.notice="Unknown command  /help"; self.composer.replace(line); return }
       // ShellClient checks current status at dispatch time, including a turn
       // that started after this keypress.
       let message = if head.starts_with("//") {
@@ -223,7 +225,7 @@ fn State::panel_key(self : State,key : Int,event : input::Event) -> Unit {
 }
 
 fn State::edit(self : State,event : input::Event,out : Array[app::Cmd]) -> Unit {
-  match self.composer.handle(event,(self.width-3).max(1)) {
+  match self.composer.handle(event,(self.area().w-3).max(1)) {
     Send(text) => self.submit(text,out)
     OpenExternalEditor(text) => { self.panel="Editor"; self.send(Request::Edit(text)) }
     _ => ()
@@ -265,8 +267,15 @@ fn State::key(self : State,key : Int,mods : Int,kind : Int,out : Array[app::Cmd]
   self.edit(event,out)
 }
 
+fn State::composer_box(self : State) -> cellbuf::Rect {
+  let h = if self.height>=10 { 4 } else { 3 }
+  let w = (self.width-2).max(4)
+  cellbuf::Rect::new(1,(self.height-1-h).max(1),w,h)
+}
+
 fn State::area(self : State) -> cellbuf::Rect {
-  cellbuf::Rect::new(0,self.height-4,self.width,3)
+  let box = self.composer_box()
+  cellbuf::Rect::new(box.x+3,box.y+1,(box.w-4).max(1),(box.h-2).max(1))
 }
 
 fn State::update(self : State,event : app::Event) -> Array[app::Cmd] {

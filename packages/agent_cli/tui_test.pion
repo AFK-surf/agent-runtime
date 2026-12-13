@@ -36,7 +36,7 @@ fn Console::frame(self : Console,w : World,label : String,want : String,absent :
     let vt = tuitest::replay(96,28,self.capture)
     screen=vt.contents()
     if screen.contains(want) && (absent=="" || !screen.contains(absent)) &&
-    (label!="inline" || (screen.contains("ready  ·  model") && !screen.contains("Connecting"))) {
+    (label!="inline" || (screen.contains("● ready") && screen.contains("model") && !screen.contains("Connecting"))) {
       // Read the rest of the frame before answering. macOS PTYs buffer only
       // 1024 bytes, so a child blocked writing the frame tail would never
       // read the next input. Check the complete frame again afterwards.
@@ -90,7 +90,7 @@ fn Console::wait_exit(self : Console,w : World) -> Result[Unit,String] {
 }
 
 fn terminal_turns(w : World,f : Fixture,ui : Console,peer : shell::DaemonClient) -> Result[Unit,String] {
-  ui.frame(w,"ready","ready  ·  model")?
+  ui.frame(w,"ready","● ready")?
   let sessions = c::items(peer_request(w,peer,1L,"list_sessions")?,"sessions")
   if sessions.length()!=1 { return Err("missing TUI session") }
   let attach = c::obj([("session_id",c::field(sessions[0],"id"))])
@@ -114,11 +114,11 @@ fn terminal_turns(w : World,f : Fixture,ui : Console,peer : shell::DaemonClient)
   if fs_read(w,f.dir+"/note.txt")?!="fresh line\n" { return Err("write missing") }
   respond(w,next,"text/event-stream",transcript("openai_responses"))
   ui.frame(w,"finished","completed","Approval required")?
-  ui.frame(w,"folded","[+] file.write","fresh line")?
+  ui.frame(w,"folded","▸ ● file.write","fresh line")?
   ui.send(w,"\t")?
   ui.frame(w,"diff","+fresh line")?
   ui.send(w,"\t")?
-  ui.frame(w,"refolded","[+] file.write","+fresh line")?
+  ui.frame(w,"refolded","▸ ● file.write","+fresh line")?
 
   ui.send(w,"change the note\r")?
   let (edit,_,_) = take_request(w,f)?
@@ -155,7 +155,7 @@ fn terminal_turns(w : World,f : Fixture,ui : Console,peer : shell::DaemonClient)
 }
 
 fn inline_history(w : World,f : Fixture,ui : Console) -> Result[Unit,String] {
-  ui.frame(w,"inline","You · keep going")?
+  ui.frame(w,"inline","You: keep going")?
   // Make the local lookup fail deterministically after a valid attach attempt.
   let absent = "00000000000000000000000000"
   fs::create_dir_all(w,f.dir+"/sessions/"+absent+"/segments")?
@@ -164,7 +164,7 @@ fn inline_history(w : World,f : Fixture,ui : Console) -> Result[Unit,String] {
   ui.frame(w,"missing-session","missing active session")?
   ui.send(w,"still here")?
   ui.frame(w,"same-session","still here")?
-  if ui.capture.slice(before,ui.capture.length()).contains("You · keep going") {
+  if ui.capture.slice(before,ui.capture.length()).contains("You: keep going") {
     return Err("failed resume replayed inline scrollback")
   }
   Ok(())
@@ -209,13 +209,13 @@ fn headless_case(w : World,f : Fixture) -> Result[Unit,String] {
 test "mar_pty_non_tty_fallback_and_bare_runtime" (w : World) { terminal_case(w,headless_case) }
 
 fn local_controls(w : World,f : Fixture,ui : Console) -> Result[Unit,String] {
-  ui.frame(w,"local","ready  ·  first")?
+  ui.frame(w,"local"," mar   first")?
   ui.send(w,"/model\r")?
-  ui.frame(w,"model","Current · first")?
+  ui.frame(w,"model","Current: first")?
   ui.send(w,"second\r")?
-  ui.frame(w,"retuned","ready  ·  second","Current · first")?
+  ui.frame(w,"retuned"," mar   second","Current: first")?
   ui.send(w,"/approval read_only\r")?
-  ui.frame(w,"policy","Approval · read_only")?
+  ui.frame(w,"policy","Approval read_only")?
   ui.send(w,"@unique")?
   ui.frame(w,"files","unique.md","unique-hidden")?
   ui.send(w,"\t")?
@@ -232,7 +232,7 @@ fn local_controls(w : World,f : Fixture,ui : Console) -> Result[Unit,String] {
   respond(w,fd,"text/event-stream",transcript("openai_responses"))
   ui.frame(w,"saved","completed")?
   ui.send(w,"/new\r")?
-  ui.frame(w,"new","ready  ·  first","edited draft")?
+  ui.frame(w,"new"," mar   first","edited draft")?
   ui.send(w,"\x10")?
   ui.frame(w,"sessions","second  edited draft")?
   let picker = tuitest::replay(96,28,ui.capture)
@@ -298,7 +298,7 @@ test "shell approval refresh keeps another client's model" (w : World) { termina
 fn job_control(w : World,ui : Console) -> Result[Unit,String] {
   ui.frame(w,"shell","job-1>")?
   ui.send(w,"\"$MAR_BIN\" tui --no-daemon\r")?
-  ui.frame(w,"foreground","ready  ·  model")?
+  ui.frame(w,"foreground","● ready")?
   ui.send(w,"resume-draft")?
   ui.frame(w,"before-stop","resume-draft")?
   ui.send(w,"\x1bz")?

@@ -1,47 +1,73 @@
 import "shadcn" as s
-import "shadcn_tokens" as tokens
 import "ui"
 import "view"
 import "lucide"
 import "signals"
+import "tw"
 
-fn caption(v : view::View,words : () -> String) -> view::View {
-  <ui::Text in={v} text_by={words} size={12.0} lines={1} color_by=>{ tokens::palette(v).muted_foreground } />
+fn caption(v : view::View, words : () -> String) -> view::View {
+  <ui::Text in={v} text_by={words} size={12.0} lines={1} color_by=>{ mar_palette_of(v).text_muted } />
 }
 
-fn HistoryList(parent : view::View,d~ : Desktop) -> view::View {
+fn Caption(parent : view::View, words~ : () -> String) -> view::View {
+  caption(parent, words)
+}
+
+fn status_dot(parent : view::View, color : () -> Int64) -> view::View {
+  parent.box(fn(dot : view::View) -> Unit {
+    dot.shrink(0.0).size(6.0, 6.0).radius(999.0).ground(color)
+    ()
+  })
+}
+
+fn StatusDot(parent : view::View, color~ : () -> Int64) -> view::View {
+  status_dot(parent, color)
+}
+
+fn HistoryList(parent : view::View, d~ : Desktop) -> view::View {
   let sidebar = s::use_sidebar(parent)
-  parent.each(fn() -> Array[Session] { d.sessions.get() },fn(x : Session) -> String { x.id },fn(p : view::View,r : signals::Signal[Session]) -> Unit {
-    <s::SidebarMenuItem in={p}>
-      <s::SidebarMenuButton size={.Lg} label_by=>{ r.get().title } is_active_by=>{ r.get().id==d.session.get().id }
-        disabled_by=>{ d.waiting.get() } on_press=>{ sidebar.set_open_mobile(false); d.send(.Open(r.untracked().id)) }>
-        <ui::Col grow={1.0} basis={0.0} min_width={0.0} gap={3.0}>
-          <ui::Row align={.Middle} gap={6.0}>
-            <ui::Show when=>{ if d.session.get().id==r.get().id { d.phase.get()!="" } else { r.get().running } } at_once>
-              <lucide::Circle size={8.0} />
-            </ui::Show>
-            <ui::Text text_by=>{ r.get().title } lines={1} size={13.0} weight={500} color_by=>{ tokens::palette(p).foreground } />
-          </ui::Row>
-          <Caption words=>{ r.get().provider+" / "+r.get().model } />
-        </ui::Col>
-      </s::SidebarMenuButton>
-    </s::SidebarMenuItem>
-  },at_once=true,contents=true)
+  parent.each(
+    fn() -> Array[Session] { d.sessions.get() },
+    fn(x : Session) -> String { x.id },
+    fn(p : view::View, r : signals::Signal[Session]) -> Unit {
+      <s::SidebarMenuItem in={p}>
+        <s::SidebarMenuButton size={.Lg} label_by=>{ r.get().title } is_active_by=>{ r.get().id == d.session.get().id }
+          disabled_by=>{ d.waiting.get() }
+          on_press=>{ sidebar.set_open_mobile(false); d.send(.Open(r.untracked().id)) }>
+          <ui::Col grow={1.0} basis={0.0} min_width={0.0} gap={2.0}>
+            <ui::Row align={.Middle} gap={7.0}>
+              <ui::Show when=>{ if d.session.get().id == r.get().id { d.phase.get() != "" } else { r.get().running } } at_once>
+                <StatusDot color=>{ mar_palette_of(p).status_running } />
+              </ui::Show>
+              <ui::Text text_by=>{ r.get().title } lines={1} size={13.0} weight={500} color_by=>{ mar_palette_of(p).text_primary } />
+            </ui::Row>
+            <Caption words=>{ r.get().provider + " / " + r.get().model } />
+          </ui::Col>
+        </s::SidebarMenuButton>
+      </s::SidebarMenuItem>
+    },
+    at_once=true,
+    contents=true,
+  )
   parent
 }
 
-fn Caption(parent : view::View,words~ : () -> String) -> view::View { caption(parent,words) }
-
-fn Sidebar(parent : view::View,d~ : Desktop) -> view::View {
+fn Sidebar(parent : view::View, d~ : Desktop) -> view::View {
   let sidebar = s::use_sidebar(parent)
   <s::Sidebar in={parent}>
     <s::SidebarHeader>
-      <ui::Col pad={6.0} gap={16.0}>
-        <s::Button full label="New session" variant={.Outline} disabled_by=>{ d.waiting.get() } on_press=>{ sidebar.set_open_mobile(false); d.send(.Open("")) }>
-          <lucide::SquarePen ref_view={s::inline_start} /><s::Span text="New session" />
-        </s::Button>
-        <ui::Row gap={6.0} align={.Middle}>
-          <lucide::FolderOpen size={15.0} />
+      <ui::Col pad_x={6.0} pad_y={6.0} gap={10.0}>
+        <ui::Row align={.Middle} gap={6.0} fills_across>
+          <ui::Text text="mar" size={15.0} weight={600} color_by=>{ mar_palette_of(parent).text_primary } />
+          <ui::Spacer />
+          <s::Button size={.Sm} variant={.Ghost} label="New session" disabled_by=>{ d.waiting.get() }
+            on_press=>{ sidebar.set_open_mobile(false); d.send(.Open("")) }>
+            <lucide::SquarePen ref_view={s::inline_start} />
+            <s::Span text="New session" />
+          </s::Button>
+        </ui::Row>
+        <ui::Row gap={6.0} align={.Middle} pad_x={4.0}>
+          <lucide::FolderOpen size={13.0} />
           <Caption words=>{ d.session.get().cwd } />
         </ui::Row>
       </ui::Col>
@@ -69,89 +95,165 @@ fn Sidebar(parent : view::View,d~ : Desktop) -> view::View {
   </s::Sidebar>
 }
 
-fn model_id(name : String,model : String) -> String { name+"/"+model }
+fn model_id(name : String, model : String) -> String {
+  name + "/" + model
+}
 
-fn model_label(models : Array[(String,String,String)],name : String,model : String) -> String {
-  for m in models { if m.0!=name && m.1==model { return name+" / "+model } }
+fn model_label(models : Array[(String, String, String)], name : String, model : String) -> String {
+  for m in models {
+    if m.0 != name && m.1 == model {
+      return name + " / " + model
+    }
+  }
   model
 }
 
-fn Options(parent : view::View,d~ : Desktop) -> view::View {
-  parent.each_of(fn() -> Array[(String,String,String)] { d.providers.get() },fn(p : view::View,m : (String,String,String)) -> Unit {
-    if m.1!="" { <s::SelectItem in={p} value={model_id(m.0,m.1)} text_by=>{ model_label(d.providers.get(),m.0,m.1) } /> }
-  },at_once=true,contents=true)
+fn Options(parent : view::View, d~ : Desktop) -> view::View {
+  parent.each_of(
+    fn() -> Array[(String, String, String)] { d.providers.get() },
+    fn(p : view::View, m : (String, String, String)) -> Unit {
+      if m.1 != "" {
+        <s::SelectItem in={p} value={model_id(m.0, m.1)} text_by=>{ model_label(d.providers.get(), m.0, m.1) } />
+      }
+    },
+    at_once=true,
+    contents=true,
+  )
   parent
 }
 
-fn Header(parent : view::View,d~ : Desktop) -> view::View {
-  let disabled = fn() -> Bool { d.waiting.get() || d.session.get().id=="" || d.pending.get().length()>0 }
-  <ui::Row in={parent} fills_across pad_x={18.0} pad_y={14.0} gap={10.0} align={.Middle} rigid wrap line_gap={8.0}>
+fn Header(parent : view::View, d~ : Desktop) -> view::View {
+  let has_pending = fn() -> Bool { d.pending.get().length() > 0 }
+  let active = fn() -> Bool { d.phase.get() != "" || has_pending() }
+  <ui::Row in={parent} fills_across pad_x={20.0} pad_y={12.0} gap={10.0} align={.Middle} rigid>
     <s::SidebarTrigger />
-    <ui::Col grow={1.0} basis={144.0} min_width={0.0} gap={3.0}>
-      <ui::Text text_by=>{ d.session.get().title } weight={500} lines={1} color_by=>{ tokens::palette(parent).foreground } />
+    <ui::Col grow={1.0} basis={0.0} min_width={0.0} gap={2.0}>
+      <ui::Text text_by=>{ d.session.get().title } size={14.0} weight={500} lines={1} color_by=>{ mar_palette_of(parent).text_primary } />
       <Caption words=>{ d.session.get().cwd } />
     </ui::Col>
-    <s::Select label="Model" disabled_by={disabled}
-      value_by=>{ model_id(d.session.get().provider,d.session.get().model) }
-      on_value_change={fn(id : String) -> Unit {
-        for m in d.providers.untracked() { if model_id(m.0,m.1)==id { d.send(.Choose(m.0,m.1)) } }
-      }}>
-      <s::SelectTrigger size={.Sm} width={164.0}><s::SelectValue placeholder_by=>{ d.session.get().model } /></s::SelectTrigger>
-      <s::SelectContent><Options d={d} /></s::SelectContent>
-    </s::Select>
-    <s::Select label="Approval policy" disabled_by={disabled} value_by=>{ d.policy.get() } on_value_change={fn(p : String) -> Unit { d.send(.Policy(p)) }}>
-      <s::SelectTrigger size={.Sm} width={116.0}><s::SelectValue placeholder="Policy" /></s::SelectTrigger>
-      <s::SelectContent>
-        <s::SelectItem value="ask" text="Ask" />
-        <s::SelectItem value="auto" text="Auto" />
-        <s::SelectItem value="read_only" text="Read only" />
-      </s::SelectContent>
-    </s::Select>
-    <s::Button variant={.Outline} size={.Sm} label="Compact" disabled_by=>{ disabled() || d.phase.get()!="" } on_press=>{ d.send(.Compact) } />
+    <ui::Show when={active} at_once>
+      <ui::Row align={.Middle} gap={6.0} pad_x={10.0} pad_y={4.0} rigid
+        ref_view={fn(v : view::View) -> Unit {
+          v.radius(999.0).ground(fn() -> Int64 {
+            let p = mar_palette_of(v)
+            if has_pending() { p.status_pending_bg } else { p.status_running_bg }
+          })
+          ()
+        }}>
+        <StatusDot color=>{
+          let p = mar_palette_of(parent)
+          if has_pending() { p.status_pending } else { p.status_running }
+        } />
+        <ui::Text size={12.0} weight={500} lines={1}
+          text_by=>{ if has_pending() { "Awaiting approval" } else { d.phase.get() } }
+          color_by=>{
+            let p = mar_palette_of(parent)
+            if has_pending() { p.status_pending } else { p.status_running }
+          } />
+      </ui::Row>
+    </ui::Show>
   </ui::Row>
 }
 
-fn Composer(parent : view::View,d~ : Desktop) -> view::View {
-  let busy = fn() -> Bool { d.phase.get()!="" }
+fn Composer(parent : view::View, d~ : Desktop) -> view::View {
+  let busy = fn() -> Bool { d.phase.get() != "" }
+  let has_pending = fn() -> Bool { d.pending.get().length() > 0 }
+  let control_disabled = fn() -> Bool { d.waiting.get() || d.session.get().id == "" || has_pending() }
   let submit = fn(value : String) -> Unit {
-    if value.trim()!="" && d.session.untracked().id!="" { d.send(.Submit(value.trim())) }
+    if value.trim() != "" && d.session.untracked().id != "" {
+      d.send(.Submit(value.trim()))
+    }
   }
-  <ui::Col in={parent} fills_across pad_x={24.0} pad_y={16.0} gap={10.0} rigid>
-    <ui::Show when=>{ d.error.get()!="" } at_once>
-      <ui::Text text_by=>{ d.error.get() } color_by=>{ tokens::palette(parent).destructive } wrap />
-    </ui::Show>
-    <s::Textarea field={d.field} label="Message" on_submit={submit} placeholder_by=>{ if busy() { "Add instructions for this turn…" } else { "Message…" } } />
-    <ui::Row align={.Middle} gap={8.0} fills_across>
-      <ui::Show when={busy} at_once>
-        <s::Marker status>
-          <s::MarkerIcon><s::Spinner /></s::MarkerIcon>
-          <s::MarkerContent text_by=>{ if d.pending.get().length()>0 { "Awaiting approval" } else { d.phase.get() } } />
-        </s::Marker>
+  <ui::Row in={parent} fills_across rigid
+    ref_view={fn(v : view::View) -> Unit {
+      v.lies_along(view::Lies::Middle).padding((24.0, 6.0, 24.0, 16.0))
+      ()
+    }}>
+    <ui::Col grow={1.0} basis={0.0} min_width={0.0} max_width={780.0} gap={8.0}>
+      <ui::Show when=>{ d.error.get() != "" } at_once>
+        <ui::Text text_by=>{ d.error.get() } size={12.0} color_by=>{ mar_palette_of(parent).status_error } wrap />
       </ui::Show>
-      <ui::Spacer />
-      <ui::Show when={busy} at_once>
-        <s::Button size={.Sm} variant={.Outline} label="Stop" disabled_by=>{ d.waiting.get() } on_press=>{ d.send(.Cancel) } />
-      </ui::Show>
-      <s::Button size={.Sm} label_by=>{ if busy() { "Steer" } else { "Send" } }
-        disabled_by=>{ d.session.get().id=="" || d.waiting.get() || d.field.text().trim()=="" }
-        on_press=>{ submit(d.field.text()) } />
-    </ui::Row>
-  </ui::Col>
+      <ui::Col fills_across clip
+        ref_view={fn(v : view::View) -> Unit {
+          v.radius(18.0)
+          .ground(fn() -> Int64 { mar_palette_of(v).surface_bg })
+          .shadow(fn() -> (Double, Double, Int64) { mar_palette_of(v).surface_shadow })
+          ()
+        }}>
+        <s::InputGroup cls={[tw::Style::{ ..tw::none, radius: Some(tw::Corner::Radius(18.0)) }]}>
+          <s::InputGroupTextarea field={d.field} label="Message" min_height={48.0} on_submit={submit}
+            placeholder_by=>{ if busy() { "Add instructions for this turn…" } else { "Message…" } } />
+          <s::InputGroupAddon align={.BlockEnd} cls={[tw::px(2.0), tw::py(2.0)]}>
+            <ui::Row align={.Middle} gap={6.0} grow={1.0} basis={0.0} min_width={0.0} wrap line_gap={6.0}>
+              <s::ShadcnProvider tokens_by=>{ mar_ghost_control_tokens(parent) }>
+                <ui::Row align={.Middle} gap={4.0} wrap line_gap={4.0}>
+                  <s::Select label="Model" disabled_by={control_disabled}
+                    value_by=>{ model_id(d.session.get().provider, d.session.get().model) }
+                    on_value_change={fn(id : String) -> Unit {
+                      for m in d.providers.untracked() {
+                        if model_id(m.0, m.1) == id {
+                          d.send(.Choose(m.0, m.1))
+                        }
+                      }
+                    }}>
+                    <s::SelectTrigger size={.Sm} width={128.0}><s::SelectValue placeholder_by=>{ d.session.get().model } /></s::SelectTrigger>
+                    <s::SelectContent><Options d={d} /></s::SelectContent>
+                  </s::Select>
+                  <s::Select label="Approval policy" disabled_by={control_disabled} value_by=>{ d.policy.get() }
+                    on_value_change={fn(p : String) -> Unit { d.send(.Policy(p)) }}>
+                    <s::SelectTrigger size={.Sm} width={92.0}><s::SelectValue placeholder="Policy" /></s::SelectTrigger>
+                    <s::SelectContent>
+                      <s::SelectItem value="ask" text="Ask" />
+                      <s::SelectItem value="auto" text="Auto" />
+                      <s::SelectItem value="read_only" text="Read only" />
+                    </s::SelectContent>
+                  </s::Select>
+                </ui::Row>
+              </s::ShadcnProvider>
+              <ui::Show when=>{ !busy() } at_once>
+                <s::Button variant={.Ghost} size={.Sm} label="Compact" disabled_by={control_disabled} on_press=>{ d.send(.Compact) } />
+              </ui::Show>
+              <ui::Show when=>{ busy() && !has_pending() } at_once>
+                <ui::Row align={.Middle} gap={6.0} pad_x={8.0} pad_y={3.0} rigid
+                  ref_view={fn(v : view::View) -> Unit {
+                    v.radius(999.0).ground(fn() -> Int64 { mar_palette_of(v).bubble_bg })
+                    ()
+                  }}>
+                  <s::Spinner />
+                  <ui::Text size={12.0} weight={500} lines={1}
+                    text_by=>{ d.phase.get() }
+                    color_by=>{ mar_palette_of(parent).text_secondary } />
+                </ui::Row>
+              </ui::Show>
+              <ui::Spacer />
+              <ui::Show when={busy} at_once>
+                <s::Button size={.Sm} variant={.Ghost} label="Stop" disabled_by=>{ d.waiting.get() } on_press=>{ d.send(.Cancel) } />
+              </ui::Show>
+              <s::Button size={.Sm} label_by=>{ if busy() { "Steer" } else { "Send" } }
+                disabled_by=>{ d.session.get().id == "" || d.waiting.get() || d.field.text().trim() == "" }
+                on_press=>{ submit(d.field.text()) }
+                cls={[tw::Style::{ ..tw::none, radius: Some(tw::Corner::Radius(10.0)) }]} />
+            </ui::Row>
+          </s::InputGroupAddon>
+        </s::InputGroup>
+      </ui::Col>
+    </ui::Col>
+  </ui::Row>
 }
 
-pub fn mount(root : view::View,d : Desktop) -> Unit {
+pub fn mount(root : view::View, d : Desktop) -> Unit {
   ui::set_web_lines(true)
-  d.worker.bind_in(root,fn(ev : Update) -> Unit { d.apply(ev) })
-  s::ShadcnProvider(root,mode_by=fn() { if d.dark.get() { .Dark } else { .Light } },ground=true,children=fn(v : view::View) -> Unit {
+  d.worker.bind_in(root, fn(ev : Update) -> Unit { d.apply(ev) })
+  s::ShadcnProvider(root, tokens_by=fn() { mar_tokens(d.dark.get()) }, ground=true, children=fn(v : view::View) -> Unit {
     v.fill().clips(true)
     <Settings in={v} d={d} />
-    let _ = v.by_room(fn(host : view::View,room : view::Room) -> Unit {
+    let _ = v.by_room(fn(host : view::View, room : view::Room) -> Unit {
       host.fill().clips(true)
       let h = fn() -> Option[Double] { room.height() }
-      let tp = s::SidebarProvider(host,width=248.0,mobile_by=fn() -> Bool { ui::window_size_now().0<960.0 },children=fn(row : view::View) -> Unit {
+      let tp = s::SidebarProvider(host, width=248.0, mobile_by=fn() -> Bool { ui::window_size_now().0 < 960.0 }, children=fn(row : view::View) -> Unit {
         row.height(h).min_height(Some(0.0)).clips(true)
         <Sidebar in={row} d={d} />
-        let _ = s::SidebarInset(row,children=fn(inset : view::View) -> Unit {
+        let _ = s::SidebarInset(row, children=fn(inset : view::View) -> Unit {
           inset.height(h).min_height(Some(0.0)).clips(true)
           <Header in={inset} d={d} />
           <s::Separator in={inset} />

@@ -1,6 +1,5 @@
 import "shadcn" as s
 import "shadcn_chat" as chat
-import "shadcn_tokens" as tokens
 import "invar_markdown" as md
 import "signals"
 import "view"
@@ -8,36 +7,14 @@ import "ui"
 import "lucide"
 import "tw"
 
-fn md_theme_for(parent : view::View,dark : Bool) -> md::MdTheme {
-  let base = if dark { md::MdTheme::dark() } else { md::MdTheme::light() }
-  let pal = tokens::palette(parent)
-  md::MdTheme::{
-    ..base,
-    bg:0L,
-    text:pal.foreground,
-    muted:pal.muted_foreground,
-    subtle:pal.muted_foreground,
-    line:pal.border,
-    line_strong:pal.border,
-    surface:pal.muted,
-    code_bg:pal.card,
-    code_border:pal.border,
-    code_header_bg:pal.muted,
-    inline_code_bg:pal.muted,
-    quote_bar:pal.border,
-    table_head_bg:pal.muted,
-    table_border:pal.border,
-  }
-}
-
-fn assistant(parent : view::View,d : Desktop,row : signals::Signal[Item]) -> Unit {
+fn assistant(parent : view::View, row : signals::Signal[Item]) -> Unit {
   <chat::Message in={parent}>
     <chat::MessageContent>
       <md::MarkdownView
         text_by=>{ row.get().body }
-        theme_by=>{ md_theme_for(parent,d.dark.get()) }
+        theme_by=>{ md_theme_for(parent) }
         copy_buttons={true}
-        on_copy={fn(text : String) -> Unit { ui::clipboard_set_then(text,fn(_ : Bool) -> Unit {}) }} />
+        on_copy={fn(text : String) -> Unit { ui::clipboard_set_then(text, fn(_ : Bool) -> Unit {}) }} />
     </chat::MessageContent>
   </chat::Message>
 }
@@ -49,33 +26,78 @@ fn diff_lines(diff : String) -> String {
   let mut hunk = false
   for i in 0..<rows.length() {
     let row = rows[i]
-    if row.starts_with("diff --git ") || row.starts_with("--- ") || row.starts_with("+++ ") { hunk=false }
-    if row.starts_with("@@") { hunk=true }
+    if row.starts_with("diff --git ") || row.starts_with("--- ") || row.starts_with("+++ ") {
+      hunk = false
+    }
+    if row.starts_with("@@") {
+      hunk = true
+    }
     if !hunk || (!row.starts_with("+") && !row.starts_with("-") && !row.starts_with(" ")) {
-      rows[i]=" "+row
+      rows[i] = " " + row
     }
   }
   rows.join("\n")
 }
 
-fn tool(parent : view::View,d : Desktop,row : signals::Signal[Item]) -> Unit {
-  let diff = fn() -> Bool { row.get().output.starts_with("@@") || row.get().output.starts_with("diff --git") || row.get().output.starts_with("--- ") }
+fn tool(parent : view::View, d : Desktop, row : signals::Signal[Item]) -> Unit {
+  let diff = fn() -> Bool {
+    row.get().output.starts_with("@@") || row.get().output.starts_with("diff --git") || row.get().output.starts_with("--- ")
+  }
   <chat::Trace in={parent}>
-    <chat::TraceCollapsible open_by=>{ d.expanded.get()==row.get().id } on_open_change={fn(open : Bool) -> Unit { d.expanded.set(if open { row.untracked().id } else { "" }) }}>
+    <chat::TraceCollapsible open_by=>{ d.expanded.get() == row.get().id }
+      on_open_change={fn(open : Bool) -> Unit { d.expanded.set(if open { row.untracked().id } else { "" }) }}>
       <chat::TraceCollapsibleTrigger label_by=>{ row.get().title }>
-        <chat::TraceLine status_by=>{ if row.get().failed { .Error } else if row.get().output=="" { .Running } else { .Done } }>
+        <chat::TraceLine status_by=>{ if row.get().failed { .Error } else if row.get().output == "" { .Running } else { .Done } }>
+          <StatusDot color=>{
+            let p = mar_palette_of(parent)
+            if row.get().failed {
+              p.status_error
+            } else if row.get().output == "" {
+              p.status_pending
+            } else {
+              p.status_running
+            }
+          } />
           <chat::TraceIcon>
             <ui::Show when={diff} at_once><lucide::FileDiff /></ui::Show>
             <ui::Show when=>{ !diff() } at_once><lucide::Terminal /></ui::Show>
           </chat::TraceIcon>
           <chat::TraceTitle text_by=>{ row.get().title } />
-          <chat::TraceDescription text_by=>{ if row.get().failed { "Failed" } else if row.get().output=="" { "Pending" } else { "Completed" } } />
+          <ui::Row align={.Middle} pad_x={7.0} pad_y={2.0} rigid
+            ref_view={fn(v : view::View) -> Unit {
+              v.radius(999.0).ground(fn() -> Int64 {
+                let p = mar_palette_of(v)
+                if row.get().failed {
+                  p.status_error_bg
+                } else if row.get().output == "" {
+                  p.status_pending_bg
+                } else {
+                  p.bubble_bg
+                }
+              })
+              ()
+            }}>
+            <ui::Text size={11.0} weight={500} lines={1}
+              text_by=>{ if row.get().failed { "Failed" } else if row.get().output == "" { "Pending" } else { "Completed" } }
+              color_by=>{
+                let p = mar_palette_of(parent)
+                if row.get().failed {
+                  p.status_error
+                } else if row.get().output == "" {
+                  p.status_pending
+                } else {
+                  p.text_secondary
+                }
+              } />
+          </ui::Row>
         </chat::TraceLine>
       </chat::TraceCollapsibleTrigger>
       <chat::TraceCollapsibleContent>
         <ui::Col fills_across gap={6.0}>
-          <ui::Show when=>{ row.get().body!="" } at_once><chat::TraceDescription text_by=>{ row.get().body } /></ui::Show>
-          <ui::Show when=>{ row.get().output!="" } at_once>
+          <ui::Show when=>{ row.get().body != "" } at_once>
+            <chat::TraceDescription text_by=>{ row.get().body } cls={[tw::font_mono]} />
+          </ui::Show>
+          <ui::Show when=>{ row.get().output != "" } at_once>
             <chat::CodeBlock size={.Sm}>
               <ui::Show when={diff} at_once><chat::CodeBlockContent diff wrap text_by=>{ diff_lines(row.get().output) } /></ui::Show>
               <ui::Show when=>{ !diff() } at_once><chat::CodeBlockContent wrap text_by=>{ row.get().output } /></ui::Show>
@@ -87,61 +109,118 @@ fn tool(parent : view::View,d : Desktop,row : signals::Signal[Item]) -> Unit {
   </chat::Trace>
 }
 
-fn approval(parent : view::View,d : Desktop,a : Item) -> Unit {
+fn approval(parent : view::View, d : Desktop, a : Item) -> Unit {
   let blocked = fn() -> Bool { d.waiting.get() }
-  <s::Card in={parent} size={.Sm}>
-    <s::CardHeader>
-      <s::CardTitle text="Tool Approval Required" />
-    </s::CardHeader>
-    <s::CardContent>
+  <ui::Col in={parent} fills_across clip
+    ref_view={fn(v : view::View) -> Unit {
+      v.radius(14.0)
+      .ground(fn() -> Int64 { mar_palette_of(v).surface_bg })
+      .edge(fn() -> (Double, Int64) { (1.0, mar_palette_of(v).surface_border) })
+      .shadow(fn() -> (Double, Double, Int64) { mar_palette_of(v).surface_shadow })
+      ()
+    }}>
+    <ui::Col fills_across pad_x={16.0} pad_y={14.0} gap={10.0}>
+      <ui::Row align={.Middle} gap={8.0} fills_across>
+        <StatusDot color=>{ mar_palette_of(parent).status_pending } />
+        <ui::Text text="Tool Approval Required" size={14.0} weight={500} lines={1}
+          color_by=>{ mar_palette_of(parent).text_primary } />
+        <ui::Spacer />
+        <ui::Row align={.Middle} pad_x={8.0} pad_y={2.0} rigid
+          ref_view={fn(v : view::View) -> Unit {
+            v.radius(999.0).ground(fn() -> Int64 { mar_palette_of(v).status_pending_bg })
+            ()
+          }}>
+          <ui::Text text={a.title} size={11.0} weight={500} lines={1}
+            color_by=>{ mar_palette_of(parent).status_pending } />
+        </ui::Row>
+      </ui::Row>
       <chat::CodeBlock size={.Sm}>
-        <chat::CodeBlockHeader><chat::CodeBlockTitle text={a.title} /></chat::CodeBlockHeader>
         <chat::CodeBlockContent text={a.body} wrap language="json" />
       </chat::CodeBlock>
-    </s::CardContent>
-    <s::CardFooter>
-      <ui::Row gap={8.0} fills_across ref_view={fn(v : view::View) -> Unit { v.wraps(Some(6.0),reverse=true); () }}>
-        <s::Button label="Allow once" size={.Sm} disabled_by={blocked} on_press=>{ d.send(.Approve(a.id,"allow_once")) } />
-        <s::Button label="Allow for session" size={.Sm} variant={.Outline} disabled_by={blocked} on_press=>{ d.send(.Approve(a.id,"allow_session")) } />
-        <s::Button label="Deny" size={.Sm} variant={.Outline} disabled_by={blocked} on_press=>{ d.send(.Approve(a.id,"deny")) } />
-        <s::Button label="Cancel turn" size={.Sm} variant={.Ghost} disabled_by={blocked} on_press=>{ d.send(.Cancel) } />
+    </ui::Col>
+    <ui::Col fills_across height={1.0}
+      ref_view={fn(v : view::View) -> Unit {
+        v.ground(fn() -> Int64 { mar_palette_of(v).surface_border })
+        ()
+      }} />
+    <ui::Col fills_across pad_x={16.0} pad_y={10.0}
+      ref_view={fn(v : view::View) -> Unit {
+        v.ground(fn() -> Int64 { mar_palette_of(v).tray_bg })
+        ()
+      }}>
+      <ui::Row gap={8.0} fills_across ref_view={fn(v : view::View) -> Unit { v.wraps(Some(6.0), reverse=true); () }}>
+        <s::Button label="Allow once" size={.Sm} disabled_by={blocked}
+          on_press=>{ d.send(.Approve(a.id, "allow_once")) }
+          cls={[tw::rounded_lg]} />
+        <s::Button label="Allow for session" size={.Sm} variant={.Outline} disabled_by={blocked}
+          on_press=>{ d.send(.Approve(a.id, "allow_session")) }
+          cls={[tw::rounded_lg]} />
+        <s::Button label="Deny" size={.Sm} variant={.Outline} disabled_by={blocked}
+          on_press=>{ d.send(.Approve(a.id, "deny")) }
+          cls={[tw::rounded_lg]} />
+        <s::Button label="Cancel turn" size={.Sm} variant={.Ghost} disabled_by={blocked}
+          on_press=>{ d.send(.Cancel) }
+          cls={[tw::rounded_lg]} />
       </ui::Row>
-    </s::CardFooter>
-  </s::Card>
+    </ui::Col>
+  </ui::Col>
 }
 
-fn render_row(parent : view::View,d : Desktop,id : String) -> Unit {
+fn render_row_inner(col : view::View, d : Desktop, id : String) -> Unit {
   if id.starts_with("approval/") {
-    for a in d.pending.untracked() { if id=="approval/"+a.id { approval(parent,d,a); return } }
+    for a in d.pending.untracked() {
+      if id == "approval/" + a.id {
+        approval(col, d, a)
+        return
+      }
+    }
     return
   }
   if d.rows.get(id) is Some(row) {
     match row.untracked().kind {
       "user" => {
-        <chat::Message in={parent} align={.End}>
+        <chat::Message in={col} align={.End}>
           <chat::MessageContent>
-            <chat::Bubble variant={.Muted} align={.End}><chat::BubbleContent text_by=>{ row.get().body } /></chat::Bubble>
+            <chat::Bubble variant={.Muted} align={.End}>
+              <chat::BubbleContent text_by=>{ row.get().body } />
+            </chat::Bubble>
           </chat::MessageContent>
         </chat::Message>
         ()
       }
-      "assistant" => assistant(parent,d,row)
-      "tool" => tool(parent,d,row)
+      "assistant" => assistant(col, row)
+      "tool" => tool(col, d, row)
       _ => {
-        <chat::Marker in={parent} variant={.Separator}><chat::MarkerContent text_by=>{ row.get().body } /></chat::Marker>
+        <chat::Marker in={col} variant={.Separator}><chat::MarkerContent text_by=>{ row.get().body } /></chat::Marker>
         ()
       }
     }
   }
 }
 
-fn Conversation(parent : view::View,d~ : Desktop) -> view::View {
+fn render_row(parent : view::View, d : Desktop, id : String) -> Unit {
+  let _ = parent.box(fn(outer : view::View) -> Unit {
+    outer.row(true).fills_across(true).lies_along(view::Lies::Middle)
+    let _ = outer.box(fn(col : view::View) -> Unit {
+      col.grow(1.0).basis(Some(0.0)).min_width(Some(0.0)).max_width(Some(780.0))
+      render_row_inner(col, d, id)
+    })
+  })
+}
+
+fn Conversation(parent : view::View, d~ : Desktop) -> view::View {
   <chat::MessageScrollerProvider in={parent} auto_scroll>
     <chat::MessageScroller>
       <chat::MessageScrollerViewport>
-        <chat::MessageScrollerContent cls={[tw::px(6.0),tw::py(4.0)]}
-          messages_by=>{ let ids = d.ids.get().copy(); for a in d.pending.get() { ids.push("approval/"+a.id) }; ids }
-          row={fn(p : view::View,id : String) -> Unit { render_row(p,d,id) }} />
+        <chat::MessageScrollerContent cls={[tw::px(6.0), tw::py(4.0)]}
+          messages_by=>{
+            let ids = d.ids.get().copy()
+            for a in d.pending.get() {
+              ids.push("approval/" + a.id)
+            }
+            ids
+          }
+          row={fn(p : view::View, id : String) -> Unit { render_row(p, d, id) }} />
       </chat::MessageScrollerViewport>
       <chat::MessageScrollerButton />
     </chat::MessageScroller>

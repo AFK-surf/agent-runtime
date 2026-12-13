@@ -38,7 +38,7 @@ test "live Markdown joins deltas and hands off to durable history once" {
   require(s.log.stream.body=="**bold**","stream")
   let screen = cellbuf::ScreenBuf::new(80,24)
   s.draw(screen)
-  require(screen.cell(1,19).glyph=="b" && (screen.cell(1,19).style.attrs & 1)!=0,"styled live text")
+  require(screen.cell(1,17).glyph=="b" && (screen.cell(1,17).style.attrs & 1)!=0,"styled live text")
   let row = c::obj([("type",c::str("StepCompleted")),("step_id",c::str("step")),("purpose",c::str("Conversation")),("assistant_text",c::str("**bold**"))])
   s.receive(Notice::History(c::encode(row)),[])
   require(s.log.entries.length()==1 && s.log.stream_id=="","deduplicated")
@@ -139,7 +139,7 @@ test "terminal commands retain the IME cursor and disconnect without cancel" {
   let s = state()
   paste(s,"界")
   let resize = s.update(app::Event::Resize(40,12))
-  require(resize[0] is app::Cmd::SetCursor(Some((3,8))),"wide glyph cursor")
+  require(resize[0] is app::Cmd::SetCursor(Some((7,8))),"wide glyph cursor")
   let mouse = s.update(app::Event::Key('m'.to_int(),input::MOD_ALT,input::KIND_PRESS))
   require(mouse[0] is app::Cmd::SetMouse(false),"toggle mouse")
   let pause = s.update(app::Event::Key('z'.to_int(),input::MOD_ALT,input::KIND_PRESS))
@@ -262,4 +262,54 @@ test "failed shell commands retain exit code and final output" {
     shell.finish(c::obj([("data",data)]))
     require(shell.result==reason+"\nexit 143\npartial","failed shell summary")
   }
+}
+
+fn screen_row_text(screen : cellbuf::ScreenBuf,y : Int) -> String {
+  let sb = StringBuilder::new()
+  for x in 0..<screen.cols { sb.write_string(screen.cell(x,y).glyph) }
+  sb.to_string()
+}
+
+test "header and footer omit mid-dot separators and show composer prompt" {
+  let s = state()
+  s.receive(Notice::Policy("read_only"),[])
+  let screen = cellbuf::ScreenBuf::new(80,24)
+  s.draw(screen)
+  let top = screen_row_text(screen,0)
+  let bottom = screen_row_text(screen,23)
+  let prompt_row = screen_row_text(screen,20)
+  require(!top.contains("·") && top.contains("mar") && top.contains("alpha") && top.contains("read_only"),"clean layered header")
+  require(!bottom.contains("·") && bottom.contains("Enter") && bottom.contains("Ctrl+C"),"clean footer")
+  require(prompt_row.contains("›") && prompt_row.contains("Ask mar anything"),"rounded composer prompt and placeholder")
+}
+
+test "code blocks produce highlight tokens for syntax highlighting" {
+  let tree = markdown_tree("```pion\nfn main() -> Int { 42 }\n```")
+  let raw = c::encode(tree)
+  require(raw.contains("\"hl\"") && raw.contains("\"keyword\"") && raw.contains("\"ink\""),"highlight tokens emitted")
+}
+
+test "file edit zero bytes omits noise and keeps nonzero bytes" {
+  let args = c::obj([("path",c::str("a.txt")),("old",c::str("a")),("new",c::str("b"))])
+  let empty = tool_entry(c::obj([("tool",c::str("file.edit")),("arguments",args)]))
+  empty.finish(c::obj([("outcome",c::str("Succeeded")),("data",c::obj())]))
+  require(empty.result=="" && !empty.result.contains("0 bytes"),"omit zero bytes noise")
+  let sized = tool_entry(c::obj([("tool",c::str("file.edit")),("arguments",args)]))
+  sized.finish(c::obj([("outcome",c::str("Succeeded")),("data",c::obj([("bytes",c::num(12L))]))]))
+  require(sized.result=="12 bytes","keep nonzero byte count")
+}
+
+test "docked approval bar preserves conversation transcript above it" {
+  let s = state()
+  let row = c::obj([("type",c::str("StepCompleted")),("step_id",c::str("s1")),("purpose",c::str("Conversation")),("assistant_text",c::str("Visible context line"))])
+  s.receive(Notice::History(c::encode(row)),[])
+  notify(s,c::obj([("event",c::str("approval_required")),("approval_id",c::str("req1")),("tool",c::str("shell.run")),("arguments_summary",c::str("npm test"))]))
+  let screen = cellbuf::ScreenBuf::new(80,24)
+  s.draw(screen)
+  let mut above = ""
+  for y in 1..<13 { above+=screen_row_text(screen,y)+"\n" }
+  let mut bar = ""
+  for y in 13..<19 { bar+=screen_row_text(screen,y)+"\n" }
+  require(above.contains("Visible context line"),"transcript remains visible above approval bar")
+  require(bar.contains("Approval required") && bar.contains("shell.run") && bar.contains("[y]"),"docked approval bar rendered")
 }

@@ -7,9 +7,15 @@ import "rand"
 
 let MCP_VERSION : String = "2025-11-25"
 
+fn negotiated_version(hello : json::Json) -> Result[String,String] {
+  let version = c::text(hello,"protocolVersion")
+  if !c::includes([MCP_VERSION,"2025-06-18","2025-03-26","2024-11-05"],version) { return Err("incompatible MCP version") }
+  Ok(version)
+}
+
 pub struct Health {
   pub mut disconnected : Bool
-  pub mut renewed : Option[String]
+  pub mut renewed : Option[(String,String)]
 }
 
 pub fn health() -> Health { Health::{disconnected:false,renewed:None} }
@@ -33,7 +39,7 @@ fn mcp_rpc(w : World,server : json::Json,method : String,params : json::Json,sto
   let path = if sock=="" { uri.path() } else { c::text(server,"path",uri.path()) }
   if !standalone && path!="/mcp" && path!="/mcp/core" && !path.starts_with("/mcp/x/") { return Err("invalid MCP path") }
   let address = if sock!="" { "http://localhost"+path } else { endpoint }
-  let mut headers = c::obj([("Accept",c::str("application/json, text/event-stream")),("MCP-Protocol-Version",c::str(MCP_VERSION))])
+  let mut headers = c::obj([("Accept",c::str("application/json, text/event-stream")),("MCP-Protocol-Version",c::str(c::text(server,"protocolVersion",MCP_VERSION)))])
   if token!="" { headers=c::put(headers,"Authorization",c::str("Bearer "+token)) }
   if c::text(server,"session_id")!="" { headers=c::put(headers,"Mcp-Session-Id",c::field(server,"session_id")) }
   let notify = method=="notifications/initialized"
@@ -70,9 +76,9 @@ fn init_params() -> json::Json {
 
 fn initialize(w : World,server : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
   let params = init_params()
-  let (result,initialized) = mcp_rpc(w,server,"initialize",params,stop)?
-  if c::text(result,"protocolVersion")!=MCP_VERSION { return Err("incompatible MCP version") }
-  let (_,active) = mcp_rpc(w,initialized,"notifications/initialized",c::obj(),stop)?
+  let (result,initialized) = mcp_rpc(w,c::remove_keys(server,["session_id","protocolVersion"]),"initialize",params,stop)?
+  let negotiated = c::put(initialized,"protocolVersion",c::str(negotiated_version(result)?))
+  let (_,active) = mcp_rpc(w,negotiated,"notifications/initialized",c::obj(),stop)?
   Ok(active)
 }
 
@@ -82,10 +88,10 @@ fn session_rpc(w : World,server : json::Json,method : String,params : json::Json
   let first = mcp_rpc(w,server,method,params,stop,health)
   if !(first is Err("MCP HTTP 404")) || c::text(server,"session_id")=="" || stop.cancelled() { return first }
   health.disconnected=true
-  let fresh = initialize(w,c::remove_keys(server,["session_id"]),stop)?
+  let fresh = initialize(w,server,stop)?
   let (value,next) = mcp_rpc(w,fresh,method,params,stop,health)?
   health.disconnected=false
-  health.renewed=Some(c::text(next,"session_id"))
+  health.renewed=Some((c::text(next,"session_id"),c::text(next,"protocolVersion")))
   Ok((value,next))
 }
 
@@ -94,7 +100,7 @@ pub fn discover(w : World,server : json::Json,stop : m::Cancellation) -> Result[
     let result = stdio_rpc(w,server,"tools/list",c::obj(),stop)?
     return Ok((server,c::items(result,"tools")))
   }
-  let mut active = initialize(w,c::remove_keys(server,["session_id"]),stop)?
+  let mut active = initialize(w,server,stop)?
   let all : Array[json::Json] = []
   let seen : Array[String] = []
   let mut cursor = ""

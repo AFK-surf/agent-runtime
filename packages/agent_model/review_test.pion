@@ -8,10 +8,10 @@ test "review_anthropic_cache" {
   let assistant = c::obj([("role",c::str("assistant")),("provider_context",c::arr([t]))])
   let body = wire(execution("anthropic_messages"),[sys,sys,user,assistant],"Conversation",false)
   let m = c::items(body,"messages")
-  debug_assert(c::field(c::items(m[0],"content")[0],"cache_control").eq(c::obj([("type",c::str("ephemeral"))])),"conversation cache")
-  debug_assert(c::items(m[1],"content")[0].eq(t),"no thinking breakpoint")
-  debug_assert(c::items(body,"system")[0].get("cache_control").is_none() && c::items(body,"system")[1].get("cache_control").is_some(),"last system only")
-  debug_assert(c::items(body,"tools")[0].get("cache_control").is_some() && c::encode(body).split("cache_control").length()==4,"three markers")
+  require(c::field(c::items(m[0],"content")[0],"cache_control").eq(c::obj([("type",c::str("ephemeral"))])),"conversation cache")
+  require(c::items(m[1],"content")[0].eq(t),"no thinking breakpoint")
+  require(c::items(body,"system")[0].get("cache_control").is_none() && c::items(body,"system")[1].get("cache_control").is_some(),"last system only")
+  require(c::items(body,"tools")[0].get("cache_control").is_some() && c::encode(body).split("cache_control").length()==4,"three markers")
 }
 
 test "review_handoff_stable_schema" {
@@ -19,7 +19,7 @@ test "review_handoff_stable_schema" {
     let e = execution(protocol)
     let main = c::field(wire(e,[],"Conversation",false),"tools")
     let handoff = c::field(wire(e,[],"Handoff",false),"tools")
-    debug_assert(c::encode(main)==c::encode(handoff) && !c::encode(main).contains("handoff"),protocol)
+    require(c::encode(main)==c::encode(handoff) && !c::encode(main).contains("handoff"),protocol)
   }
 }
 
@@ -27,7 +27,7 @@ test "review_meter_cross_protocol" {
   let u = c::obj([("prompt_tokens",c::num(100L)),("cache_read_input_tokens",c::num(20L)),("cache_creation_input_tokens",c::num(10L)),
     ("prompt_tokens_details",c::obj([("cached_tokens",c::num(20L))]))])
   let billed = meter(u,execution("openai_chat_completions"),c::obj(),2L)
-  debug_assert(c::count(billed,"input_tokens")==100L && c::count(billed,"cached_input_tokens")==20L,"input includes cache")
+  require(c::count(billed,"input_tokens")==100L && c::count(billed,"cached_input_tokens")==20L,"input includes cache")
 }
 
 test "review_classification" {
@@ -35,20 +35,20 @@ test "review_classification" {
     ("invalid_api_key","auth"),("string_above_max_length","context")] {
     let (code,reason) = pair
     let e = failure(200,code,"","provider",json::Json::Null)
-    debug_assert(c::text(e,"failure_reason")==reason && c::enabled(e,"retryable")==c::includes(["rate_limit","overloaded"],reason),code)
+    require(c::text(e,"failure_reason")==reason && c::enabled(e,"retryable")==c::includes(["rate_limit","overloaded"],reason),code)
   }
   for code in ["denied","refused","blocked"] {
-    debug_assert(c::text(failure(403,code,"","",json::Json::Null),"failure_reason")==code,code)
+    require(c::text(failure(403,code,"","",json::Json::Null),"failure_reason")==code,code)
   }
   let quota = failure(402,"","","",json::Json::Null)
-  debug_assert(c::text(quota,"failure_reason")=="rate_limit" && !c::enabled(quota,"retryable"),"no quota")
+  require(c::text(quota,"failure_reason")=="rate_limit" && !c::enabled(quota,"retryable"),"no quota")
 }
 
 test "review_chat_limits" {
   let e = c::put(execution("openai_chat_completions"),"capabilities",c::obj([("use_max_completion_tokens",c::flag(true))]))
   let thinking = c::obj([("mode",c::str("effort")),("value",c::str("high"))])
   let b = wire(c::put(e,"thinking",thinking),[],"Conversation",false)
-  debug_assert(c::count(b,"max_completion_tokens")==1024L && b.get("max_tokens").is_none() && c::text(b,"reasoning_effort")=="high","explicit chat options")
+  require(c::count(b,"max_completion_tokens")==1024L && b.get("max_tokens").is_none() && c::text(b,"reasoning_effort")=="high","explicit chat options")
 }
 
 test "boundary_error_redaction" {
@@ -58,7 +58,7 @@ test "boundary_error_redaction" {
   msg.write_string("busy\nprivate-path test-token private-route ")
   for i in 0..220 { msg.write_string("繁忙") }
   let safe = safe_detail(msg.to_string(),headers,c::obj([("auth",auth)]))
-  debug_assert(safe.starts_with("busy [redacted] [redacted] [redacted]") && safe.length()<=512 &&
+  require(safe.starts_with("busy [redacted] [redacted] [redacted]") && safe.length()<=512 &&
     (safe.ends_with("忙") || safe.ends_with("繁")),"bounded provider message")
 }
 
@@ -66,32 +66,32 @@ test "hardening_rate_limit_not_overflow" {
   let msg = "Rate limit reached: too many tokens per minute"
   for code in ["rate_limit_error","context_length_exceeded",""] {
     let err = failure(429,code,"",msg,json::Json::Null)
-    debug_assert(c::text(err,"failure_reason")=="rate_limit" && c::enabled(err,"retryable"),"429 must back off")
+    require(c::text(err,"failure_reason")=="rate_limit" && c::enabled(err,"retryable"),"429 must back off")
   }
   for code in ["insufficient_quota","quota_exceeded"] {
     for err in [failure(429,code,"",msg,json::Json::Null),failure(429,"","","",json::Json::Null,code),
       failure(402,code,"",msg,json::Json::Null)] {
-      debug_assert(c::text(err,"failure_reason")=="rate_limit" && !c::enabled(err,"retryable"),"quota exhaustion requires switching account")
+      require(c::text(err,"failure_reason")=="rate_limit" && !c::enabled(err,"retryable"),"quota exhaustion requires switching account")
     }
   }
   for status in [200,400,413] {
-    debug_assert(c::text(failure(status,"invalid_request_error","",msg,json::Json::Null),"failure_reason")=="context","prompt overflow")
+    require(c::text(failure(status,"invalid_request_error","",msg,json::Json::Null),"failure_reason")=="context","prompt overflow")
   }
   for status in [401,402,403,500] {
-    debug_assert(c::text(failure(status,"","",msg,json::Json::Null),"failure_reason")!="context","unrelated HTTP status")
+    require(c::text(failure(status,"","",msg,json::Json::Null),"failure_reason")!="context","unrelated HTTP status")
   }
 }
 
 test "hardening_sensitive_headers_only" {
   for name in ["Password","X-Credential","Auth","PAT","pat_name","PAT-name","github_pat","X-PAT"] {
-    debug_assert(sensitive_header(name),name)
+    require(sensitive_header(name),name)
   }
-  for name in ["path","pattern","compat","X-Path","X-Pattern"] { debug_assert(!sensitive_header(name),name) }
+  for name in ["path","pattern","compat","X-Path","X-Pattern"] { require(!sensitive_header(name),name) }
   let headers = c::obj([("anthropic-version",c::str("2023-06-01")),("X-Route",c::str("west")),
     ("PROXY-AUTHORIZATION",c::str("Bearer hidden-a")),("X-SecRet",c::str("hidden-b")),
     ("X-App-Token",c::str("hidden-c")),("Cookie",c::str("hidden-d")),("api-key",c::str("hidden-e")),
     ("X-My-Auth",c::str("hidden-f")),("X-Api-Key",c::str("hidden-g"))])
   let auth = c::obj([("path",c::str("hidden-path")),("value",c::str("hidden-value"))])
   let safe = safe_detail("west 2023-06-01 hidden-a hidden-b hidden-c hidden-d hidden-e hidden-f hidden-g hidden-path hidden-value",headers,c::obj([("auth",auth)]))
-  debug_assert(safe.starts_with("west 2023-06-01 ") && !safe.contains("hidden-"),"only authentication data is sensitive")
+  require(safe.starts_with("west 2023-06-01 ") && !safe.contains("hidden-"),"only authentication data is sensitive")
 }

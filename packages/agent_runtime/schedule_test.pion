@@ -1,32 +1,36 @@
 import "agent_core" as c
 import "json"
 
+fn require(ok : Bool,msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
 test "schedule_priority_and_session_slots" {
   let heap = scheduler()
   let coordinator = supervisor(10)
-  debug_assert(coordinator.reserve("a").is_ok(),"reserve")
-  debug_assert(coordinator.reserve("a").is_err(),"no duplicate owner")
-  debug_assert(coordinator.reserve("b").is_ok(),"independent slot")
+  require(coordinator.reserve("a").is_ok(),"reserve")
+  require(coordinator.reserve("a").is_err(),"no duplicate owner")
+  require(coordinator.reserve("b").is_ok(),"independent slot")
   for time in [40L,20L,10L,30L,30L,100L] {
     heap.schedule(Deadline::{at:time,slot:if time==10L { "a" } else { "b" },key:"wait"})
   }
-  debug_assert(heap.pop_due(9L).is_none(),"never early")
-  debug_assert(heap.pop_due(10L) is Some(first) && first.slot=="a","across slots")
+  require(heap.pop_due(9L).is_none(),"never early")
+  require(heap.pop_due(10L) is Some(first) && first.slot=="a","across slots")
   for time in [20L,30L,30L,40L,100L] {
-    debug_assert(heap.pop_due(200L) is Some(timer) && timer.at==time,"time order")
+    require(heap.pop_due(200L) is Some(timer) && timer.at==time,"time order")
   }
-  debug_assert(heap.next().is_none(),"drained")
+  require(heap.next().is_none(),"drained")
   coordinator.release("a")
   coordinator.release("b")
-  debug_assert(coordinator.reserve("a").is_ok(),"reuse slot")
+  require(coordinator.reserve("a").is_ok(),"reuse slot")
   coordinator.release("a")
 }
 
 test "schedule_permission_policy" {
   let params = c::obj([("host_isolated",c::flag(true)),("policy",c::obj([("deny_speaks",c::flag(false)),("deny",c::arr([c::str("file.edit")]))]))])
   let opts = policy(params)
-  debug_assert(c::enabled(opts,"host_isolated") && !c::enabled(opts,"deny_speaks"),"isolated policy")
-  debug_assert(c::items(opts,"deny").length()==1,"explicit deny")
+  require(c::enabled(opts,"host_isolated") && !c::enabled(opts,"deny_speaks"),"isolated policy")
+  require(c::items(opts,"deny").length()==1,"explicit deny")
 }
 
 test "schedule_shared_clock_reschedule" (w : World) {
@@ -39,8 +43,8 @@ test "schedule_shared_clock_reschedule" (w : World) {
     let _ = q.send(Alarm::{slot:"a",at:now+30000L,mailbox:a})
     let _ = q.send(Alarm::{slot:"b",at:now+5L,mailbox:b})
     let _ = q.send(Alarm::{slot:"a",at:now+10L,mailbox:a})
-    debug_assert(b.recv_timeout(1000L) is Ok(Some(Mail::Tick(t))) && t==now+5L,"wake b")
-    debug_assert(a.recv_timeout(1000L) is Ok(Some(Mail::Tick(t))) && t==now+10L,"replace a")
+    require(b.recv_timeout(1000L) is Ok(Some(Mail::Tick(t))) && t==now+5L,"wake b")
+    require(a.recv_timeout(1000L) is Ok(Some(Mail::Tick(t))) && t==now+10L,"replace a")
     q.close()
   })
   owner.release("a")

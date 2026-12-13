@@ -24,7 +24,7 @@ fn launch(r : Runner,inv : json::Json) -> Unit {
 }
 
 fn binding(r : Runner,name : String) -> String {
-  let server = c::remove_keys(c::field(r.registry.servers,name),["session_id"])
+  let server = c::remove_keys(c::field(r.registry.servers,name),["session_id","protocolVersion"])
   c::hash(c::arr([server,c::field(r.registry.definitions,name)]))
 }
 

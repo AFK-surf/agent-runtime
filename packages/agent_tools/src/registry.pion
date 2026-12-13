@@ -114,10 +114,11 @@ pub fn retained(old : ToolRegistry,policy : json::Json,servers : Array[json::Jso
   for key in c::keys(old.servers) {
     if !allowed(policy,key) { continue }
     let prior = c::field(old.servers,key)
-    let binding = c::remove_keys(prior,["token","session_id","remote_name"])
+    let binding = c::remove_keys(prior,["token","session_id","protocolVersion","remote_name"])
     for server in servers {
-      if !binding.eq(c::remove_keys(server,["token"])) { continue }
+      if !binding.eq(c::remove_keys(server,["token","session_id","protocolVersion"])) { continue }
       let mut live = c::put(server,"remote_name",c::field(prior,"remote_name"))
+      if prior.get("protocolVersion").is_some() { live=c::put(live,"protocolVersion",c::field(prior,"protocolVersion")) }
       if c::text(server,"token")==c::text(prior,"token") && prior.get("session_id").is_some() {
         live=c::put(live,"session_id",c::field(prior,"session_id"))
       }

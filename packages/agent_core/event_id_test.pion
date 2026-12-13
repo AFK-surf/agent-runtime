@@ -1,11 +1,11 @@
 test "event_id_vectors" {
   let id = "00000000000000000000000000"
-  debug_assert(event_id(id,1L).unwrap_or("") == "0000000000000149","one")
-  debug_assert(event_id(id,123456789L).unwrap_or("") == "0000012345678953","middle")
-  debug_assert(sequence(id,"9999999999999926").unwrap_or(0L) == 99999999999999L,"max")
-  debug_assert(sequence(id,"1").is_err(),"short")
-  debug_assert(sequence(id,"0000000000000159").is_err(),"Verhoeff")
-  debug_assert(sequence(id,"0000000000000148").is_err(),"SHA")
-  debug_assert(event_id(id,0L).is_err(),"zero")
-  debug_assert(event_id(id,100000000000000L).is_err(),"overflow")
+  require(event_id(id,1L).unwrap_or("") == "0000000000000149","one")
+  require(event_id(id,123456789L).unwrap_or("") == "0000012345678953","middle")
+  require(sequence(id,"9999999999999926").unwrap_or(0L) == 99999999999999L,"max")
+  require(sequence(id,"1").is_err(),"short")
+  require(sequence(id,"0000000000000159").is_err(),"Verhoeff")
+  require(sequence(id,"0000000000000148").is_err(),"SHA")
+  require(event_id(id,0L).is_err(),"zero")
+  require(event_id(id,100000000000000L).is_err(),"overflow")
 }

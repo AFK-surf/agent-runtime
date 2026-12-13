@@ -46,7 +46,7 @@ fn exchange_line(w : World,session : StdioSession,method : String,params : json:
 
 fn stdio_exchange(w : World,session : StdioSession,method : String,params : json::Json) -> Result[json::Json,String] {
   let hello = exchange_line(w,session,"initialize",init_params())?
-  if c::text(hello,"protocolVersion")!=MCP_VERSION { return Err("incompatible MCP version") }
+  let _ = negotiated_version(hello)?
   let _ = exchange_line(w,session,"notifications/initialized",c::obj())?
   if method=="tools/call" { return exchange_line(w,session,method,params) }
   let seen : Array[String] = []

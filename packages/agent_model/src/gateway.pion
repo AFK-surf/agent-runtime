@@ -20,7 +20,7 @@ pub struct FileSystem {
 pub fn endpoint(execution : json::Json) -> String {
   let base = c::text(execution,"base_url").trim("/")
   match c::text(execution,"protocol") {
-    "anthropic_messages" => if base.ends_with("/messages") { base } else { base+"/v1/messages" }
+    "anthropic_messages" => if base.ends_with("/messages") { base } else if base.ends_with("/v1") { base+"/messages" } else { base+"/v1/messages" }
     "openai_chat_completions" => if base.ends_with("/chat/completions") { base } else { base+"/chat/completions" }
     _ => if base.ends_with("/responses") { base } else { base+"/responses" }
   }
@@ -34,15 +34,16 @@ pub fn credentials(fs : FileSystem,execution : json::Json) -> Result[json::Json,
   if anthropic && headers.get("anthropic-version").is_none() {
     headers = c::put(headers,"anthropic-version",c::str("2023-06-01"))
   }
-  if kind=="none" { return Ok(headers) }
   let value = match kind {
+    "none" => ""
     "api_key" => c::text(auth,"value")
     "bearer" => c::text(auth,"value")
     "key_file" => fs.open_read_nofollow(c::text(auth,"path"))?.trim()
     _ => return Err("unsupported authentication kind")
   }
+  if forbidden_auth(value,headers) { return Err("unsupported authentication") }
+  if kind=="none" { return Ok(headers) }
   if value=="" || value.contains("\r") || value.contains("\n") { return Err("invalid credential") }
-  if c::enabled(execution,"standalone") && forbidden_auth(value,headers) { return Err("unsupported authentication") }
   let name = c::text(auth,"header",if anthropic && kind=="api_key" { "x-api-key" } else { "Authorization" })
   let bearer = kind=="bearer" || http::ascii_lower(name)=="authorization"
   let token = if bearer && !http::ascii_lower(value).starts_with("bearer ") { "Bearer "+value } else { value }

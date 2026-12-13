@@ -13,11 +13,9 @@ provider credentials.
 
 ```sh
 eval "$(sh scripts/ensure-pionc.sh --env)"
-pionc fmt --check --json .
-pionc check --json .
-pionc test --json .
+bash scripts/check.sh
 mkdir -p out
-pionc build --release packages/agent_cli -o out/agent-runtime
+pionc build --release --locked packages/agent_cli -o out/agent-runtime
 out/agent-runtime --version
 ```
 
@@ -147,7 +145,10 @@ Run `mar config path` to locate `config.toml`. The built-in providers are
 Use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`,
 `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `MOONSHOT_API_KEY` or `KIMI_API_KEY`.
 Ollama defaults to an anonymous local endpoint. Custom providers specify
-their token limits, protocol and endpoint.
+their token limits, protocol and endpoint. Set boolean flags in
+`[providers.NAME.capabilities]` to override individual defaults. For example,
+set `image = true` for a local vision model. Chat Completions omits
+`parallel_tool_calls` unless the preset or configuration specifies it.
 
 ```toml
 default_provider = "local"
@@ -264,8 +265,8 @@ sequence. On a cold restart, use `open` with the original session ID and
 `recover_only: true`. Unknown tool outcomes are recorded as interrupted.
 Recovery skips MCP discovery and needs no provider credentials. Send a valid
 `retune` before requesting a prompt, steer or compaction.
-See [the host protocol](SPEC.md#10-monoid-宿主协议与双引擎接入契约) for
-message shapes and [the model gateway](SPEC.md#6-模型网关modelgateway与-monoid-凭据对接)
+See [the host protocol](SPEC.md#host-protocol) for
+message shapes and [the model gateway](SPEC.md#model-gateway)
 for execution settings. Supply credentials through a private channel at
 open or retune time.
 

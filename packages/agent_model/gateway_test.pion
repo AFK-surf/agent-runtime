@@ -20,22 +20,22 @@ test "provider_wire_and_replay" {
   let entry = c::put(completed(a),"role",c::str("assistant"))
   let sys = c::obj([("role",c::str("system")),("content",c::str("stable"))])
   let body = wire(ant,[sys,entry],"Conversation",false)
-  debug_assert(c::encode(body).contains("cache_control") && c::encode(body).contains("sig"),"thinking signature")
-  debug_assert(endpoint(c::put(ant,"base_url",c::str("https://example.com/v1/messages")))=="https://example.com/v1/messages","no duplication")
+  require(c::encode(body).contains("cache_control") && c::encode(body).contains("sig"),"thinking signature")
+  require(endpoint(c::put(ant,"base_url",c::str("https://example.com/v1/messages")))=="https://example.com/v1/messages","no duplication")
   let response = execution("openai_responses")
   let reason = c::obj([("type",c::str("reasoning")),("encrypted_content",c::str("ciphertext"))])
   let output = wire(response,[c::put(entry,"provider_context",c::arr([reason]))],"Conversation",false)
-  debug_assert(c::items(output,"input")[0].eq(reason),"encrypted reasoning")
+  require(c::items(output,"input")[0].eq(reason),"encrypted reasoning")
   let chat_exec = execution("openai_chat_completions")
   let caps = c::obj([("single_system_message",c::flag(true)),("supports_developer_role",c::flag(true)),("parallel_tool_calls",c::flag(false))])
   let chat_body = wire(c::put(chat_exec,"capabilities",caps),[sys,sys],"Conversation",false)
-  debug_assert(c::items(chat_body,"messages").length()==1 && c::text(c::items(chat_body,"messages")[0],"role")=="developer","explicit switches")
-  debug_assert(!c::enabled(chat_body,"parallel_tool_calls"),"parallel")
+  require(c::items(chat_body,"messages").length()==1 && c::text(c::items(chat_body,"messages")[0],"role")=="developer","explicit switches")
+  require(!c::enabled(chat_body,"parallel_tool_calls"),"parallel")
   let codex = wire(execution("openai_codex_responses"),[sys],"Compaction",false)
-  debug_assert(codex.get("tools").is_none() && codex.get("max_output_tokens").is_none(),"independent summary")
+  require(codex.get("tools").is_none() && codex.get("max_output_tokens").is_none(),"independent summary")
   for code in [400,401,403,429,500,529] {
     let err = failure(code,"","","",json::Json::Null)
-    debug_assert(c::enabled(err,"retryable")==(code>=429),"retry classification")
+    require(c::enabled(err,"retryable")==(code>=429),"retry classification")
   }
 }
 
@@ -44,8 +44,8 @@ test "provider_usage_meter" {
     ("cache_creation",c::obj([("ephemeral_1h_input_tokens",c::num(22L))])),("output_tokens",c::num(10L))])
   let step = c::obj([("step_id",c::str("attempt")),("purpose",c::str("Compaction")),("started_at_ms",c::num(12L))])
   let u = meter(data,execution("anthropic_messages"),step,100L)
-  debug_assert(c::count(u,"input_tokens")==130L && c::count(u,"cache_write_long_tokens")==22L,"cache accounting")
-  debug_assert(c::count(u,"gen_ms")==88L && u.get("context_tokens").is_none(),"independent")
+  require(c::count(u,"input_tokens")==130L && c::count(u,"cache_write_long_tokens")==22L,"cache accounting")
+  require(c::count(u,"gen_ms")==88L && u.get("context_tokens").is_none(),"independent")
 }
 
 fn read_header(w : World,fd : Int) -> String {
@@ -70,23 +70,23 @@ test "provider_websocket_and_http_connect" (w : World) {
         let _ = tcp_write(w,fd,ws::build_server_handshake(handshake.key,None))
         let decoder = ws::Decoder::new(ws::Role::Server,65536)
         decoder.feed(tcp_read(w,fd,65536).to_bytes())
-        debug_assert(decoder.next_message() is Ok(Some(ws::Message::Text("request"))),"client mask")
+        require(decoder.next_message() is Ok(Some(ws::Message::Text("request"))),"client mask")
         let _ = tcp_write(w,fd,ws::encode_message(ws::Message::Text("reply"),None).to_string())
       }
       tcp_close(w,fd)
       let proxy = tcp_accept(w,listener)
       let header = read_header(w,proxy)
-      debug_assert(header.starts_with("CONNECT example.com:443 HTTP/1.1"),"CONNECT")
+      require(header.starts_with("CONNECT example.com:443 HTTP/1.1"),"CONNECT")
       let _ = tcp_write(w,proxy,"HTTP/1.1 200 Connection established\r\n\r\n")
       tcp_close(w,proxy)
     })
     let seen = StringBuilder::new()
     let reply = request(w,"ws://"+root+"/responses","",c::obj(),"request",cancellation(),fn(v : String) -> Bool { seen.write_string(v); true })
-    if reply is Err(e) { debug_assert(false,e) }
-    debug_assert(seen.to_string()=="reply","websocket reply")
+    if reply is Err(e) { panic(e) }
+    require(seen.to_string()=="reply","websocket reply")
     if dial::tcp_connect_timeout(w,"127.0.0.1",port,1500) is Ok(fd) && url::Url::parse("http://"+root) is Ok(u) {
       let result = tunnel(w,fd,"example.com:443",u,cancellation())
-      debug_assert(result.is_ok(),"tunnel")
+      require(result.is_ok(),"tunnel")
       tcp_close(w,fd)
     }
   })
@@ -104,7 +104,44 @@ test "provider_truncated_http_400" (w : World) {
       tcp_close(w,fd)
     })
     let result = request(w,address,"",c::obj(),"",cancellation(),fn(_ : String) -> Bool { false })
-    debug_assert(result is Ok(reply) && reply.status==400 && reply.request_id=="req","lost 400 on truncated response")
+    require(result is Ok(reply) && reply.status==400 && reply.request_id=="req","lost 400 on truncated response")
   })
   tcp_close(w,listener)
+}
+
+test "anthropic_parallel_results_and_followup_share_one_user_message" {
+  let ant = execution("anthropic_messages")
+  let root = "https://api.anthropic.com"
+  for suffix in ["","/","/v1","/v1///","/v1/messages/"] {
+    require(endpoint(c::put(ant,"base_url",c::str(root+suffix)))==root+"/v1/messages","Anthropic endpoint")
+  }
+  let a = c::obj([("provider_id",c::str("a"))])
+  let b = c::obj([("provider_id",c::str("b"))])
+  let calls = c::obj([("role",c::str("assistant")),("invocations",c::arr([a,b]))])
+  let first = c::put(a,"role",c::str("tool"))
+  let second = c::put(b,"role",c::str("tool"))
+  let user = message("user",c::str("continue"))
+  for group in [[first,second,user],[first,user,second],[first,message("assistant",c::str("")),second,user]] {
+    let entries = [message("assistant",c::str("checking")),calls]
+    for item in group { entries.push(item) }
+    let messages = c::items(wire(ant,entries,"Conversation",false),"messages")
+    require(messages.length()==2 && c::text(messages[0],"role")=="assistant" && c::text(messages[1],"role")=="user","merged roles")
+    let uses = c::items(messages[0],"content")
+    let blocks = c::items(messages[1],"content")
+    require(uses.length()==3 && blocks.length()==3 && c::text(blocks[2],"text")=="continue","text follows results")
+    for i in 0..2 {
+      require(c::text(uses[i+1],"type")=="tool_use" && c::text(blocks[i],"type")=="tool_result" &&
+        c::text(blocks[i],"tool_use_id")==c::text(uses[i+1],"id"),"parallel result order")
+    }
+  }
+}
+
+test "chat_parallel_tool_calls_only_when_specified" {
+  let e = execution("openai_chat_completions")
+  require(wire(e,[],"Conversation",false).get("parallel_tool_calls").is_none(),"default must be absent")
+  for v in [true,false] {
+    let caps = c::obj([("parallel_tool_calls",c::flag(v))])
+    let body = wire(c::put(e,"capabilities",caps),[],"Conversation",false)
+    require(body.get_bool("parallel_tool_calls")==Some(v),"explicit parallel calls")
+  }
 }

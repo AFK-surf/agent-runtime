@@ -143,18 +143,29 @@ pub fn mount(root : view::View,d : Desktop) -> Unit {
   ui::set_web_lines(true)
   d.worker.bind_in(root,fn(ev : Update) -> Unit { d.apply(ev) })
   s::ShadcnProvider(root,mode_by=fn() { if d.dark.get() { .Dark } else { .Light } },ground=true,children=fn(v : view::View) -> Unit {
-    v.fill()
+    v.fill().clips(true)
     <Settings in={v} d={d} />
-    <s::SidebarProvider in={v} width={248.0} mobile_by=>{ ui::window_size_now().0<960.0 }>
-      <Sidebar d={d} />
-      <s::SidebarInset>
-        <Header d={d} />
-        <s::Separator />
-        <ui::Col grow={1.0} basis={0.0} min_height={0.0} fills_across clip>
-          <Conversation d={d} />
-        </ui::Col>
-        <Composer d={d} />
-      </s::SidebarInset>
-    </s::SidebarProvider>
+    let _ = v.by_room(fn(host : view::View,room : view::Room) -> Unit {
+      host.fill().clips(true)
+      let h = fn() -> Option[Double] { room.height() }
+      let tp = s::SidebarProvider(host,width=248.0,mobile_by=fn() -> Bool { ui::window_size_now().0<960.0 },children=fn(row : view::View) -> Unit {
+        row.height(h).min_height(Some(0.0)).clips(true)
+        <Sidebar in={row} d={d} />
+        let _ = s::SidebarInset(row,children=fn(inset : view::View) -> Unit {
+          inset.height(h).min_height(Some(0.0)).clips(true)
+          <Header in={inset} d={d} />
+          <s::Separator in={inset} />
+          <ui::Col in={inset} grow={1.0} basis={0.0} min_height={0.0} fills_across clip>
+            <Conversation d={d} />
+          </ui::Col>
+          <Composer in={inset} d={d} />
+          ()
+        })
+        ()
+      })
+      tp.height(h).min_height(Some(0.0)).clips(true)
+      ()
+    }).fill()
+    ()
   })
 }

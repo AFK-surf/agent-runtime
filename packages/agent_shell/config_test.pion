@@ -247,6 +247,13 @@ fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   let zen = provider_in(w,fake_env,cfg,"opencode-zen","",c::obj())?
   if c::text(c::field(zen,"headers"),"x-opencode-session")!="custom" || c::text(zen,"model")!="zen-model" ||
   c::text(c::field(zen,"auth"),"value")!="zen-fixture-value" { return Err("OpenCode Zen override") }
+  let mixed_cfg = c::obj([("providers",c::obj([("opencode-go",c::obj([("headers",c::obj([("X-Opencode-Session",c::str("override")),("X-Trace",c::str("1"))]))]))]))])
+  let mixed = provider_in(w,fake_env,mixed_cfg,"opencode-go","",c::obj())?
+  let mixed_headers = c::field(mixed,"headers")
+  if c::keys(mixed_headers).length()!=2 || mixed_headers.get("x-opencode-session").is_some() ||
+  c::text(mixed_headers,"X-Opencode-Session")!="override" || c::text(mixed_headers,"X-Trace")!="1" {
+    return Err("case-insensitive header override")
+  }
   if provider_in(w,no_env,cfg,"opencode-zen","",c::obj()).is_ok() { return Err("accepted a missing key") }
   let bad = c::obj([("providers",c::obj([("opencode-go",c::obj([("headers",c::str("x"))]))]))])
   if provider_in(w,fake_env,bad,"opencode-go","",c::obj()).is_ok() { return Err("accepted invalid headers") }

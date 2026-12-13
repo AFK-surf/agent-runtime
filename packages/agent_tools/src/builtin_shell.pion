@@ -9,27 +9,13 @@ pub struct ProcessSpawner {
   pub run : (String,String,String,Int64,m::Cancellation) -> Result[json::Json,String]
 }
 
-// Stop a child and reap it. proc::child_terminate fails with EPERM on macOS
-// when it signals the group of a child that already became a zombie, so
-// signal the tree, let the reap (kill_group_on_reap) clean up the group and
-// only send SIGKILL when the grace period is over.
-fn stop_child(w : World,child : proc::Child,grace_ms : Int) -> Result[proc::ExitStatus,String] {
-  let _ = proc::child_terminate_tree(w,child)
-  if proc::child_wait_timeout(w,child,grace_ms)? is Some(status) { return Ok(status) }
-  let _ = proc::child_kill_tree(w,child)
-  match proc::child_wait_timeout(w,child,5000)? {
-    Some(status) => Ok(status)
-    None => Err("child still alive 5 s after SIGKILL")
-  }
-}
-
 fn wait_process(w : World,child : proc::Child,timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
   let start = clock_monotonic_us()
   while true {
     if proc::child_wait_timeout(w,child,10)? is Some(status) { return Ok((status.shell_code(),"Succeeded")) }
     let timed_out = timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout
     if timed_out || stop.cancelled() {
-      let status = stop_child(w,child,2000)?
+      let status = proc::child_terminate(w,child,2000)?
       return Ok((status.shell_code(),if timed_out { "TimedOut" } else { "Cancelled" }))
     }
   }
@@ -68,7 +54,7 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     let child = proc::start(w,argv,opts)?
     if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid child identity") }
     let result = if private_env { capture(w,child,log,secrets,timeout,stop) } else { wait_process(w,child,timeout,stop) }
-    if result.is_err() { let _ = stop_child(w,child,2000) }
+    if result.is_err() { let _ = proc::child_terminate(w,child,2000) }
     proc::child_close(w,child)
     let (code,outcome) = result?
     let out = fs::open_append(w,log)?
@@ -99,7 +85,7 @@ fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[St
   let mut eof = false
   while true {
     if stop.cancelled() || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
-      let status = stop_child(w,child,2000)?
+      let status = proc::child_terminate(w,child,2000)?
       return Ok((status.shell_code(),if stop.cancelled() { "Cancelled" } else { "TimedOut" }))
     }
     if !eof {

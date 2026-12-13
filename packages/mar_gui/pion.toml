@@ -9,6 +9,7 @@ agent_shell = { path = "../agent_shell" }
 shadcn = { workspace = true }
 shadcn_tokens = { workspace = true }
 shadcn_chat = { workspace = true }
+invar_markdown = { workspace = true }
 lucide = { workspace = true }
 ui = { workspace = true }
 view = { workspace = true }

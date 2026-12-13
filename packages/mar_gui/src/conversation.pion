@@ -1,33 +1,43 @@
 import "shadcn" as s
 import "shadcn_chat" as chat
+import "shadcn_tokens" as tokens
+import "invar_markdown" as md
 import "signals"
 import "view"
 import "ui"
 import "lucide"
 import "tw"
 
-fn assistant(parent : view::View,row : signals::Signal[Item]) -> Unit {
-  let parsed = signals::computed(fn(_ : Option[chat::MarkdownCodeState]) -> chat::MarkdownCodeState {
-    let src = row.get().body
-    chat::markdown_code_state(src,src.length())
-  })
+fn md_theme_for(parent : view::View,dark : Bool) -> md::MdTheme {
+  let base = if dark { md::MdTheme::dark() } else { md::MdTheme::light() }
+  let pal = tokens::palette(parent)
+  md::MdTheme::{
+    ..base,
+    bg:0L,
+    text:pal.foreground,
+    muted:pal.muted_foreground,
+    subtle:pal.muted_foreground,
+    line:pal.border,
+    line_strong:pal.border,
+    surface:pal.muted,
+    code_bg:pal.card,
+    code_border:pal.border,
+    code_header_bg:pal.muted,
+    inline_code_bg:pal.muted,
+    quote_bar:pal.border,
+    table_head_bg:pal.muted,
+    table_border:pal.border,
+  }
+}
+
+fn assistant(parent : view::View,d : Desktop,row : signals::Signal[Item]) -> Unit {
   <chat::Message in={parent}>
     <chat::MessageContent>
-      <ui::Show when=>{ parsed.get().before!="" } at_once>
-        <chat::MarkdownProse runs_by=>{ chat::markdown_prose_runs(row.get().body,row.get().body.length()) } />
-      </ui::Show>
-      <ui::Show when=>{ parsed.get().has_code } at_once>
-        <chat::CodeBlock>
-          <chat::CodeBlockHeader>
-            <chat::CodeBlockTitle text_by=>{ parsed.get().code_lang } />
-            <chat::CodeBlockActions><chat::CodeBlockCopyButton value_by=>{ parsed.get().code_text } disabled_by=>{ parsed.get().code_incomplete } /></chat::CodeBlockActions>
-          </chat::CodeBlockHeader>
-          <chat::CodeBlockContent wrap text_by=>{ parsed.get().code_text } language_by=>{ parsed.get().code_lang } />
-        </chat::CodeBlock>
-      </ui::Show>
-      <ui::Show when=>{ parsed.get().after!="" } at_once>
-        <chat::MarkdownProse runs_by=>{ chat::markdown_prose_runs(row.get().body,row.get().body.length(),after=true) } />
-      </ui::Show>
+      <md::MarkdownView
+        text_by=>{ row.get().body }
+        theme_by=>{ md_theme_for(parent,d.dark.get()) }
+        copy_buttons={true}
+        on_copy={fn(text : String) -> Unit { ui::clipboard_set_then(text,fn(_ : Bool) -> Unit {}) }} />
     </chat::MessageContent>
   </chat::Message>
 }
@@ -115,7 +125,7 @@ fn render_row(parent : view::View,d : Desktop,id : String) -> Unit {
         </chat::Message>
         ()
       }
-      "assistant" => assistant(parent,row)
+      "assistant" => assistant(parent,d,row)
       "tool" => tool(parent,d,row)
       _ => {
         <chat::Marker in={parent} variant={.Separator}><chat::MarkerContent text_by=>{ row.get().body } /></chat::Marker>

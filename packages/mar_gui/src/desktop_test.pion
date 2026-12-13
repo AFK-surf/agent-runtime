@@ -366,3 +366,74 @@ test "desktop_terminal_notice_releases_unfinished_stream" {
     require(events.length()==0,"late delta applied after termination")
   }
 }
+
+test "desktop_markdown_streaming_blocks_table_and_theme" {
+  let (d,t,_) = fixture()
+  d.apply(.Live(item("md","assistant","")))
+  t.frame()
+  let chunks = [
+    "Updated **SearchField** behavior:\n\n",
+    "- Preserve focus on empty results\n- Keep query text intact\n\n",
+    "| Case | Focus |\n| --- | --- |\n| Empty | Kept |\n\n",
+    "```ts\nconst ok = true\n```\n\n",
+    "```sh\necho done\n```",
+  ]
+  for chunk in chunks {
+    d.apply(.Delta("md",chunk))
+    t.frame()
+  }
+  let heading = t.rect_of("SearchField")
+  let item1 = t.rect_of("Preserve focus on empty results")
+  let cell = t.rect_of("Kept")
+  let code1 = t.rect_of("const ok = true")
+  let code2 = t.rect_of("echo done")
+  require(heading is Some(_) && item1 is Some(_) && cell is Some(_) && code1 is Some(_) && code2 is Some(_),"render bold, list, table and multiple code blocks")
+  let zero = (0.0,0.0,0.0,0.0)
+  let r_head = heading.unwrap_or(zero)
+  let r_item = item1.unwrap_or(zero)
+  let r_cell = cell.unwrap_or(zero)
+  let r_code1 = code1.unwrap_or(zero)
+  let r_code2 = code2.unwrap_or(zero)
+  require(r_head.0>=0.0 && r_head.0+r_head.2<=1200.0,"heading within viewport")
+  require(r_head.1+r_head.3<=r_item.1+1.0 && r_item.1+r_item.3<=r_cell.1+1.0,"blocks stacked without overlap")
+  require(r_cell.1+r_cell.3<=r_code1.1+1.0 && r_code1.1+r_code1.3<=r_code2.1+1.0,"code blocks stacked without overlap")
+  press(t,"Switch theme")
+  require(d.dark.get() && t.rect_of("SearchField") is Some(_) && t.rect_of("Kept") is Some(_),"markdown survives dark theme switch")
+  t.dispose()
+}
+
+test "desktop_long_conversation_bounds_sidebar_and_composer" {
+  let seen : Array[Command] = []
+  let first = Session::{id:"one",title:"Long thread",cwd:"/project",provider:"local",model:"small",running:false}
+  let worker : ui::Worker[Command,Update] = ui::Worker::inline(fn(cmd : Command,emit : (Update) -> Unit) -> Unit {
+    seen.push(cmd)
+    emit(.Ready)
+  })
+  let d = Desktop::new(worker)
+  d.apply(.Current(first,"ask",true))
+  d.apply(.Sessions([first]))
+  d.apply(.Settings([("local","small","Not required")],[]))
+  let body = "Updated **SearchField** behavior:\n\n- Keep input mounted\n- Preserve focus\n\n| Case | Focus |\n| --- | --- |\n| Empty | Kept |\n\n```ts\nconst ok = true\n```"
+  for i in 0..16 {
+    d.apply(.Live(item("m"+i.to_string(),"assistant",body)))
+  }
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { mount(root,d) },w=1200.0,h=760.0,scale=3.0)
+  t.frame()
+  let settings = t.rect_of("Settings")
+  let message = t.rect_of("Message…")
+  let new_session = t.rect_of("New session")
+  let compact = t.rect_of("Compact")
+  require(settings is Some(_) && message is Some(_) && new_session is Some(_) && compact is Some(_),"sidebar footer, composer and header must stay visible")
+  let zero = (0.0,0.0,0.0,0.0)
+  let r_set = settings.unwrap_or(zero)
+  let r_msg = message.unwrap_or(zero)
+  let r_new = new_session.unwrap_or(zero)
+  let r_cmp = compact.unwrap_or(zero)
+  require(r_set.1>=0.0 && r_set.1+r_set.3<=760.0,"Settings pushed outside 760pt window")
+  require(r_msg.1>=0.0 && r_msg.1+r_msg.3<=760.0,"Composer pushed outside 760pt window")
+  require(r_new.1>=0.0 && r_new.1+r_new.3<=760.0 && r_cmp.1>=0.0 && r_cmp.1+r_cmp.3<=760.0,"Header/top sidebar pushed outside 760pt window")
+  require(t.scroll_faults().length()==0,"expected zero scroll faults")
+  press(t,"Settings")
+  require(d.settings.get(),"Settings button must remain clickable with long conversation")
+  t.dispose()
+}

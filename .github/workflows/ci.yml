@@ -50,9 +50,10 @@ jobs:
           sh scripts/ensure-pionc.sh --adopt "$PION_FETCHED_DIR"
           echo "PION_TOOLCHAIN_DIR=$PION_FETCHED_DIR" >> "$GITHUB_ENV"
 
-      - name: Cache pinned Pion toolchain
+      - name: Restore pinned Pion toolchain
+        id: toolchain-cache
         if: steps.pion.outputs.toolchain-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
           key: pion-toolchain-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}
@@ -79,15 +80,22 @@ jobs:
       - name: Run locked workspace, desktop host and CLI checks
         run: bash scripts/check.sh
 
+      - name: Save pinned Pion toolchain
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.pion.outputs.toolchain-hit != 'true' && steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}
+
       - name: Save Pion git checkouts
-        if: github.ref == 'refs/heads/main' && steps.git-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.git-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/git
           key: pion-git-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
 
       - name: Save Pion CAS
-        if: github.ref == 'refs/heads/main' && steps.cas-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/cas
@@ -144,9 +152,10 @@ jobs:
           sh scripts/ensure-pionc.sh --adopt "$PION_FETCHED_DIR"
           echo "PION_TOOLCHAIN_DIR=$PION_FETCHED_DIR" >> "$GITHUB_ENV"
 
-      - name: Cache pinned Pion toolchain
+      - name: Restore pinned Pion toolchain
+        id: toolchain-cache
         if: steps.pion.outputs.toolchain-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
           key: pion-toolchain-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}
@@ -173,15 +182,22 @@ jobs:
       - name: Run locked workspace, desktop host and CLI checks
         run: bash scripts/check.sh
 
+      - name: Save pinned Pion toolchain
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.pion.outputs.toolchain-hit != 'true' && steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-darwin-arm64-v1-${{ hashFiles('TOOLCHAIN') }}
+
       - name: Save Pion git checkouts
-        if: github.ref == 'refs/heads/main' && steps.git-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.git-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/git
           key: pion-git-darwin-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
 
       - name: Save Pion CAS
-        if: github.ref == 'refs/heads/main' && steps.cas-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/cas

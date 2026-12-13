@@ -20,8 +20,9 @@ fn example(root : view::View,dark : Bool,narrow : Bool) -> Unit {
   let request = if narrow { "搜索没有匹配项时，请保留键盘焦点并显示空状态。Keep the search input focused when a long query returns no matching files, including names with 中文字符 and nested folders." } else { "Keep focus in the search field when there are no matching files." }
   d.apply(.History([gui::item("input","user",request)]))
   d.apply(.Live(gui::item("response","assistant","")))
-  d.apply(.Delta("response","The empty state remounts **SearchField**. "))
-  d.apply(.Delta("response","I moved the guard below the input so it stays focused."))
+  d.apply(.Delta("response","The empty state remounts **SearchField**. I moved the guard below the input so it stays focused:\n\n"))
+  d.apply(.Delta("response","- Keep the input mounted when `files` is empty\n- Render the empty state inside the results pane\n\n"))
+  d.apply(.Delta("response","| Case | Focus |\n| --- | --- |\n| Empty query | Preserved |\n| No matches | Preserved |"))
   d.apply(.Live(gui::item("read","tool","src/search.ts","file.read","export function search(query: string) { … }")))
   d.apply(.Live(gui::item("edit","tool","src/search.ts","file.edit","@@ -24,2 +24,2 @@\n- if (!files.length) return empty()\n+ if (!files.length) return showEmptyResults()")))
   d.apply(.Pending([gui::item("check","approval","{\"command\":\"npm test -- search\"}","shell.run")]))

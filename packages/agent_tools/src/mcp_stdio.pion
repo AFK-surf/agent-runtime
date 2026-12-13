@@ -74,7 +74,7 @@ fn stdio_rpc(w : World,server : json::Json,method : String,params : json::Json,s
   let session = StdioSession::{child:child,stop:stop,timeout_ms:c::count(server,"timeout_ms"),pending:"",seq:0L}
   let result = stdio_exchange(w,session,method,params)
   proc::child_close_stdin(w,child)
-  if !(proc::child_wait_timeout(w,child,100) is Ok(Some(_))) { let _ = proc::child_terminate(w,child,200) }
+  if !(proc::child_wait_timeout(w,child,100) is Ok(Some(_))) { let _ = stop_child(w,child,200) }
   proc::child_close(w,child)
   result
 }

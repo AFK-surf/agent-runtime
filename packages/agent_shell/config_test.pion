@@ -210,3 +210,94 @@ test "standalone_provider_capabilities" (w : World) {
     Err(e) => panic(e)
   }
 }
+
+fn fake_env(name : String) -> String {
+  match name {
+    "OPENCODE_GO_API_KEY" => "go-fixture-value"
+    "OPENCODE_API_KEY" => "zen-fixture-value"
+    _ => ""
+  }
+}
+
+fn no_env(name : String) -> String {
+  let _ = name
+  ""
+}
+
+fn state_of(rows : Array[(String,String,String)],name : String) -> String {
+  let mut state = ""
+  for row in rows { if row.0==name { state=row.2 } }
+  state
+}
+
+fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
+  let bare = provider_in(w,fake_env,c::obj(),"opencode-go","",c::obj())?
+  let headers = c::field(bare,"headers")
+  if c::keys(headers).length()!=1 || c::text(headers,"x-opencode-session")!="mar" { return Err("default session header") }
+  if c::text(c::field(bare,"auth"),"value")!="go-fixture-value" || c::text(bare,"model")!="deepseek-v4.1-flash" {
+    return Err("OpenCode Go environment key")
+  }
+  let raw = "[providers.opencode-go]\nheaders={X-Trace='on'}\n"+
+  "[providers.opencode-zen]\ndefault_model='zen-model'\nheaders={x-opencode-session='custom'}\n"
+  fs::write_file(w,dir+"/config.toml",raw.to_bytes())?
+  let cfg = config(w,dir)?
+  let go = provider_in(w,fake_env,cfg,"opencode-go","",c::obj())?
+  let go_headers = c::field(go,"headers")
+  if c::text(go_headers,"x-opencode-session")!="mar" || c::text(go_headers,"X-Trace")!="on" { return Err("lost preset header") }
+  let zen = provider_in(w,fake_env,cfg,"opencode-zen","",c::obj())?
+  if c::text(c::field(zen,"headers"),"x-opencode-session")!="custom" || c::text(zen,"model")!="zen-model" ||
+  c::text(c::field(zen,"auth"),"value")!="zen-fixture-value" { return Err("OpenCode Zen override") }
+  if provider_in(w,no_env,cfg,"opencode-zen","",c::obj()).is_ok() { return Err("accepted a missing key") }
+  let bad = c::obj([("providers",c::obj([("opencode-go",c::obj([("headers",c::str("x"))]))]))])
+  if provider_in(w,fake_env,bad,"opencode-go","",c::obj()).is_ok() { return Err("accepted invalid headers") }
+  let (rows,_) = summary_in(w,fake_env,dir,c::obj())?
+  if state_of(rows,"opencode-go")!="Configured" || state_of(rows,"opencode-zen")!="Configured" { return Err("environment discovery") }
+  let (missing,_) = summary_in(w,no_env,dir,c::obj())?
+  if state_of(missing,"opencode-go")!="Missing" { return Err("configured without a key") }
+  fs::remove_file(w,dir+"/config.toml")?
+  let (empty,_) = summary_in(w,no_env,dir,c::obj())?
+  if state_of(empty,"opencode-go")!="" || state_of(empty,"opencode-zen")!="" { return Err("listed without a key") }
+  let (found,_) = summary_in(w,fake_env,dir,c::obj())?
+  if state_of(found,"opencode-zen")!="Configured" { return Err("unconfigured environment discovery") }
+  let server = c::obj([("name",c::str("editor")),("command",c::str("editor")),("env",c::obj())])
+  let params = c::obj([("execution",go),("mcp_servers",c::arr([server]))])
+  let safe = protect(w,dir,params)?
+  let unset = c::items(c::field(safe,"protection"),"env_unset")
+  let names : Array[String] = []
+  for item in unset {
+    let key = item.as_str().unwrap_or("")
+    if c::includes(names,key) { return Err("duplicate env_unset entry") }
+    names.push(key)
+  }
+  for key in ["OPENAI_API_KEY","ANTHROPIC_API_KEY","DEEPSEEK_API_KEY","OPENROUTER_API_KEY","GEMINI_API_KEY",
+    "MOONSHOT_API_KEY","KIMI_API_KEY","OPENCODE_GO_API_KEY","OPENCODE_API_KEY"] {
+    if !c::includes(names,key) { return Err("kept built-in key "+key) }
+  }
+  let servers = c::items(safe,"mcp_servers")
+  if servers.length()!=1 || c::items(servers[0],"env_unset").length()!=names.length() { return Err("MCP env_unset") }
+  Ok(())
+}
+
+test "opencode_presets_headers_environment_and_protection" (w : World) {
+  for name in ["opencode-go","opencode-zen"] {
+    let p = preset(name)
+    require(c::text(p,"protocol")=="openai_chat" && c::text(p,"default_model")=="deepseek-v4.1-flash","preset model "+name)
+    require(c::count(p,"context_window")==128000L && c::count(p,"max_output_tokens")==8192L,"preset limits "+name)
+    let caps = c::field(p,"capabilities")
+    require(c::enabled(caps,"image") && c::enabled(caps,"parallel_tool_calls"),"preset capabilities "+name)
+    require(c::text(c::field(p,"headers"),"x-opencode-session")=="mar","preset session header "+name)
+  }
+  require(c::text(preset("opencode-go"),"base_url")=="https://opencode.ai/zen/go/v1","Go endpoint")
+  require(c::text(preset("opencode-go"),"api_key_env")=="OPENCODE_GO_API_KEY","Go key variable")
+  require(c::text(preset("opencode-zen"),"base_url")=="https://opencode.ai/zen/v1","Zen endpoint")
+  require(c::text(preset("opencode-zen"),"api_key_env")=="OPENCODE_API_KEY","Zen key variable")
+  require(preset("openai").get("headers").is_none(),"unexpected preset headers")
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-opencode-*") {
+    Ok(dir) => {
+      let result = opencode_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}

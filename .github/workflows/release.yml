@@ -1,0 +1,294 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z). An existing tag is built from its commit; otherwise the selected ref is built as a dry run."
+        required: true
+        type: string
+      publish:
+        description: "Create or update the GitHub Release (the tag must already exist)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve the tag and check the package version
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSHED_TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          if [ "$EVENT" = push ]; then tag="$PUSHED_TAG"; publish=true; else tag="$INPUT_TAG"; publish="$INPUT_PUBLISH"; fi
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error title=Invalid tag::'$tag' is not vX.Y.Z"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null; then
+            sha="$(git rev-parse "refs/tags/$tag^{commit}")"
+          elif [ "$publish" = true ]; then
+            echo "::error title=Missing tag::push $tag before publishing it"
+            exit 1
+          else
+            sha="$GITHUB_SHA"
+            echo "::notice title=Dry run::$tag does not exist; building $sha"
+          fi
+          version="$(git show "$sha:packages/agent_cli/pion.toml" | sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' | head -n 1)"
+          if [ "v$version" != "$tag" ]; then
+            echo "::error title=Version mismatch::$tag does not match packages/agent_cli/pion.toml version $version"
+            exit 1
+          fi
+          { echo "tag=$tag"; echo "sha=$sha"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::verify-tag took ${elapsed}s (budget 60s)"
+          fi
+
+  build:
+    needs: verify-tag
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+            cas: darwin-arm64
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            cas: linux-x64
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            cas: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 3
+    env:
+      TAG: ${{ needs.verify-tag.outputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify-tag.outputs.sha }}
+
+      # GTK4, EGL/GLES3 (epoxy), Wayland and Pango/Cairo for the invar Linux host.
+      - name: Install desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            libgtk-4-dev libepoxy-dev libwayland-dev libgraphene-1.0-dev zlib1g-dev
+
+      - name: Read the pinned Pion toolchain
+        id: pin
+        run: |
+          echo "rev=$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' TOOLCHAIN | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          { echo 'sha256<<PION_SHA256_EOF'; cat TOOLCHAIN.sha256; echo 'PION_SHA256_EOF'; } >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the prebuilt Pion toolchain
+        id: pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
+        with:
+          mode: fetch
+          pion-rev: ${{ steps.pin.outputs.rev }}
+          toolchain-sha256: ${{ steps.pin.outputs.sha256 }}
+          add-to-path: "false"
+
+      - name: Use the verified prebuilt toolchain
+        if: steps.pion.outputs.toolchain-hit == 'true'
+        env:
+          PION_FETCHED_DIR: ${{ steps.pion.outputs.toolchain-dir }}
+        run: |
+          sh scripts/ensure-pionc.sh --adopt "$PION_FETCHED_DIR"
+          echo "PION_TOOLCHAIN_DIR=$PION_FETCHED_DIR" >> "$GITHUB_ENV"
+
+      - name: Restore pinned Pion toolchain
+        if: steps.pion.outputs.toolchain-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}
+
+      - name: Restore Pion git checkouts
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-${{ runner.os == 'macOS' && 'darwin-' || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+          restore-keys: |
+            pion-git-${{ runner.os == 'macOS' && 'darwin-' || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-
+
+      - name: Restore Pion CAS
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion', 'apps/**/*.pion') }}
+          restore-keys: |
+            pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock', 'apps/*/pion.lock') }}-
+            pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-
+
+      - name: Build and check mar
+        run: |
+          eval "$(sh scripts/ensure-pionc.sh --env)"
+          if [ "$PION_BUILD_SHA" != "$(cat TOOLCHAIN)" ]; then echo "Expected the pinned Pion toolchain" >&2; exit 1; fi
+          mkdir -p dist/bin
+          pionc build --release --locked packages/agent_cli -o dist/bin/mar
+          sh scripts/check-cli-links.sh dist/bin/mar
+          ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
+
+      - name: Build mar-gui
+        run: |
+          eval "$(sh scripts/ensure-pionc.sh --env)"
+          pionc build --release --locked apps/mar_gui_app -o dist/bin/mar-gui
+          test -x dist/bin/mar-gui
+
+      - name: Package
+        run: |
+          tar -czf "dist/mar-$TAG-$PLATFORM.tar.gz" -C dist/bin mar
+          tar -czf "dist/mar-gui-$TAG-$PLATFORM.tar.gz" -C dist/bin mar-gui
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::build ${{ matrix.platform }} took ${elapsed}s (budget 60s)"
+          fi
+
+  # Collect the archives, write SHA256SUMS and install the Linux x64 build from them.
+  package:
+    needs: [verify-tag, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      TAG: ${{ needs.verify-tag.outputs.tag }}
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify-tag.outputs.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        run: |
+          cp scripts/install.sh dist/install.sh
+          cd dist
+          for platform in darwin-arm64 linux-x64 linux-arm64; do
+            for name in mar mar-gui; do
+              test -f "$name-$TAG-$platform.tar.gz" || { echo "missing $name-$TAG-$platform.tar.gz" >&2; exit 1; }
+            done
+          done
+          find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install the Linux x64 archives with install.sh
+        run: |
+          sh scripts/install.sh --from-dir dist --version "$TAG" --dir "$RUNNER_TEMP/bin" --with-gui
+          "$RUNNER_TEMP/bin/mar" --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
+          test -x "$RUNNER_TEMP/bin/mar-gui"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::package took ${elapsed}s (budget 60s)"
+          fi
+
+  # The only job with write access, and only for a pushed tag or a dispatch with publish.
+  publish:
+    needs: [verify-tag, package]
+    if: needs.verify-tag.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.verify-tag.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Create or update the GitHub Release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          fi
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::publish took ${elapsed}s (budget 60s)"
+          fi

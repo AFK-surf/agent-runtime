@@ -41,8 +41,10 @@ fn to_crlf(text : String) -> String { text.replace("\r\n","\n").replace("\n","\r
 
 /// Apply one literal replacement to `src`. An exact match is required; only
 /// when it finds nothing, two deterministic rewrites of `old` are tried (a
-/// copied `file_read` line-number prefix, then CRLF line endings) and still
-/// need a unique match (or `all`). The error is the text after `conflict: `.
+/// copied `file_read` line-number prefix, CRLF line endings, or both). Every
+/// rewrite is checked: two different rewrites that both match are ambiguous
+/// and refused, and the one that matches still needs a unique match (or
+/// `all`). The error is the text after `conflict: `.
 pub fn apply_edit(src : String,old : String,new : String,all : Bool,path : String) -> Result[String,String] {
   let mut target = old
   let mut replacement = new
@@ -57,16 +59,20 @@ pub fn apply_edit(src : String,old : String,new : String,all : Bool,path : Strin
       candidates.push((to_crlf(old),to_crlf(new)))
       if strip_numbers(old) is Some(bare) { candidates.push((to_crlf(bare),to_crlf(strip_numbers(new).unwrap_or(new)))) }
     }
+    let mut matched = 0
+    let seen : Array[String] = []
     for pair in candidates {
       let (o,r) = pair
-      let hits = if o=="" { 0 } else { occurrences(src,o) }
-      if hits==1 || (all && hits>1) {
-        target=o
-        replacement=r
-        n=hits
-        break
-      }
+      if o=="" || seen.contains(o) { continue }
+      seen.push(o)
+      let hits = occurrences(src,o)
+      if hits==0 { continue }
+      matched+=1
+      target=o
+      replacement=r
+      n=hits
     }
+    if matched>1 { return Err("old text matched ambiguously; provide exact text without line-number prefixes") }
   }
   if n==0 { return Err("old text not found in "+path) }
   if n>1 && !all { return Err("old text matched "+n.to_string()+" times; provide more context or set all:true") }

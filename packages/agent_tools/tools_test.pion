@@ -409,3 +409,84 @@ test "file_tools_require_path_and_read_line_ranges" (w : World) {
   require(c::text(bytes,"content")=="1" && c::count(bytes,"next_offset")==6L,"byte window unchanged")
   let _ = fs::remove_all(w,dir)
 }
+
+test "file_edit_refuses_ambiguous_fallbacks" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-edit-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  // The stripped rewrite matches the LF lines, the CRLF rewrite the numbered CRLF lines.
+  let before = "A\nB\n1|A\r\n2|B\r\n"
+  require(io.write(dir+"/mixed.txt",before.to_bytes(),true).is_ok(),"mixed")
+  let args = c::obj([("path",c::str("mixed.txt")),("old",c::str("1|A\n2|B")),("new",c::str("X\nY"))])
+  match file_tool(io,dir,"file.edit",args) {
+    Err(e) => require(e=="edit conflict: old text matched ambiguously; provide exact text without line-number prefixes","ambiguous rewrites: "+e)
+    Ok(_) => panic("ambiguous rewrites accepted")
+  }
+  match file_tool(io,dir,"file.edit",c::put(args,"all",c::flag(true))) {
+    Err(e) => require(e.contains("matched ambiguously"),"ambiguous rewrites with all: "+e)
+    Ok(_) => panic("ambiguous rewrites accepted with all")
+  }
+  require(io.read(dir+"/mixed.txt",0L,65536).unwrap_or(Bytes::new(0)).to_string()==before,"file untouched")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_read_explicit_wide_line_pages_by_bytes" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-read-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  let wide = StringBuilder::new()
+  for _ in 0..40000 { wide.write_string("z") }
+  require(io.write(dir+"/second.txt",("short\n"+wide.to_string()+"\n").to_bytes(),true).is_ok(),"second wide")
+  match file_tool(io,dir,"file.read",c::obj([("path",c::str("second.txt")),("start_line",c::num(2L))])) {
+    Err(e) => require(e=="line 2 exceeds 32 KiB; use byte offset/limit","explicit wide line: "+e)
+    Ok(v) => panic("explicit wide line returned "+c::prefix(c::encode(v),120))
+  }
+  let first = file_tool(io,dir,"file.read",c::obj([("path",c::str("second.txt")),("start_line",c::num(1L))])).unwrap_or(c::obj())
+  require(c::text(first,"content")=="1|short\n" && c::count(first,"end_line")==1L && !c::enabled(first,"eof"),"page stops before the wide line")
+  require(io.write(dir+"/first.txt",(wide.to_string()+"\nshort\n").to_bytes(),true).is_ok(),"first wide")
+  let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("first.txt"))])).unwrap_or(c::obj())
+  require(c::count(page,"next_offset")==32768L && !c::enabled(page,"eof") && page.get("start_line").is_none(),"default read falls back to bytes")
+  let _ = fs::remove_all(w,dir)
+}
+
+fn grep_filler(out : StringBuilder,lines : Int) -> Unit {
+  for _ in 0..lines { out.write_string("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n") }
+}
+
+test "file_grep_reports_clipped_files" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-grep-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  // Exactly 2 MiB of filler, then the only match.
+  let late = StringBuilder::new()
+  grep_filler(late,32768)
+  late.write_string("needle late\n")
+  require(io.write(dir+"/late/big.txt",late.to_string().to_bytes(),false).is_ok(),"late")
+  let single = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("needle")),("path",c::str("late/big.txt"))])).unwrap_or(c::obj())
+  require(c::items(single,"entries").length()==0 && c::enabled(single,"truncated"),"match past 2 MiB: "+c::encode(single))
+  let walked = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("needle")),("path",c::str("late"))])).unwrap_or(c::obj())
+  require(c::items(walked,"entries").length()==0 && c::enabled(walked,"truncated"),"directory match past 2 MiB: "+c::encode(walked))
+  // The 2 MiB cut falls inside a 3-byte character: byte 2097151 starts it.
+  let early = StringBuilder::new()
+  early.write_string("needle\n")
+  grep_filler(early,32767)
+  for _ in 0..56 { early.write_string("y") }
+  early.write_string("中\ntail\n")
+  require(early.length()==2097151+3+6,"cut layout")
+  require(io.write(dir+"/early/big.txt",early.to_string().to_bytes(),false).is_ok(),"early")
+  let hit = c::obj([("path",c::str("early/big.txt")),("line",c::num(1L)),("text",c::str("needle"))])
+  let one = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("needle")),("path",c::str("early/big.txt"))])).unwrap_or(c::obj())
+  require(c::field(one,"entries").eq(c::arr([hit])) && c::enabled(one,"truncated"),"single file split character: "+c::prefix(c::encode(one),200))
+  let tree = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("needle")),("path",c::str("early"))])).unwrap_or(c::obj())
+  let rel = c::obj([("path",c::str("big.txt")),("line",c::num(1L)),("text",c::str("needle"))])
+  require(c::field(tree,"entries").eq(c::arr([rel])) && c::enabled(tree,"truncated"),"directory split character: "+c::prefix(c::encode(tree),200))
+  // A file of exactly 2 MiB is complete.
+  let exact = StringBuilder::new()
+  exact.write_string("needle\n")
+  grep_filler(exact,32767)
+  for _ in 0..57 { exact.write_string("y") }
+  require(io.write(dir+"/exact.txt",exact.to_string().to_bytes(),false).is_ok() && exact.length()==2097152,"exact")
+  let full = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("needle")),("path",c::str("exact.txt"))])).unwrap_or(c::obj())
+  require(c::items(full,"entries").length()==1 && !c::enabled(full,"truncated"),"exactly 2 MiB is not clipped")
+  let _ = fs::remove_all(w,dir)
+}

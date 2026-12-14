@@ -132,3 +132,47 @@ test "tool_repair_alias_fields" {
   // Unknown tools pass through unchanged
   cr_require(repair_builtin_tool_args("mcp.edit", obj([("file_path", str("x"))])) is Valid, "mcp untouched")
 }
+
+test "tool_repair_wait_seconds_aliases" {
+  cr_require(repair_builtin_tool_args("wait", obj([("seconds", num(5L))])) is Valid, "canonical wait untouched")
+  for alias in ["timeout", "duration"] {
+    match repair_builtin_tool_args("wait", obj([(alias, num(60L))])) {
+      Repaired(fixed, kinds) => {
+        cr_require(count(fixed, "seconds") == 60L && fixed.get(alias).is_none(), "wait alias renamed " + alias)
+        cr_require(kinds.length() == 1 && kinds[0] is AliasField, "wait alias recorded " + alias)
+      }
+      _ => panic("expected Repaired for wait " + alias)
+    }
+  }
+  match repair_builtin_tool_args("wait", obj([("timeout", str("30"))])) {
+    Repaired(fixed, kinds) => cr_require(count(fixed, "seconds") == 30L && kinds.length() == 2, "alias combines with TextAsInt")
+    _ => panic("expected Repaired for string timeout")
+  }
+  let both = obj([("timeout", num(1L)), ("duration", num(2L))])
+  cr_require(repair_builtin_tool_args("wait", both) is Invalid, "two wait aliases rejected")
+  let kept = obj([("seconds", str("x")), ("timeout", num(2L))])
+  cr_require(repair_builtin_tool_args("wait", kept) is Invalid, "existing seconds never overwritten")
+}
+
+fn parse_error(value : json::Json) -> String {
+  match parse_call(value) {
+    Err(e) => e
+    Ok(_) => ""
+  }
+}
+
+test "parse_call_names_the_failing_field" {
+  let prefix = "call requires tool, action (1–80 characters) and arguments object: "
+  let ok = obj([("tool", str("shell.run")), ("action", str("run")), ("arguments", obj())])
+  cr_require(parse_call(ok).is_ok(), "valid call parses")
+  cr_require(parse_error(remove_keys(ok, ["tool"])) == prefix + "missing \"tool\"", "missing tool")
+  cr_require(parse_error(put(ok, "tool", num(1L))) == prefix + "\"tool\" must be a non-empty string", "non-string tool")
+  cr_require(parse_error(put(ok, "tool", str(""))) == prefix + "\"tool\" must be a non-empty string", "empty tool")
+  cr_require(parse_error(remove_keys(ok, ["action"])) == prefix + "missing \"action\"", "missing action")
+  cr_require(parse_error(put(ok, "action", str("  "))) == prefix + "invalid \"action\" length", "blank action")
+  let mut long = ""
+  for _ in 0..81 { long = long + "a" }
+  cr_require(parse_error(put(ok, "action", str(long))) == prefix + "invalid \"action\" length", "long action")
+  cr_require(parse_error(remove_keys(ok, ["arguments"])) == prefix + "missing \"arguments\"", "missing arguments")
+  cr_require(parse_error(put(ok, "arguments", str("{}"))) == prefix + "\"arguments\" must be an object", "string arguments")
+}

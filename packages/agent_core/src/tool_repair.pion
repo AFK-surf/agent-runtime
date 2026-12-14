@@ -96,6 +96,7 @@ fn field_aliases(tool : String, field : String) -> Array[String] {
     ("file.edit", "old") => ["old_string", "old_text"]
     ("file.edit", "new") => ["new_string", "new_text"]
     ("shell.run", "command") => ["cmd"]
+    ("wait", "seconds") => ["timeout", "duration"]
     _ => []
   }
 }

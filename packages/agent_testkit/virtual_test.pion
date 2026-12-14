@@ -333,3 +333,81 @@ fn security_case() -> Result[Unit,String] {
 test "security_receipts_snapshot_and_usage" {
   if security_case() is Err(e) { panic(e) }
 }
+
+fn raw_call(name : String,arguments : String,blocked : Bool) -> json::Json {
+  let mut call = c::obj([("id",c::str("provider-1")),("name",c::str(name)),("arguments",c::str(arguments))])
+  if blocked { call=c::put(call,"blocked",c::flag(true)) }
+  c::obj([("assistant_text",c::str("answer")),("provider_calls",c::arr([call])),("usage",c::obj([("input_tokens",c::num(37L))]))])
+}
+
+/// Run one provider call through a fresh session; return the dispatched
+/// invocations and the projected transcript.
+fn run_raw(policy : json::Json,name : String,arguments : String,blocked : Bool) -> Result[(Array[json::Json],String),String] {
+  let v = virtual()
+  let r = runtime::open_session(v.ports(),config(),tools::registry(policy))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(raw_call(name,arguments,blocked)))?
+  let invs : Array[json::Json] = []
+  for job in v.jobs { invs.push(c::field(job,"inv")) }
+  let transcript = c::encode(c::arr(c::project(r.log.state,true)))
+  r.log.close()
+  Ok((invs,transcript))
+}
+
+fn call_envelope_case() -> Result[Unit,String] {
+  // Single-hit tool-prefix key: renamed to `tool` and executed.
+  let slip = c::encode(c::obj([("shell",c::str("shell.run")),("action",c::str("Start nginx")),
+    ("arguments",c::obj([("command",c::str("echo ok"))]))]))
+  let (invs,transcript) = run_raw(c::obj(),"call",slip,false)?
+  require(invs.length()==1,"tool key slip dispatched")
+  require(c::text(invs[0],"tool")=="shell.run" && c::text(invs[0],"action")=="Start nginx","tool key repaired")
+  require(c::text(c::field(invs[0],"arguments"),"command")=="echo ok","slip arguments kept")
+  require(!transcript.contains("\"invalid\""),"no invalid tool recorded")
+
+  // Two hits are ambiguous: no guess, parse_call error.
+  let twin = c::encode(c::obj([("shell",c::str("shell.run")),("file",c::str("file.read")),("action",c::str("go")),
+    ("arguments",c::obj([("command",c::str("echo ok"))]))]))
+  let (invs2,transcript2) = run_raw(c::obj(),"call",twin,false)?
+  require(invs2.length()==0,"double hit not dispatched")
+  require(transcript2.contains("missing \\\"tool\\\""),"double hit reports missing tool")
+
+  // An explicit tool is never overwritten.
+  let explicit = c::encode(c::obj([("tool",c::str("bogus")),("shell",c::str("shell.run")),("action",c::str("go")),
+    ("arguments",c::obj([("command",c::str("echo ok"))]))]))
+  let (invs3,transcript3) = run_raw(c::obj(),"call",explicit,false)?
+  require(invs3.length()==0 && transcript3.contains("Unknown tool"),"explicit tool kept")
+
+  // Direct calls to registered tools are wrapped and repaired.
+  let (invs4,_) = run_raw(c::obj(),"shell.run","{\"command\":\"echo hi\"}",false)?
+  require(invs4.length()==1 && c::text(invs4[0],"tool")=="shell.run","direct call dispatched")
+  require(c::text(c::field(invs4[0],"arguments"),"command")=="echo hi","direct call arguments wrapped")
+  let (invs5,_) = run_raw(c::obj(),"shell.run","{\"cmd\":\"echo hi\"}",false)?
+  require(invs5.length()==1 && c::text(c::field(invs5[0],"arguments"),"command")=="echo hi","direct call alias repaired")
+  let envelope = c::encode(c::obj([("action",c::str("List files")),("arguments",c::obj([("command",c::str("ls"))]))]))
+  let (invs6,_) = run_raw(c::obj(),"shell.run",envelope,false)?
+  require(invs6.length()==1 && c::text(invs6[0],"action")=="List files","direct envelope keeps action")
+  require(c::text(c::field(invs6[0],"arguments"),"command")=="ls","direct envelope arguments")
+
+  // Policy still applies to direct calls.
+  let direct = "{\"command\":\"echo hi\"}"
+  let (invs7,transcript7) = run_raw(c::obj([("no_local_tools",c::flag(true))]),"shell.run",direct,false)?
+  require(invs7.length()==0 && transcript7.contains("Only call is supported"),"no_local_tools blocks direct call")
+  let (invs8,_) = run_raw(c::obj([("deny",c::arr([c::str("shell.run")]))]),"shell.run",direct,false)?
+  require(invs8.length()==0,"deny blocks direct call")
+
+  // Unregistered direct names keep the original error.
+  let (invs9,transcript9) = run_raw(c::obj(),"bogus",direct,false)?
+  require(invs9.length()==0 && transcript9.contains("Only call is supported"),"unknown direct name rejected")
+
+  // Credential blocking wins over every repair.
+  for pair in [("shell.run",direct),("call",slip)] {
+    let (name,args) = pair
+    let (blocked,transcript10) = run_raw(c::obj(),name,args,true)?
+    require(blocked.length()==0 && transcript10.contains("configured credential"),"blocked call not run: "+name)
+  }
+  Ok(())
+}
+
+test "runner_normalizes_call_envelope" {
+  if call_envelope_case() is Err(e) { panic(e) }
+}

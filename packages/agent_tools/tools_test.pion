@@ -339,6 +339,29 @@ test "file_edit_batches_and_unique_fallbacks" (w : World) {
     require(edit(bad).is_err() && read()=="y\ny\n","rejected: "+c::encode(bad))
   }
   require(c::field(edit(hunk("y\ny","z")).unwrap_or(c::obj()),"edits_applied").is_null() && read()=="z\n","single edit keeps its result shape")
+  // Structured outputs fill every optional field: placeholders never conflict.
+  reset("a\n")
+  let filled = edit(c::obj([("old",c::str("a")),("new",c::str("b")),("all",c::flag(false)),("edits",c::arr([]))])).unwrap_or(c::obj())
+  require(c::count(filled,"bytes")==2L && filled.get("edits_applied").is_none() && read()=="b\n","single edit beside edits:[]: "+c::encode(filled))
+  reset("a\n")
+  let blank = edit(c::obj([("old",c::str("")),("new",c::str("")),("all",c::flag(false)),("edits",c::arr([hunk("a","b")]))])).unwrap_or(c::obj())
+  require(c::count(blank,"edits_applied")==1L && read()=="b\n","edits beside empty old/new: "+c::encode(blank))
+  reset("a\n")
+  let nulls = edit(c::obj([("old",json::Json::Null),("new",json::Json::Null),("edits",c::arr([hunk("a","b")]))])).unwrap_or(c::obj())
+  require(c::count(nulls,"edits_applied")==1L && read()=="b\n","edits beside null old/new: "+c::encode(nulls))
+  reset("a\n")
+  for conflict in [c::obj([("old",c::str("a")),("new",c::str("b")),("edits",c::arr([hunk("a","b")]))]),c::obj([("old",c::str("a")),("edits",c::arr([hunk("a","b")]))])] {
+    match edit(conflict) {
+      Err(e) => require(e=="give either old/new or edits, not both" && read()=="a\n","real conflict: "+e)
+      Ok(_) => panic("conflict accepted: "+c::encode(conflict))
+    }
+  }
+  for empty in [c::obj([("edits",c::arr([]))]),c::obj([("old",c::str("")),("new",c::str("b")),("edits",c::arr([]))]),c::obj([("old",c::str("a")),("edits",c::arr([]))]),c::obj([("edits",c::str("bad"))])] {
+    match edit(empty) {
+      Err(e) => require(e=="edits must be a non-empty array of {old,new,all?}" && read()=="a\n","empty edits: "+e)
+      Ok(_) => panic("empty edits accepted: "+c::encode(empty))
+    }
+  }
   // Line-number prefixes copied from file_read are stripped from old (and new when it has them too).
   reset("fn a() {\n  return 1\n}\n")
   require(edit(hunk("2|  return 1\n3|}","2|  return 2\n3|}")).is_ok() && read()=="fn a() {\n  return 2\n}\n","numbered old and new")

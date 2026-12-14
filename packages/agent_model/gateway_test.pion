@@ -163,10 +163,10 @@ test "call_replay_arguments" {
   require(desc=="Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.","call description")
   let params = c::encode(c::field(tool_definition(),"parameters"))
   let schema =
-  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0}},"required":["tool","action","arguments"],"additionalProperties":false}
+  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0,"description":"Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)"}},"required":["tool","action","arguments"],"additionalProperties":false}
   let minimal = c::decode(schema).unwrap_or(json::Json::Null)
   require(c::field(tool_definition(),"parameters").eq(minimal),"call schema stays minimal")
-  require(!params.contains("description"),"no field-level descriptions in call schema")
+  require(params.split("description").length()==2,"only wait carries a field description in call schema")
 }
 
 fn catalog_system(names : Array[String]) -> json::Json {
@@ -218,7 +218,8 @@ test "native_core_tools_hybrid_projection" {
     if c::text(def,"name")!="call" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
-      require(!c::encode(params).contains("description"),"no field descriptions")
+      let wait_desc = c::text(c::field(c::field(params,"properties"),"wait"),"description")
+      require(c::encode(params).split("description").length()==(if wait_desc=="" { 1 } else { 2 }),"only wait carries a field description")
     }
   }
   let read = tool_definitions([local_catalog()])[1]
@@ -226,6 +227,7 @@ test "native_core_tools_hybrid_projection" {
   require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
   let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
   require(c::text(c::field(shell_props,"wait"),"type")=="integer","shell_run optional wait")
+  require(c::text(c::field(shell_props,"wait"),"description")=="Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)","shell_run wait says 0 backgrounds")
   let grep_props = c::field(c::field(tool_definitions([local_catalog()])[6],"parameters"),"properties")
   require(c::text(c::field(grep_props,"include"),"type")=="string" && c::text(c::field(grep_props,"case_insensitive"),"type")=="boolean" &&
     c::text(c::field(grep_props,"files_only"),"type")=="boolean","file_grep optional filters")

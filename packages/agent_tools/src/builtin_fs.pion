@@ -290,7 +290,7 @@ pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Jso
       let bytes = io.read(path,0L,16777217)?
       if bytes.length()>16777216 || !websocket::validate_utf8(bytes) { return Err("edit requires UTF-8 up to 16 MiB") }
       // Apply every edit in memory first: one failure writes nothing.
-      let batch = args.get_array("edits").is_some()
+      let batch = match args.get_array("edits") { Some(v) => v.length()>0; None => false }
       content=bytes.to_string()
       for i,edit in edits {
         let (old,new,all) = edit

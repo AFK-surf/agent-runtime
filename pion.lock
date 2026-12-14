@@ -46,8 +46,8 @@ subdir = "packages/diff"
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
+ref = "rev:964e9a02ab65ec42e597f7002240d37893d54d10"
+rev = "964e9a02ab65ec42e597f7002240d37893d54d10"
 subdir = "packages/flate"
 
 [[package]]
@@ -102,8 +102,8 @@ subdir = "packages/markdown"
 [[package]]
 name = "pion_auth"
 git = "https://github.com/AFK-surf/pion-auth.git"
-ref = "rev:c5001e7885629ba5d6b7e6ec5d989e5d67adaf02"
-rev = "c5001e7885629ba5d6b7e6ec5d989e5d67adaf02"
+ref = "rev:e26d529a8c83c8b7be876dbd11cc78b5a99c17eb"
+rev = "e26d529a8c83c8b7be876dbd11cc78b5a99c17eb"
 subdir = "packages/pion_auth"
 
 [[package]]
@@ -165,8 +165,8 @@ subdir = "packages/unicode_width"
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
+ref = "rev:964e9a02ab65ec42e597f7002240d37893d54d10"
+rev = "964e9a02ab65ec42e597f7002240d37893d54d10"
 subdir = "packages/url"
 
 [[package]]

@@ -20,8 +20,9 @@ fn request_stop(r : Runner,id : String) -> Result[Unit,String] {
   Ok(())
 }
 
-fn dispatch(r : Runner,batch : Array[json::Json]) -> Result[Unit,String] {
-  let now = r.ports.clock.now()
+/// `now` is the batch's StepCompleted time, the base of its auto-wait
+/// deadline: a `wait` deadline must not drift past it while the step commits.
+fn dispatch(r : Runner,batch : Array[json::Json],now : Int64) -> Result[Unit,String] {
   phase(r,"working")
   for inv in batch { r.live.push(c::text(inv,"invocation_id")) }
   for inv in batch {

@@ -155,9 +155,18 @@ pub fn tool_definitions(entries : Array[json::Json]) -> Array[json::Json] {
   out
 }
 
+/// The initial catalog as written into the system text: native core tools
+/// already carry their schema in `tools[]`, so only the rest is listed.
+/// The entry itself keeps the full catalog for `tool_definitions`.
+fn catalog_text(tools : json::Json) -> String {
+  let native : Array[String] = []
+  for spec in native_specs() { native.push(spec.1) }
+  c::encode(c::remove_keys(tools,native))
+}
+
 fn content(entry : json::Json) -> String {
   if c::text(entry,"role")=="system" {
-    return c::text(entry,"content")+"\n"+c::encode(c::field(entry,"tools"))
+    return c::text(entry,"content")+"\n"+catalog_text(c::field(entry,"tools"))
   }
   c::text(entry,"content",c::text(entry,"assistant_text"))
 }

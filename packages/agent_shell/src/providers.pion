@@ -412,7 +412,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   Ok(opts)
 }
 
-// Kept under 260 bytes: the catalog already lists every built-in signature.
+// Kept under 360 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
 pub fn default_prompt() -> String {
   "You are a coding assistant. Call file_* and shell_run tools directly and batch independent read-only calls in parallel. Use `call` with {\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}} for meta/MCP tools; use tool.help only for MCP tools. Diagnose failures before retrying, avoid repeating identical edits, and stop once requirements are verified."
 }

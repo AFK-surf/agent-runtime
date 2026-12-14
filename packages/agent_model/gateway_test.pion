@@ -292,3 +292,26 @@ test "native_core_tools_history_replay" {
   let (raw_plain,raw_value) = wire_call(failed_native,[])
   require(plain=="call" && raw_plain=="call" && raw_value.eq(raw),"unexposed tools replay through call")
 }
+
+test "system_catalog_text_omits_native_core_tools" {
+  let mut tools = c::obj()
+  for name in ["file.edit","file.glob","file.grep","file.list","file.read","file.write","shell.run","tool.help","wait","mcp.docs.search"] {
+    tools=c::put(tools,name,c::str("desc-"+name))
+  }
+  let sys = c::obj([("role",c::str("system")),("content",c::str("rules")),("tools",tools)])
+  let text = content(sys)
+  for name in ["file.edit","file.glob","file.grep","file.list","file.read","file.write","shell.run"] {
+    require(!text.contains("desc-"+name),"native tool not repeated in system text: "+name)
+  }
+  for name in ["tool.help","wait","mcp.docs.search"] { require(text.contains("desc-"+name),"catalog keeps "+name) }
+  require(c::field(sys,"tools").eq(tools) && tool_definitions([sys]).length()==8,"entry keeps the full catalog")
+  for protocol in ["anthropic_messages","openai_chat_completions","openai_responses"] {
+    let body = c::encode(wire(execution(protocol),[sys],"Conversation",false))
+    require(!body.contains("desc-shell.run") && body.contains("desc-tool.help"),"wire system text deduplicated "+protocol)
+  }
+  // no_local_tools: the remaining catalog is projected unchanged.
+  let meta = c::obj([("tool.help",c::str("h")),("mcp.docs.search",c::str("s"))])
+  let plain = c::obj([("role",c::str("system")),("content",c::str("rules")),("tools",meta)])
+  require(content(plain)=="rules\n"+c::encode(meta),"remaining catalog unchanged")
+  require(content(c::obj([("role",c::str("system")),("content",c::str("x"))]))=="x\nnull","absent catalog unchanged")
+}

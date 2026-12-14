@@ -1,5 +1,6 @@
 import "json"
 import "agent_core" as c
+import "agent_tools" as tools
 
 fn phase(r : Runner,value : String) -> Unit {
   r.live_event(c::obj([("kind",c::str("phase")),("phase",c::str(value))]))
@@ -30,3 +31,39 @@ fn stream_delta(r : Runner,id : String,kind : String,delta : String) -> Unit {
 fn tasks(r : Runner) -> Unit {
   r.live_event(c::obj([("kind",c::str("tasks")),("tasks",c::background_tasks(r.log.state))]))
 }
+
+fn live_log(r : Runner,id : String) -> String { r.artifacts+"/live-"+id+".log" }
+
+/// Read-only progress of every unfinished tool except `wait`, taken when an
+/// auto-wait or explicit wait times out. Elapsed time starts at the recorded
+/// `started_at_ms`; a `shell.run` with a log also reports its size, idle time
+/// and a bounded UTF-8-safe tail, redacted again in standalone mode.
+fn running_snapshots(r : Runner,now : Int64) -> Array[json::Json] {
+  let secrets : Array[String] = []
+  if c::enabled(r.options,"standalone") {
+    for value in c::items(c::field(r.options,"protection"),"secrets") {
+      if value.as_str() is Some(v) && v!="" { secrets.push(v) }
+    }
+  }
+  let out : Array[json::Json] = []
+  for inv in r.log.state.pending_tools {
+    let tool = c::text(inv,"tool")
+    if tool=="wait" || !c::field(inv,"result").is_null() { continue }
+    let id = c::text(inv,"invocation_id")
+    let elapsed = non_negative((now-c::count(inv,"started_at_ms",now))/1000L)
+    let mut snap = c::obj([("invocation_id",c::str(id)),("tool",c::str(tool)),("action",c::field(inv,"action")),("elapsed_s",c::num(elapsed))])
+    if tool=="shell.run" {
+      let path = live_log(r,id)
+      if r.ports.probe(path) is Some((size,mtime,raw)) {
+        let idle = if size==0L { elapsed } else { non_negative((now-mtime)/1000L) }
+        let tail = tools::live_tail(raw)
+        snap=c::put(c::put(c::put(c::put(snap,"output_bytes",c::num(size)),"idle_s",c::num(idle)),"path",c::str(path)),
+          "tail",c::str(if secrets.length()>0 { c::redact(tail,secrets) } else { tail }))
+      }
+    }
+    out.push(snap)
+  }
+  out
+}
+
+fn non_negative(value : Int64) -> Int64 { if value<0L { 0L } else { value } }

@@ -622,3 +622,91 @@ fn native_replay_case() -> Result[Unit,String] {
 test "runner_replays_native_core_tools" {
   if native_replay_case() is Err(e) { panic(e) }
 }
+
+fn tool_entry(r : runtime::Runner,tool : String) -> json::Json {
+  let mut found = json::Json::Null
+  for entry in r.log.state.entries {
+    if c::text(entry,"role")=="tool" && c::text(entry,"tool")==tool { found=entry }
+  }
+  found
+}
+
+fn live_wait_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  let start = v.time
+  reply(r,Ok(answer("shell.run",c::obj([("command",c::str("build"))]),60L)))?
+  require(v.jobs.length()==1 && !r.log.state.auto_wait.is_null(),"auto-wait armed")
+  let inv = r.log.state.pending_tools[0]
+  require(c::count(inv,"started_at_ms",-1L)==start,"start time comes from StepCompleted")
+  let id = c::text(inv,"invocation_id")
+  let log = c::text(v.jobs[0],"log")
+  // The writer is mid-character: the last byte of "é" is not on disk yet.
+  let raw = "compiling\n\u{e9}".to_bytes()
+  v.files.set(log,raw.slice(0,raw.length()-1))
+  v.mtimes.set(log,start+20000L)
+  v.time=start+60000L
+  r.drive()?
+  require(r.log.state.auto_wait.is_null() && v.models.length()==2,"auto-wait timed out into the next step")
+  let pending = c::field(tool_entry(r,"shell.run"),"data")
+  require(c::enabled(pending,"pending") && c::count(pending,"elapsed_s")==60L && c::count(pending,"idle_s")==40L,"elapsed and idle "+c::encode(pending))
+  require(c::count(pending,"output_bytes")==(raw.length()-1).to_int64() && c::text(pending,"path")==log,"size and path")
+  require(c::text(pending,"tail")=="compiling\n","UTF-8-safe tail "+c::encode(pending))
+  let want = "[running invocation_id="+id+" elapsed=60s output_bytes="+(raw.length()-1).to_string()+" idle=40s log="+log+"]\ncompiling\n\n"+
+  "Still running in background. Use call tool=\"wait\" {\"seconds\":N} to wait, or tool=\"tool.cancel\" {\"invocation_id\":\""+id+"\"} to stop it (cancel if idle/stuck)."
+  require(m::wire_tool_result(tool_entry(r,"shell.run"))==want,"pending wire text "+m::wire_tool_result(tool_entry(r,"shell.run")))
+  // Replay folds the recorded snapshot back to the same state.
+  let sid = r.log.state.session_id
+  let entries = c::encode(c::arr(r.log.state.entries))
+  r.log.close()
+  let replayed = runtime::open_session(v.ports(),c::put(c::put(config(),"session_id",c::str(sid)),"recover_only",c::flag(true)),tools::registry(c::obj()))?
+  require(c::encode(c::arr(replayed.log.state.entries))==entries,"deterministic replay")
+  replayed.log.close()
+  Ok(())
+}
+
+test "runner_reports_live_progress_on_auto_wait_timeout" {
+  if live_wait_case() is Err(e) { panic(e) }
+}
+
+fn explicit_wait_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  let start = v.time
+  reply(r,Ok(answer("shell.run",c::obj([("command",c::str("build"))]),0L)))?
+  let id = c::text(r.log.state.pending_tools[0],"invocation_id")
+  let log = c::text(v.jobs[0],"log")
+  require(v.models.length()==2,"zero window delivers the placeholder at once")
+  require(c::count(c::field(tool_entry(r,"shell.run"),"data"),"output_bytes",-1L)==-1L,"no log yet keeps the old placeholder fields")
+  v.time=start+5000L
+  reply(r,Ok(answer("wait",c::obj([("seconds",c::num(30L))]),120L)))?
+  v.files.set(log,"".to_bytes())
+  v.time=start+35000L
+  r.drive()?
+  let data = c::field(tool_entry(r,"wait"),"data")
+  let running = c::items(data,"running")
+  require(c::enabled(data,"timed_out") && running.length()==1,"wait reports running tools "+c::encode(data))
+  let snap = running[0]
+  require(c::text(snap,"invocation_id")==id && c::text(snap,"tool")=="shell.run" && c::count(snap,"elapsed_s")==35L,"snapshot identity")
+  require(c::count(snap,"output_bytes")==0L && c::count(snap,"idle_s")==35L && c::text(snap,"tail")=="","an empty log is idle since start")
+  let want = "[wait timed_out=true running=1]\n--- invocation_id="+id+" tool=shell.run elapsed=35s output_bytes=0 idle=35s log="+log+" ---\n(no output yet)\n"+
+  "(Use call tool=\"wait\" {\"seconds\":N} to keep waiting, or tool=\"tool.cancel\" {\"invocation_id\":\"<id>\"} if idle/stuck.)"
+  require(m::wire_tool_result(tool_entry(r,"wait"))==want,"wait wire text "+m::wire_tool_result(tool_entry(r,"wait")))
+  r.log.close()
+  // A wait with nothing else running keeps the original shape.
+  let plain = virtual()
+  let q = open(plain,"")?
+  q.handle(input("prompt",1L))?
+  reply(q,Ok(answer("wait",c::obj([("seconds",c::num(1L))]),120L)))?
+  plain.time+=1000L
+  q.drive()?
+  require(c::encode(c::field(tool_entry(q,"wait"),"data"))=="{\"timed_out\":true}","plain timeout "+c::encode(tool_entry(q,"wait")))
+  q.log.close()
+  Ok(())
+}
+
+test "runner_reports_running_tools_on_wait_timeout" {
+  if explicit_wait_case() is Err(e) { panic(e) }
+}

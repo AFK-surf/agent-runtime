@@ -87,6 +87,28 @@ fn log_preview(w : World,log : String,size : Int64) -> Result[String,String] {
   Ok(head.to_string()+"\n... ["+omitted.to_string()+" bytes omitted; full log: "+log+"] ...\n"+back.to_string())
 }
 
+/// Bytes read from the end of a running shell log for a progress snapshot.
+pub let LIVE_TAIL_BYTES : Int = 4096
+
+/// Read-only probe of a running shell log: `(size, mtime_ms, last 4 KiB)`,
+/// or None when it is missing or not a regular file.
+pub fn probe_log(w : World,path : String) -> Option[(Int64,Int64,Bytes)] {
+  let meta = match fs::stat(w,path) { Ok(m) => m; Err(_) => return None }
+  if !(meta.kind is fs::FileKind::File) { return None }
+  let n = if meta.size>LIVE_TAIL_BYTES.to_int64() { LIVE_TAIL_BYTES } else { meta.size.to_int() }
+  match disk_read(w,path,meta.size-n.to_int64(),n) {
+    Ok(raw) => Some((meta.size,meta.mtime_ms,raw))
+    Err(_) => None
+  }
+}
+
+/// Text of a live log tail: a sequence cut at either end by the bounded read or
+/// a writer mid-character is dropped; anything else that is not UTF-8 is binary.
+pub fn live_tail(raw : Bytes) -> String {
+  let text = utf8_head(utf8_back(raw))
+  if websocket::validate_utf8(text) { text.to_string() } else { "Binary output in artifact" }
+}
+
 /// Drops a multi-byte UTF-8 sequence cut at the end of `raw`.
 fn utf8_head(raw : Bytes) -> Bytes {
   let n = raw.length()

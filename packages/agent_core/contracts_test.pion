@@ -131,3 +131,31 @@ test "m3_restarted_turn_has_new_overflow_budget" {
   let failed = fold(next,SessionEvent::StepFailed(obj([("error",obj([("failure_reason",str("context"))]))])))
   require(decide(failed,facts(failed,0L,[])) is Decision::StartStep("Compaction"),"new budget")
 }
+
+test "contracts_auto_wait_live_snapshot" {
+  let inv = obj([("invocation_id",str("i")),("tool",str("shell.run")),("provider_id",str("p"))])
+  let other = obj([("invocation_id",str("j")),("tool",str("file.read")),("provider_id",str("q"))])
+  let completed = SessionEvent::StepCompleted(obj([("step_id",str("a")),("purpose",str("Conversation")),("invocations",arr([inv,other])),
+    ("completed_at_ms",num(5000L)),("auto_wait_deadline_ms",num(65000L))]))
+  let s = fold(active(),completed)
+  require(count(s.pending_tools[0],"started_at_ms")==5000L && count(s.pending_tools[1],"started_at_ms")==5000L,"start time from the event")
+  let plain = fold(s,SessionEvent::AutoWaitEnded(obj([("step_id",str("a")),("reason",str("TimedOut")),("ended_at_ms",num(65000L))])))
+  require(plain.auto_wait.is_null() && plain.pending_tools[0].get("live").is_none(),"old events stay compatible")
+  let legacy = encode(field(result_entry(plain.pending_tools[0]),"data"))
+  require(legacy=="{\"pending\":true,\"invocation_id\":\"i\",\"message\":\"Still running in background. Use call with tool=\\\"wait\\\" and arguments={\\\"seconds\\\":N} to wait for completion (do not run shell sleep), or tool=\\\"tool.cancel\\\" to stop it.\"}","legacy placeholder "+legacy)
+  let snap = obj([("invocation_id",str("i")),("tool",str("shell.run")),("action",str("build")),("elapsed_s",num(60L)),
+    ("output_bytes",num(12L)),("idle_s",num(3L)),("path",str("/a/live-i.log")),("tail",str("compiling\n"))])
+  let stray = obj([("invocation_id",str("x")),("tool",str("shell.run")),("elapsed_s",num(1L))])
+  let ended = SessionEvent::AutoWaitEnded(obj([("step_id",str("a")),("reason",str("TimedOut")),("ended_at_ms",num(65000L)),("running",arr([snap,stray]))]))
+  let next = fold(s,ended)
+  require(event_json(ended).get_array("running").unwrap_or([]).length()==2,"event keeps running")
+  let live = field(next.pending_tools[0],"live")
+  require(count(live,"elapsed_s")==60L && text(live,"tail")=="compiling\n" && live.get("invocation_id").is_none(),"snapshot attached")
+  require(next.pending_tools[1].get("live").is_none(),"unmatched tools unchanged")
+  let data = field(result_entry(next.pending_tools[0]),"data")
+  require(enabled(data,"pending") && text(data,"invocation_id")=="i" && count(data,"output_bytes")==12L && count(data,"idle_s")==3L &&
+    text(data,"path")=="/a/live-i.log" && text(data,"message").starts_with("Still running in background."),"projection merges live "+encode(data))
+  require(data.get("action").is_none() && data.get("tool").is_none(),"identity stays outside data")
+  // Replaying the same events gives the same state.
+  require(encode(event_json(snapshot(fold(fold(active(),completed),ended))))==encode(event_json(snapshot(next))),"deterministic fold")
+}

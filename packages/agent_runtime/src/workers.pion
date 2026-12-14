@@ -88,7 +88,12 @@ fn settle_controls(r : Runner,now : Int64) -> Result[Unit,String] {
       if timed {
         r.log.commit([c::SessionEvent::DeadlineReached(c::obj([("kind",c::str("ExplicitWait")),("reached_at_ms",c::num(now))]))])?
       }
-      r.tool_done(tools::terminal(inv,if cancelled { "Cancelled" } else { "Succeeded" },c::obj([("timed_out",c::flag(timed))]),now))?
+      let mut data = c::obj([("timed_out",c::flag(timed))])
+      if timed && !cancelled {
+        let running = running_snapshots(r,now)
+        if running.length()>0 { data=c::put(data,"running",c::arr(running)) }
+      }
+      r.tool_done(tools::terminal(inv,if cancelled { "Cancelled" } else { "Succeeded" },data,now))?
     }
   }
   for id in c::keys(r.cancelling) {

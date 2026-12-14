@@ -580,3 +580,32 @@ test "file_grep_reports_clipped_files" (w : World) {
   require(c::items(full,"entries").length()==1 && !c::enabled(full,"truncated"),"exactly 2 MiB is not clipped")
   let _ = fs::remove_all(w,dir)
 }
+
+test "live_log_probe_reads_a_bounded_utf8_tail" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"live-probe-*").unwrap_or("")
+  require(dir!="","temp dir")
+  let log = dir+"/live.log"
+  require(probe_log(w,log).is_none() && probe_log(w,dir).is_none(),"missing or non-regular log")
+  // "é" first puts the bounded read's first byte inside a character; a
+  // trailing lead byte is a writer mid-character.
+  let body = StringBuilder::new()
+  body.write_string("\u{e9}")
+  for i in 0..4090 { body.write_string("a") }
+  body.write_string("tail\u{e9}")
+  let raw = body.to_string().to_bytes()
+  let _ = fs::write_file(w,log,raw.slice(0,raw.length()-1))
+  match probe_log(w,log) {
+    Some((size,mtime,tail)) => {
+      require(size==4097L && mtime>0L && tail.length()==LIVE_TAIL_BYTES,"bounded read")
+      let text = live_tail(tail)
+      require(text.length()==4094 && text.ends_with("atail") && text.starts_with("a"),"cut sequences dropped at both ends")
+    }
+    None => panic("probe")
+  }
+  let bad = StringBuilder::new()
+  bad.write_string("x")
+  bad.write_byte(255.to_byte())
+  bad.write_string("y")
+  require(live_tail("x\ny".to_bytes())=="x\ny" && live_tail(bad.to_bytes())=="Binary output in artifact","binary tail")
+  let _ = fs::remove_all(w,dir)
+}

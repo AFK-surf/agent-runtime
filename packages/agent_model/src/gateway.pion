@@ -125,7 +125,26 @@ pub fn wire_tool_result(entry : json::Json) -> String {
   let tool = c::text(entry,"tool")
   let data = c::field(entry,"data")
   let outcome = c::text(entry,"outcome")
+  if outcome=="" && data.get_bool("pending")==Some(true) && running_text(data,"",false) is Some(body) {
+    let id = c::text(data,"invocation_id")
+    return "[running invocation_id="+id+" "+body+"\nStill running in background. Use call tool=\"wait\" {\"seconds\":N} to wait, or tool=\"tool.cancel\" {\"invocation_id\":\""+id+"\"} to stop it (cancel if idle/stuck)."
+  }
   if (outcome!="" && outcome!="Succeeded") || data.get("error").is_some() || data.get("pending").is_some() { return c::encode(data) }
+  if tool=="wait" && data.get_bool("timed_out")==Some(true) && data.get_array("running") is Some(items) && items.length()>0 {
+    let out = StringBuilder::new()
+    out.write_string("[wait timed_out=true running="+items.length().to_string()+"]")
+    let mut ok = true
+    for item in items {
+      match running_text(item,c::text(item,"tool"),true) {
+        Some(body) => out.write_string("\n--- invocation_id="+c::text(item,"invocation_id")+" "+body)
+        None => ok=false
+      }
+    }
+    if ok {
+      out.write_string("\n(Use call tool=\"wait\" {\"seconds\":N} to keep waiting, or tool=\"tool.cancel\" {\"invocation_id\":\"<id>\"} if idle/stuck.)")
+      return out.to_string()
+    }
+  }
   if tool=="file.read" && data.get_str("content") is Some(body) {
     let size = c::count(data,"size").to_string()
     let eof = c::enabled(data,"eof")
@@ -146,6 +165,23 @@ pub fn wire_tool_result(entry : json::Json) -> String {
     if listing_lines(tool,data) is Some(text) { return text }
   }
   c::encode(data)
+}
+
+/// The header remainder and tail of one live progress snapshot:
+/// `[tool=<t> ]elapsed=<N>s output_bytes=<B> idle=<M>s log=<path>]` (pending
+/// form) or `... ---` (wait form) followed by the tail on the next line, or
+/// None when any field is missing, mistyped or would forge a header line.
+fn running_text(snap : json::Json,tool : String,listed : Bool) -> Option[String] {
+  let id = snap.get_str("invocation_id")?
+  let path = snap.get_str("path")?
+  let tail = snap.get_str("tail")?
+  let elapsed = snap.get_i64("elapsed_s")?
+  let bytes = snap.get_i64("output_bytes")?
+  let idle = snap.get_i64("idle_s")?
+  if id=="" || has_newline(id) || has_newline(path) || has_newline(tool) || (listed && tool=="") { return None }
+  let head = (if listed { "tool="+tool+" " } else { "" })+"elapsed="+elapsed.to_string()+"s output_bytes="+bytes.to_string()+
+  " idle="+idle.to_string()+"s log="+path+(if listed { " ---" } else { "]" })
+  Some(head+"\n"+(if tail=="" { "(no output yet)" } else { tail }))
 }
 
 /// One text line per listed entry, or None when any entry is malformed:

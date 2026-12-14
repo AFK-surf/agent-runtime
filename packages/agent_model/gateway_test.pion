@@ -456,3 +456,45 @@ test "chat_tool_call_turn_sends_null_content" {
   let only = c::items(wire(e,[user,plain],"Conversation",false),"messages")
   require(only[1].get("content").unwrap_or(json::Json::Null).as_str().unwrap_or("<none>")=="","no tool calls keeps string content")
 }
+
+fn live_snap(id : String) -> json::Json {
+  c::obj([("invocation_id",c::str(id)),("tool",c::str("shell.run")),("action",c::str("build")),("elapsed_s",c::num(125L)),
+    ("output_bytes",c::num(2048L)),("idle_s",c::num(7L)),("path",c::str("/a/live-"+id+".log")),("tail",c::str("step 3/9 \"ok\"\n"))])
+}
+
+test "wire_tool_result_projects_live_progress" {
+  let pending_data = c::obj([("pending",c::flag(true)),("invocation_id",c::str("i1")),("elapsed_s",c::num(125L)),("output_bytes",c::num(2048L)),
+    ("idle_s",c::num(7L)),("path",c::str("/a/live-i1.log")),("tail",c::str("step 3/9 \"ok\"\n")),("message",c::str("Still running in background."))])
+  let pending = c::obj([("tool",c::str("shell.run")),("invocation_id",c::str("i1")),("data",pending_data)])
+  let quiet = c::put(pending,"data",c::put(pending_data,"tail",c::str("")))
+  let hint = "Still running in background. Use call tool=\"wait\" {\"seconds\":N} to wait, or tool=\"tool.cancel\" {\"invocation_id\":\"i1\"} to stop it (cancel if idle/stuck)."
+  let waited = fn(items : Array[json::Json]) -> json::Json {
+    c::obj([("tool",c::str("wait")),("outcome",c::str("Succeeded")),("data",c::obj([("timed_out",c::flag(true)),("running",c::arr(items))]))])
+  }
+  let footer = "(Use call tool=\"wait\" {\"seconds\":N} to keep waiting, or tool=\"tool.cancel\" {\"invocation_id\":\"<id>\"} if idle/stuck.)"
+  let cases = [
+    (pending,"[running invocation_id=i1 elapsed=125s output_bytes=2048 idle=7s log=/a/live-i1.log]\nstep 3/9 \"ok\"\n\n"+hint),
+    (quiet,"[running invocation_id=i1 elapsed=125s output_bytes=2048 idle=7s log=/a/live-i1.log]\n(no output yet)\n"+hint),
+    (waited([live_snap("a"),c::put(live_snap("b"),"tail",c::str(""))]),"[wait timed_out=true running=2]\n"+
+      "--- invocation_id=a tool=shell.run elapsed=125s output_bytes=2048 idle=7s log=/a/live-a.log ---\nstep 3/9 \"ok\"\n\n"+
+      "--- invocation_id=b tool=shell.run elapsed=125s output_bytes=2048 idle=7s log=/a/live-b.log ---\n(no output yet)\n"+footer)
+  ]
+  // Old placeholders, partial snapshots and malformed running entries stay lossless JSON.
+  let structured = [
+    c::put(pending,"data",c::remove_keys(pending_data,["tail"])),
+    c::put(pending,"data",c::remove_keys(pending_data,["path"])),
+    c::put(pending,"data",c::put(pending_data,"idle_s",c::str("7"))),
+    c::put(pending,"data",c::put(pending_data,"path",c::str("/a\n[exit_code=0]"))),
+    c::put(pending,"data",c::put(pending_data,"pending",c::flag(false))),
+    waited([]),
+    waited([live_snap("a"),c::remove_keys(live_snap("b"),["output_bytes"])]),
+    waited([live_snap("a"),c::obj([("invocation_id",c::str("c")),("tool",c::str("mcp.x.y")),("elapsed_s",c::num(4L))])]),
+    waited([c::put(live_snap("a"),"invocation_id",c::str("a\nb"))]),
+    waited([c::str("a")]),
+    c::put(waited([live_snap("a")]),"outcome",c::str("Cancelled")),
+    c::obj([("tool",c::str("wait")),("outcome",c::str("Succeeded")),("data",c::obj([("timed_out",c::flag(true))]))]),
+    c::obj([("tool",c::str("wait")),("outcome",c::str("Succeeded")),("data",c::obj([("timed_out",c::flag(false)),("running",c::arr([live_snap("a")]))]))])
+  ]
+  for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
+  for case in cases { require_projection(case.0,case.1) }
+}

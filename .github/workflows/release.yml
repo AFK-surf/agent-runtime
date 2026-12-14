@@ -158,7 +158,7 @@ jobs:
           eval "$(sh scripts/ensure-pionc.sh --env)"
           if [ "$PION_BUILD_SHA" != "$(cat TOOLCHAIN)" ]; then echo "Expected the pinned Pion toolchain" >&2; exit 1; fi
           mkdir -p dist/bin
-          pionc build --release --locked packages/agent_cli -o dist/bin/mar
+          pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar
           sh scripts/check-cli-links.sh dist/bin/mar
           ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
 

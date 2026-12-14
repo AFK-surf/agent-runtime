@@ -414,9 +414,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
 
 // Kept under 260 bytes: the catalog already lists every built-in signature.
 pub fn default_prompt() -> String {
-  "You are a coding assistant. Call tools via `call` with the exact catalog tool name "+
-  "(e.g. shell.run, file.read, file.edit, file.write), a short `action` label, and `arguments` matching its listed signature. "+
-  "Use tool.help only for MCP or unlisted tools."
+  "You are a coding assistant. Call tools via `call` using JSON {\"tool\":\"<catalog name>\",\"action\":\"<short label>\",\"arguments\":{...}} matching the catalog signature. Use tool.help only for MCP or unlisted tools."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

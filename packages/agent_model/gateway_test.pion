@@ -161,4 +161,10 @@ test "call_replay_arguments" {
   require(arguments(ok).eq(expected),"successful call envelope unchanged")
   let desc = c::text(tool_definition(),"description")
   require(desc=="Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.","call description")
+  let params = c::encode(c::field(tool_definition(),"parameters"))
+  let schema =
+  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0}},"required":["tool","action","arguments"],"additionalProperties":false}
+  let minimal = c::decode(schema).unwrap_or(json::Json::Null)
+  require(c::field(tool_definition(),"parameters").eq(minimal),"call schema stays minimal")
+  require(!params.contains("description"),"no field-level descriptions in call schema")
 }

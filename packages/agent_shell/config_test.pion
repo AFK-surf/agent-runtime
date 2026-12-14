@@ -312,5 +312,6 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
 test "default_prompt_names_call_contract" {
   let prompt = default_prompt()
   require(prompt.length()<260,"default prompt stays compact")
-  require(prompt.contains("`call`") && prompt.contains("shell.run") && prompt.contains("tool.help"),"default prompt names the call contract")
+  require(prompt.contains("`call`") && prompt.contains("tool.help"),"default prompt names the call contract")
+  require(prompt.contains("\"tool\"") && prompt.contains("\"action\"") && prompt.contains("\"arguments\""),"default prompt shows the JSON skeleton keys")
 }

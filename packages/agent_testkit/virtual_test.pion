@@ -114,6 +114,37 @@ test "quiesce_graceful_shutdown_and_runner_tool_arg_repair" {
   if quiesce_and_repair_case() is Err(e) { panic(e) }
 }
 
+fn split_call(tool : String,action : String,args : json::Json) -> json::Json {
+  let body = c::obj([("tool",c::str(tool)),("action",c::str(action)),("arguments",args)])
+  let call = c::obj([("id",c::str("provider-1")),("name",c::str("call")),("arguments",c::str(c::encode(body)))])
+  c::obj([("assistant_text",c::str("answer")),("provider_calls",c::arr([call])),("usage",c::obj([("input_tokens",c::num(37L))]))])
+}
+
+fn split_tool_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(split_call("shell","run",c::obj([("cmd",c::str("echo hi"))]))))?
+  require(v.jobs.length()==1,"split shell.run dispatched")
+  let inv = c::field(v.jobs[0],"inv")
+  require(c::text(inv,"tool")=="shell.run" && c::text(inv,"action")=="run","rejoined tool name")
+  require(c::text(c::field(inv,"arguments"),"command")=="echo hi","alias repaired after rejoin")
+  r.log.close()
+
+  let u = virtual()
+  let other = open(u,"")?
+  other.handle(input("prompt",1L))?
+  reply(other,Ok(split_call("foo","bar",c::obj())))?
+  require(u.jobs.length()==0,"unknown tool not dispatched")
+  require(c::encode(c::arr(c::project(other.log.state,true))).contains("Unknown tool"),"unknown tool reported")
+  other.log.close()
+  Ok(())
+}
+
+test "runner_rejoins_split_tool_name" {
+  if split_tool_case() is Err(e) { panic(e) }
+}
+
 fn wait_case() -> Result[Unit,String] {
   let v = virtual()
   let r = open(v,"")?

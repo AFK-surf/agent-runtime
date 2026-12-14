@@ -43,6 +43,8 @@ pub fn files(w : World) -> m::FileSystem {
     size:fn(path : String) -> Result[Int64,String] { let meta = fs::stat(w,path)?; Ok(meta.size) },
     read:fn(path : String,pos : Int64,n : Int) -> Result[Bytes,String] { disk_read(w,path,pos,n) },
     write:fn(path : String,b : Bytes,exclusive : Bool) -> Result[Unit,String] {
+      let parent = parent_dir(path)
+      if parent!="" && fs::stat(w,parent).is_err() { fs::create_dir_all(w,parent)? }
       if exclusive {
         let f = fs::create_new(w,path)?
         let result = fs::write_all(w,f,b)
@@ -63,6 +65,16 @@ pub fn files(w : World) -> m::FileSystem {
   }
 }
 
+/// The directory part of `path`, or "" for a bare name or a path directly
+/// under the filesystem root, so the root itself is never created.
+pub fn parent_dir(path : String) -> String {
+  let mut end = path.length()
+  while end>0 && path.code_unit_at(end-1)!=47 && path.code_unit_at(end-1)!=92 { end -= 1 }
+  while end>0 && (path.code_unit_at(end-1)==47 || path.code_unit_at(end-1)==92) { end -= 1 }
+  if end==0 || (end==2 && path.code_unit_at(1)==58) { return "" }
+  path.slice(0,end)
+}
+
 pub fn resolve(root : String,path : String) -> String {
   if path.starts_with("/") || (path.length()>2 && path.code_unit_at(1)==58) { path } else { root+"/"+path }
 }
@@ -78,7 +90,7 @@ pub fn image_mime(bytes : Bytes) -> String {
 
 fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json::Json,String] {
   let offset = c::count(args,"offset")
-  let limit = c::count(args,"limit",8192L)
+  let limit = c::count(args,"limit",32768L)
   if offset<0L || limit<=0L || limit>1048576L { return Err("invalid byte range") }
   let size = io.size(path)?
   let mime = image_mime(io.read(path,0L,12)?)
@@ -154,7 +166,10 @@ pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Jso
       if bytes.length()>16777216 || !websocket::validate_utf8(bytes) { return Err("edit requires UTF-8 up to 16 MiB") }
       let src = bytes.to_string()
       let n = src.split(old).length()-1
-      if n==0 || (n>1 && !c::enabled(args,"all")) { return Err("edit conflict") }
+      if n==0 { return Err("edit conflict: old text not found in "+path) }
+      if n>1 && !c::enabled(args,"all") {
+        return Err("edit conflict: old text matched "+n.to_string()+" times; provide more context or set all:true")
+      }
       content=src.replace(old,c::text(args,"new"))
     } else if args.get_str("content").is_none() { return Err("missing content") }
     io.write(path,content.to_bytes(),c::enabled(args,"create_new"))?

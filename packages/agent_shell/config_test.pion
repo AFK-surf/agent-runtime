@@ -289,7 +289,7 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
   for name in ["opencode-go","opencode-zen"] {
     let p = preset(name)
     require(c::text(p,"protocol")=="openai_chat" && c::text(p,"default_model")=="deepseek-v4.1-flash","preset model "+name)
-    require(c::count(p,"context_window")==128000L && c::count(p,"max_output_tokens")==8192L,"preset limits "+name)
+    require(c::count(p,"context_window")==128000L && c::count(p,"max_output_tokens")==32768L,"preset limits "+name)
     let caps = c::field(p,"capabilities")
     require(c::enabled(caps,"image") && c::enabled(caps,"parallel_tool_calls"),"preset capabilities "+name)
     require(c::text(c::field(p,"headers"),"x-opencode-session")=="mar","preset session header "+name)
@@ -307,4 +307,10 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
     }
     Err(e) => panic(e)
   }
+}
+
+test "default_prompt_names_call_contract" {
+  let prompt = default_prompt()
+  require(prompt.length()<260,"default prompt stays compact")
+  require(prompt.contains("`call`") && prompt.contains("shell.run") && prompt.contains("tool.help"),"default prompt names the call contract")
 }

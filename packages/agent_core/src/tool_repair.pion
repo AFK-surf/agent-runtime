@@ -6,6 +6,7 @@ pub enum RepairKind {
   TextAsBool
   MarkdownAutolinkPath
   BareStringForArray
+  AliasField
 }
 
 pub enum RepairOutcome {
@@ -84,6 +85,32 @@ fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
     ])
     _ => None
   }
+}
+
+/// Unambiguous alias spellings for a canonical built-in field, taken from
+/// other agent harnesses' parameter names.
+fn field_aliases(tool : String, field : String) -> Array[String] {
+  match (tool, field) {
+    ("file.read", "path") | ("file.write", "path") | ("file.edit", "path") => ["file_path"]
+    ("file.list", "path") | ("file.glob", "path") | ("file.grep", "path") => ["file_path"]
+    ("file.edit", "old") => ["old_string", "old_text"]
+    ("file.edit", "new") => ["new_string", "new_text"]
+    ("shell.run", "command") => ["cmd"]
+    _ => []
+  }
+}
+
+/// A known alias standing in for an absent canonical field means the call is
+/// not valid as sent, even when that field is optional: the alias would
+/// otherwise be silently ignored (e.g. `file.list {file_path}` listing ".").
+fn alias_pending(tool : String, args : json::Json, specs : Array[FieldSpec]) -> Bool {
+  for spec in specs {
+    if args.get(spec.name).is_some() { continue }
+    for alias in field_aliases(tool, spec.name) {
+      if args.get(alias).is_some() { return true }
+    }
+  }
+  false
 }
 
 fn parse_strict_i64(raw : String) -> Option[Int64] {
@@ -173,6 +200,7 @@ fn repair_eq(a : RepairKind, b : RepairKind) -> Bool {
     (TextAsBool, TextAsBool) => true
     (MarkdownAutolinkPath, MarkdownAutolinkPath) => true
     (BareStringForArray, BareStringForArray) => true
+    (AliasField, AliasField) => true
     _ => false
   }
 }
@@ -190,10 +218,30 @@ pub fn repair_builtin_tool_args(tool : String, args : json::Json) -> RepairOutco
     None => return RepairOutcome::Valid
   }
   if args.as_obj().is_none() { return RepairOutcome::Invalid }
-  if schema_valid(args, specs) { return RepairOutcome::Valid }
+  if schema_valid(args, specs) && !alias_pending(tool, args, specs) { return RepairOutcome::Valid }
 
   let mut next = args
   let repairs : Array[RepairKind] = []
+
+  // 0. AliasField: rename only when the canonical field is absent and exactly
+  // one alias is present; never overwrite or guess between two aliases.
+  for spec in specs {
+    if next.get(spec.name).is_some() { continue }
+    let present : Array[String] = []
+    for alias in field_aliases(tool, spec.name) {
+      if next.get(alias).is_some() { present.push(alias) }
+    }
+    if present.length() == 1 {
+      let alias = present[0]
+      match next.get(alias) {
+        Some(v) => {
+          next = put(remove_keys(next, [alias]), spec.name, v)
+          record_repair(repairs, RepairKind::AliasField)
+        }
+        None => ()
+      }
+    }
+  }
 
   // 1. NullForOptional
   for spec in specs {
@@ -263,7 +311,7 @@ pub fn repair_builtin_tool_args(tool : String, args : json::Json) -> RepairOutco
     }
   }
 
-  if repairs.length() > 0 && schema_valid(next, specs) {
+  if repairs.length() > 0 && schema_valid(next, specs) && !alias_pending(tool, next, specs) {
     RepairOutcome::Repaired(next, repairs)
   } else {
     RepairOutcome::Invalid

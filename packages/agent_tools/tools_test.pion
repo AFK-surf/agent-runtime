@@ -430,6 +430,23 @@ test "file_edit_refuses_ambiguous_fallbacks" (w : World) {
   let _ = fs::remove_all(w,dir)
 }
 
+test "file_edit_refuses_overlapping_matches" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-edit-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  // "aa" matches "aaa" at offsets 0 and 1, so neither entry may pick one.
+  require(io.write(dir+"/a.txt","aaa".to_bytes(),true).is_ok(),"seed")
+  for old in ["aa","1|aa"] {
+    let args = c::obj([("path",c::str("a.txt")),("old",c::str(old)),("new",c::str("X"))])
+    match file_tool(io,dir,"file.edit",args) {
+      Err(e) => require(e.starts_with("edit conflict: old text matched 2 times") && e.contains("all:true"),"overlap "+old+": "+e)
+      Ok(_) => panic("overlapping match accepted for "+old)
+    }
+    require(io.read(dir+"/a.txt",0L,64).unwrap_or(Bytes::new(0)).to_string()=="aaa","file untouched for "+old)
+  }
+  let _ = fs::remove_all(w,dir)
+}
+
 test "file_read_explicit_wide_line_pages_by_bytes" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-read-*").unwrap_or("")
   require(dir!="","temp directory")

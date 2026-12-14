@@ -1,8 +1,38 @@
 import "agent_core" as c
 import "json"
 
-/// Occurrences of `needle` in `text`.
-fn occurrences(text : String,needle : String) -> Int { text.split(needle).length()-1 }
+/// Start positions at which `needle` matches `text`, overlapping starts
+/// included (`"aa"` in `"aaa"` is 2), so an edit is unique only when exactly
+/// one offset matches. Empty `needle` counts 0. KMP keeps it linear with no
+/// substring copies.
+fn occurrences(text : String,needle : String) -> Int {
+  let m = needle.length()
+  if m==0 { return 0 }
+  let first = text.index_of(needle)
+  if first<0 { return 0 }
+  let fail = Array::make(m,0)
+  let mut k = 0
+  let mut i = 1
+  while i<m {
+    let ch = needle.code_unit_at(i)
+    while k>0 && needle.code_unit_at(k)!=ch { k=fail[k-1] }
+    if needle.code_unit_at(k)==ch { k+=1 }
+    fail[i]=k
+    i+=1
+  }
+  let n = text.length()
+  let mut hits = 0
+  k=0
+  i=first
+  while i<n {
+    let ch = text.code_unit_at(i)
+    while k>0 && needle.code_unit_at(k)!=ch { k=fail[k-1] }
+    if needle.code_unit_at(k)==ch { k+=1 }
+    if k==m { hits+=1; k=fail[m-1] }
+    i+=1
+  }
+  hits
+}
 
 /// Length of a line-number prefix (`12|`, `12: `, `12\t`, after optional
 /// spaces) at the start of `line`, or -1 when there is none.

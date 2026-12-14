@@ -133,15 +133,60 @@ fn split_tool_name(r : Runner,tool : String,action : String) -> String {
   if r.registry.definitions.get(joined).is_some() { joined } else { tool }
 }
 
+/// Models sometimes write the `call` tool key as a tool prefix, e.g.
+/// `{"shell":"shell.run",...}`. When `tool` is absent, empty or not a string
+/// and exactly one other top-level key (besides action/arguments/wait) holds a
+/// registered tool name, rename that key to `tool`. Zero or several hits are
+/// left alone so `parse_call` reports the envelope error.
+fn repair_tool_key(r : Runner,args : json::Json) -> json::Json {
+  if args.as_obj().is_none() || c::text(args,"tool")!="" { return args }
+  let mut hits = 0
+  let mut key = ""
+  let mut tool = ""
+  for k in c::keys(args) {
+    if k=="tool" || k=="action" || k=="arguments" || k=="wait" { continue }
+    if args.get_str(k) is Some(v) && r.registry.definitions.get(v).is_some() {
+      hits+=1
+      key=k
+      tool=v
+    }
+  }
+  if hits!=1 { return args }
+  c::put(c::remove_keys(args,[key]),"tool",c::str(tool))
+}
+
+/// A provider call named after a registered tool instead of `call`: either the
+/// full envelope sent under that name (fill in a missing `tool`) or the tool's
+/// own arguments (wrap them, using the tool name as the action). The result
+/// still goes through `parse_call`, repair and `authorize`.
+fn direct_envelope(name : String,args : json::Json) -> json::Json {
+  if c::field(args,"arguments").as_obj().is_some() && c::text(args,"action").trim()!="" {
+    if c::text(args,"tool")=="" { return c::put(args,"tool",c::str(name)) }
+    return args
+  }
+  c::obj([("tool",c::str(name)),("action",c::str(name)),("arguments",args)])
+}
+
 fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
   let out : Array[json::Json] = []
   for call in raw {
-    let args = c::decode(c::text(call,"arguments")).unwrap_or(c::obj())
+    let decoded = c::decode(c::text(call,"arguments"))
+    let mut args = decoded.unwrap_or(c::obj())
+    let blocked = c::enabled(call,"blocked")
+    let name = c::text(call,"name")
+    let mut supported = name=="call"
+    if !blocked {
+      if supported { args=repair_tool_key(r,args) }
+      else if r.registry.definitions.get(name).is_some() && decoded is Ok(value) && value.as_obj().is_some() {
+        args=direct_envelope(name,value)
+        supported=true
+      }
+    }
     let id = r.ports.ids.next()
     let mut inv = c::obj([("invocation_id",c::str(id)),("provider_id",c::str(c::text(call,"id",id))),
       ("tool",c::str(c::text(args,"tool","invalid"))),("arguments",c::field(args,"arguments")),("action",c::str(c::text(args,"action")))])
-    if c::enabled(call,"blocked") { inv=c::put(inv,"error",c::str("Tool arguments contain a configured credential")) }
-    else if c::text(call,"name")!="call" { inv=c::put(inv,"error",c::str("Only call is supported")) }
+    if blocked { inv=c::put(inv,"error",c::str("Tool arguments contain a configured credential")) }
+    else if !supported { inv=c::put(inv,"error",c::str("Only call is supported")) }
     else {
       match c::parse_call(args) {
         Err(e) => inv=c::put(inv,"error",c::str(e))

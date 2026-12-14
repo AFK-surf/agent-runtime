@@ -20,8 +20,19 @@ pub fn parse_call(value : json::Json) -> Result[Call,String] {
   for i in 0..action.length() {
     if (action.code_unit_at(i) & 192) != 128 { chars += 1 }
   }
-  if name == "" || chars == 0 || chars > 80 || args.as_obj().is_none() {
-    return Err("call requires tool, action (1–80 characters) and arguments object")
+  let problem = if name == "" {
+    if value.get("tool") is Some(_) { "\"tool\" must be a non-empty string" } else { "missing \"tool\"" }
+  } else if chars == 0 {
+    if value.get("action") is Some(_) { "invalid \"action\" length" } else { "missing \"action\"" }
+  } else if chars > 80 {
+    "invalid \"action\" length"
+  } else if args.is_null() {
+    "missing \"arguments\""
+  } else if args.as_obj().is_none() {
+    "\"arguments\" must be an object"
+  } else { "" }
+  if problem != "" {
+    return Err("call requires tool, action (1–80 characters) and arguments object: " + problem)
   }
   let mut wait_ms : Option[Int64] = None
   if value.get("wait") is Some(wval) && !wval.is_null() {

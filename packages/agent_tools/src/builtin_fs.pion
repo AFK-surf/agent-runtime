@@ -89,7 +89,8 @@ pub fn image_mime(bytes : Bytes) -> String {
 }
 
 /// Read whole lines `start_line..start_line+line_count-1` (1-based) as
-/// `<line_no>|<text>`, stopping at a complete line before 32 KiB.
+/// `<line_no>|<text>`, stopping at a complete line before 32 KiB. A first
+/// line that alone exceeds 32 KiB is refused so the caller pages by bytes.
 fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -> Result[json::Json,String] {
   let start = c::count(args,"start_line",1L)
   let count = c::count(args,"line_count",2000L)
@@ -109,7 +110,10 @@ fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -
   let mut n = start
   while n<=last {
     let row = n.to_string()+"|"+lines[(n-1L).to_int()]+"\n"
-    if out.length()+row.length()>32768 && n>start { break }
+    if out.length()+row.length()>32768 {
+      if n>start { break }
+      return Err("line "+start.to_string()+" exceeds 32 KiB; use byte offset/limit")
+    }
     out.write_string(row)
     end=n
     n+=1L
@@ -148,7 +152,7 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
   if implicit {
     match read_lines(io,path,size,args) {
       Ok(page) => if c::text(page,"content").length()<=32768 { return Ok(page) }
-      Err(e) => if e!="line reads require UTF-8 up to 16 MiB" { return Err(e) }
+      Err(e) => if e!="line reads require UTF-8 up to 16 MiB" && !e.ends_with("exceeds 32 KiB; use byte offset/limit") { return Err(e) }
     }
   }
   let b = io.read(path,offset,limit.to_int())?
@@ -156,6 +160,17 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
   let data = c::obj([("size",c::num(size)),("next_offset",c::num(next)),("eof",c::flag(next>=size))])
   if !websocket::validate_utf8(b) { return Ok(c::put(data,"base64",c::str(base64::encode(b)))) }
   Ok(c::put(data,"content",c::str(b.to_string())))
+}
+
+/// The UTF-8 text `file.grep` scans in one file: its first 2 MiB, cut back to
+/// a whole code point, and whether the file was longer. None when the text is
+/// not UTF-8 (a binary file).
+fn read_grep_chunk(io : m::FileSystem,path : String) -> Result[(Option[String],Bool),String] {
+  let raw = io.read(path,0L,2097153)?
+  let clipped = raw.length()>2097152
+  let b = if clipped { utf8_head(raw.slice(0,2097152)) } else { raw }
+  if !websocket::validate_utf8(b) { return Ok((None,clipped)) }
+  Ok((Some(b.to_string()),clipped))
 }
 
 fn join_path(dir : String,child : String) -> String { if dir=="/" { "/"+child } else { dir+"/"+child } }
@@ -182,19 +197,19 @@ fn included(include : Option[glob::Glob],rel : String,cname : String) -> Bool {
 /// `file.grep` on a single file: match its lines when it is UTF-8 text, no
 /// matches for a binary file, and the original listing error otherwise.
 fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,include : Option[glob::Glob],limit : Int,args : json::Json,list_err : String) -> Result[json::Json,String] {
-  let b = match io.read(root,0L,2097152) {
+  let (chunk,clipped) = match read_grep_chunk(io,root) {
     Ok(v) => v
     Err(_) => return Err(list_err)
   }
   let empty = c::obj([("entries",c::arr([])),("truncated",c::flag(false))])
-  if !websocket::validate_utf8(b) { return Ok(empty) }
+  let text = match chunk { Some(t) => t; None => return Ok(empty) }
   let given = c::text(args,"path").trim()
   let display = if given!="" { given } else { root }
   let parts = root.split("/")
   if !included(include,display,parts[parts.length()-1]) { return Ok(empty) }
   let result : Array[json::Json] = []
-  grep_lines(b.to_string(),display,re,limit,c::enabled(args,"files_only"),result)
-  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(result.length()>=limit))]))
+  grep_lines(text,display,re,limit,c::enabled(args,"files_only"),result)
+  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(clipped || result.length()>=limit))]))
 }
 
 fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Json) -> Result[json::Json,String] {
@@ -223,6 +238,7 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
   let dirs = [root]
   let result : Array[json::Json] = []
   let mut scanned = 0
+  let mut clipped = false
   while dirs.length()>0 && result.length()<limit && scanned<100000 {
     let dir = dirs.pop().unwrap_or(root)
     if name!="file.list" && io.read(join_path(dir,".gitignore"),0L,1048576) is Ok(bytes) {
@@ -249,12 +265,13 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
       let rel = if root=="/" { path.slice(1,path.length()) } else { path.slice(root.length()+1,path.length()) }
       if name=="file.glob" {
         if globber.is_match(rel) { result.push(c::str(rel)) }
-      } else if included(include,rel,c::text(e,"name")) && io.read(path,0L,2097152) is Ok(b) && websocket::validate_utf8(b) {
-        grep_lines(b.to_string(),rel,re,limit,files_only,result)
+      } else if included(include,rel,c::text(e,"name")) && read_grep_chunk(io,path) is Ok((Some(text),cut)) {
+        grep_lines(text,rel,re,limit,files_only,result)
+        if cut { clipped=true }
       }
     }
   }
-  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(scanned>=100000 || result.length()>=limit))]))
+  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(clipped || scanned>=100000 || result.length()>=limit))]))
 }
 
 pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {

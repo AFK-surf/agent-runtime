@@ -7,6 +7,8 @@ import "websocket"
 
 pub struct ProcessSpawner {
   pub run : (String,String,String,Int64,m::Cancellation) -> Result[json::Json,String]
+  /// `shell.run {pty:true}`: (command, cwd, log, timeout, arguments, input link, stop).
+  pub interactive : (String,String,String,Int64,json::Json,PtyLink,m::Cancellation) -> Result[json::Json,String]
 }
 
 fn wait_process(w : World,child : proc::Child,timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
@@ -40,13 +42,18 @@ fn private_options(config : json::Json) -> proc::SpawnOptions {
   opts
 }
 
+fn shell_options(private_env : Bool,protection : json::Json) -> proc::SpawnOptions {
+  let base = if private_env { private_options(protection) } else { proc::spawn_options() }
+  if base.env_set.get("AI_AGENT").is_none() { base.env_set.set("AI_AGENT","mar") }
+  base
+}
+
 pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = [],protection : json::Json = json::Json::Null) -> ProcessSpawner {
   ProcessSpawner::{run:fn(cmd : String,cwd : String,log : String,timeout : Int64,stop : m::Cancellation) -> Result[json::Json,String] {
     if cmd=="" || stop.cancelled() { return Err("missing command or cancelled") }
     let file = fs::create_new(w,log)?
     fs::close(w,file)?
-    let base = if private_env { private_options(protection) } else { proc::spawn_options() }
-    if base.env_set.get("AI_AGENT").is_none() { base.env_set.set("AI_AGENT","mar") }
+    let base = shell_options(private_env,protection)
     let opts = proc::SpawnOptions::{..base,cwd:cwd,new_process_group:true,kill_group_on_reap:true,
       stdout:if private_env { proc::Stdio::Pipe } else { proc::Stdio::Append(log) },
       stderr:if private_env { proc::Stdio::Null } else { proc::Stdio::Append(log) },stdin:proc::Stdio::Null}
@@ -58,15 +65,26 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     if result.is_err() { let _ = proc::child_terminate(w,child,2000) }
     proc::child_close(w,child)
     let (code,outcome) = result?
-    let out = fs::open_append(w,log)?
-    let sync = fs::sync(w,out)
-    fs::close(w,out)?
-    sync?
-    let meta = fs::stat(w,log)?
-    let preview = log_preview(w,log,meta.size)?
-    Ok(c::obj([("exit_code",c::num(code.to_int64())),("path",c::str(log)),("tail",c::str(preview)),("outcome",c::str(outcome)),
-      ("truncated",c::flag(meta.size>(PREVIEW_HEAD+PREVIEW_BACK).to_int64())),("total_bytes",c::num(meta.size))]))
+    shell_result(w,log,code,outcome)
+  },interactive:fn(cmd : String,cwd : String,log : String,timeout : Int64,args : json::Json,link : PtyLink,stop : m::Cancellation) -> Result[json::Json,String] {
+    let result = run_pty(w,cmd,cwd,log,timeout,args,shell_options(private_env,protection),if private_env { secrets } else { [] },link,stop)
+    link.finish()
+    let (code,outcome) = result?
+    shell_result(w,log,code,outcome)
   }}
+}
+
+/// The terminal `shell.run` data once the process has ended: the log is
+/// synced first so the preview and `total_bytes` describe what is on disk.
+fn shell_result(w : World,log : String,code : Int,outcome : String) -> Result[json::Json,String] {
+  let out = fs::open_append(w,log)?
+  let sync = fs::sync(w,out)
+  fs::close(w,out)?
+  sync?
+  let meta = fs::stat(w,log)?
+  let preview = log_preview(w,log,meta.size)?
+  Ok(c::obj([("exit_code",c::num(code.to_int64())),("path",c::str(log)),("tail",c::str(preview)),("outcome",c::str(outcome)),
+    ("truncated",c::flag(meta.size>(PREVIEW_HEAD+PREVIEW_BACK).to_int64())),("total_bytes",c::num(meta.size))]))
 }
 
 let PREVIEW_HEAD : Int = 8192

@@ -1,0 +1,139 @@
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+import "fs"
+import "proc"
+
+fn take(w : World,f : Fixture,label : String) -> Result[(Int,String,json::Json),String] {
+  match take_request(w,f) { Ok(v) => Ok(v); Err(e) => Err(label+": "+e) }
+}
+
+fn pty_run(command : String) -> String {
+  invoke("shell.run",c::obj([("command",c::str(command)),("pty",c::flag(true))]),0L)
+}
+
+fn pty_input(id : String,data : String,settle : Int64) -> String {
+  let mut args = c::obj([("invocation_id",c::str(id)),("settle_ms",c::num(settle))])
+  if data!="" { args=c::put(args,"data",c::str(data)) }
+  invoke("shell.input",args,60L)
+}
+
+/// Starts a PTY `shell.run` in the background and returns its invocation ID
+/// with the held follow-up model request.
+fn start_pty(w : World,f : Fixture,command : String) -> Result[(String,Int,json::Json),String] {
+  let (fd,_,_) = take(w,f,"step2")?
+  respond(w,fd,"text/event-stream",pty_run(command))
+  let started = live_kind(w,f,"start")?
+  let id = c::text(started,"id")
+  if c::text(started,"tool")!="shell.run" || id=="" { return Err("missing PTY invocation") }
+  let (next,_,body) = take(w,f,"step3")?
+  if !c::encode(body).contains("Still running") { tcp_close(w,next); return Err("PTY run did not background") }
+  Ok((id,next,body))
+}
+
+fn interactive_case(w : World,f : Fixture) -> Result[Unit,String] {
+  rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
+  let status = until(w,f,1L,"")?
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let (id,first,_) = start_pty(w,f,"printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"")?
+  // Peek without input until the program is waiting for its line.
+  let mut held = first
+  let mut ready = false
+  for i in 0..20 {
+    respond(w,held,"text/event-stream",pty_input(id,"",300L))
+    let (fd,_,body) = take(w,f,"step4")?
+    held=fd
+    if c::encode(body).contains("READY") { ready=true; break }
+  }
+  if !ready { tcp_close(w,held); return Err("PTY never printed READY") }
+  respond(w,held,"text/event-stream",pty_input(id,"hello-pty\n",3000L))
+  let (reply,_,body) = take(w,f,"step5")?
+  let text = c::encode(body)
+  if !text.contains("ECHO:hello-pty") || !text.contains("[pty invocation_id="+id) { tcp_close(w,reply); return Err("missing PTY reply "+text) }
+  // The target exits during the settle window; its late result notice
+  // reaches the model in this request or, once committed, wakes a wait.
+  let mut last = reply
+  if !text.contains("late-"+id) {
+    respond(w,reply,"text/event-stream",invoke("wait",c::obj([("seconds",c::num(30L))]),60L))
+    let (fd,_,after) = take(w,f,"result")?
+    last=fd
+    if !c::encode(after).contains("late-"+id) { tcp_close(w,fd); return Err("missing PTY result "+c::encode(after)) }
+  }
+  respond(w,last,"text/event-stream",transcript("openai_responses"))
+  let _ = until(w,f,0L,"turn_ended")?
+  // The terminal result lands once the worker has drained and synced the log.
+  let q = store::query(store::disk(w),f.dir,c::text(status,"session_id"))?
+  for attempt in 0..150 {
+    for e in q.after("",200)? {
+      if c::text(e,"type")=="ToolResult" && c::text(e,"invocation_id")==id {
+        let data = c::field(e,"data")
+        if c::text(e,"outcome")!="Succeeded" || c::count(data,"exit_code",-1L)!=0L || !c::text(data,"tail").contains("ECHO:hello-pty") {
+          return Err("PTY result "+c::encode(e))
+        }
+        return Ok(())
+      }
+    }
+    sleep_ms(w,20)
+  }
+  Err("missing PTY result")
+}
+
+test "pty_shell_input_round_trip" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = interactive_case(w,f)
+      cleanup(w,f)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}
+
+fn recovery_case(w : World,f : Fixture) -> Result[Unit,String] {
+  let options = config(f,"openai_responses")
+  rpc_send(w,f,1L,"open",options)?
+  let opened = until(w,f,1L,"")?
+  let session = c::text(opened,"session_id")
+  rpc_send(w,f,2L,"prompt",input(1L))?
+  let script = "printf x >> count; printf 'READY\\n'; IFS= read -r l; printf '%s' \"$l\" >> got"
+  let (id,held,_) = start_pty(w,f,script)?
+  for i in 0..100 {
+    if fs::read_to_string(w,f.dir+"/count") is Ok(_) { break }
+    sleep_ms(w,10)
+  }
+  let pid = proc::child_pid(f.child)
+  if pid<=0 { tcp_close(w,held); return Err("invalid runtime pid") }
+  proc::child_signal_tree(w,f.child,proc::SIGKILL)?
+  let _ = proc::child_wait(w,f.child)?
+  tcp_close(w,held)
+  proc::child_close(w,f.child)
+  f.child=start(w,f.bin,"monoid-rpc")?
+  f.pending=""
+  rpc_send(w,f,3L,"open",c::put(c::put(options,"session_id",c::str(session)),"recover_only",c::flag(true)))?
+  let snapshot = until(w,f,3L,"")?
+  let interrupted = c::items(c::field(snapshot,"recovered"),"interrupted_tools")
+  if interrupted.length()!=1 || interrupted[0].as_str().unwrap_or("")!=id { return Err("PTY not interrupted "+c::encode(snapshot)) }
+  rpc_send(w,f,8L,"retune",c::put(options,"reason",c::str("credential_refresh")))?
+  let _ = until(w,f,8L,"")?
+  rpc_send(w,f,4L,"prompt",input(2L))?
+  let (fd,_,_) = take(w,f,"step7")?
+  respond(w,fd,"text/event-stream",pty_input(id,"late\n",300L))
+  let (reply,_,body) = take(w,f,"step8")?
+  respond(w,reply,"text/event-stream",transcript("openai_responses"))
+  if !c::encode(body).contains("pty invocation is not running") { return Err("input reached a recovered PTY "+c::encode(body)) }
+  let _ = until(w,f,0L,"turn_ended")?
+  if fs::read_to_string(w,f.dir+"/count")? != "x" { return Err("PTY command replayed") }
+  if fs::read_to_string(w,f.dir+"/got").unwrap_or("").contains("late") { return Err("input delivered after recovery") }
+  Ok(())
+}
+
+test "pty_recovery_never_replays_or_accepts_input" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = recovery_case(w,f)
+      cleanup(w,f)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}

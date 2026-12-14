@@ -381,7 +381,8 @@ test "catalog_lists_builtin_signatures" {
   let before = c::field(r.catalog(),"versions")
   let d = c::field(r.catalog(),"descriptions")
   require(c::text(d,"file.edit").ends_with(" {path:string,old?:string,new?:string,all?:boolean,edits?:{old:string,new:string,all?:boolean}[]}"),"file.edit signature")
-  require(c::text(d,"shell.run").ends_with(" {command:string,cwd?:string,timeout_ms?:number,wait?:number}"),"shell.run signature")
+  require(c::text(d,"shell.run").ends_with(" {command:string,cwd?:string,timeout_ms?:number,wait?:number,pty?:boolean,cols?:number,rows?:number}"),"shell.run signature")
+  require(c::text(d,"shell.input").ends_with(" {invocation_id:string,data?:string,eof?:boolean,settle_ms?:number}"),"shell.input signature")
   require(c::text(d,"file.write").ends_with(" {path:string,content:string,create_new?:boolean}"),"file.write signature")
   for name in c::keys(r.definitions) {
     let spec = c::field(r.definitions,name)

@@ -99,7 +99,7 @@ fn tool_definition() -> json::Json {
 fn native_specs() -> Array[(String,String,String,String)] {
   [
     ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 120s default, pass wait seconds for >120s; detach daemons e.g. setsid; prefer file_*).",
-      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 2000 lines / 48 KiB per page; offset/limit for raw bytes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_edit","file.edit","Replace literal text in a file (single old/new or multi-hunk edits[]; omit line-number prefixes).",
@@ -161,10 +161,24 @@ pub fn wire_tool_result(entry : json::Json) -> String {
     let cut = if c::enabled(data,"truncated") { " truncated=true total_bytes="+c::count(data,"total_bytes").to_string() } else { "" }
     return "[exit_code="+c::count(data,"exit_code").to_string()+" outcome="+shell_outcome+cut+" log="+c::text(data,"path")+"]\n"+body
   }
+  if tool=="shell.input" && data.get_str("tail") is Some(body) && pty_header(data) is Some(head) { return head+"\n"+body }
   if tool=="file.list" || tool=="file.glob" || tool=="file.grep" {
     if listing_lines(tool,data) is Some(text) { return text }
   }
   c::encode(data)
+}
+
+/// `[pty invocation_id=<id> written_bytes=<n> eof=<b> running=<b>
+/// elapsed=<N>s output_bytes=<B> idle=<M>s log=<path>]`, or None when a
+/// field is missing, mistyped or would forge a header line.
+fn pty_header(data : json::Json) -> Option[String] {
+  let id = data.get_str("invocation_id")?
+  let path = data.get_str("path")?
+  let running = data.get_bool("running")?
+  if id=="" || has_newline(id) || has_newline(path) { return None }
+  Some("[pty invocation_id="+id+" written_bytes="+data.get_i64("written_bytes")?.to_string()+" eof="+c::enabled(data,"eof").to_string()+
+    " running="+running.to_string()+" elapsed="+data.get_i64("elapsed_s")?.to_string()+"s output_bytes="+data.get_i64("output_bytes")?.to_string()+
+    " idle="+data.get_i64("idle_s")?.to_string()+"s log="+path+"]")
 }
 
 /// The header remainder and tail of one live progress snapshot:

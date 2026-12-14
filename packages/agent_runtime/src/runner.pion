@@ -180,9 +180,9 @@ pub fn auto_action(canon : String,args : json::Json) -> String {
     let target = c::text(args,"tool").trim()
     return if target!="" { c::prefix("tool.help "+target,80) } else { "tool.help" }
   }
-  if canon=="tool.cancel" {
+  if canon=="tool.cancel" || canon=="shell.input" {
     let id = c::text(args,"invocation_id").trim()
-    return if id!="" { c::prefix("tool.cancel "+id,80) } else { "tool.cancel" }
+    return if id!="" { c::prefix(canon+" "+id,80) } else { canon }
   }
   if canon=="end" { return "end" }
   let path = c::text(args,"path").trim()
@@ -376,6 +376,11 @@ fn launch(r : Runner,inv : json::Json) -> Unit {
   let id = c::text(inv,"invocation_id")
   let job = c::obj([("inv",inv),("workspace",c::str(r.log.state.workspace)),("server",c::field(r.registry.servers,name)),
     ("log",c::str(live_log(r,id))),("root",c::str(r.root)),("session_id",c::str(r.log.state.session_id))])
+  let job = if name!="shell.input" { job } else {
+    let target = c::text(c::field(inv,"arguments"),"invocation_id")
+    let started = c::field(find_pending(r.log.state,target),"started_at_ms")
+    c::put(c::put(job,"target_log",c::str(live_log(r,target))),"target_started_at_ms",started)
+  }
   let local = c::enabled(r.options,"standalone")
   r.ports.executor.start(if local { c::put(job,"protection",c::field(r.options,"protection")) } else { job })
   tasks(r)

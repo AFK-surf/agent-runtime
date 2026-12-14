@@ -1,0 +1,228 @@
+import "agent_core" as c
+import "json"
+import "agent_model" as m
+import "fs"
+import "proc"
+
+fn check(ok : Bool,msg : String) -> Result[Unit,String] { if ok { Ok(()) } else { Err(msg) } }
+
+/// Runs `cmd` as `shell.run {pty:true}` on a worker thread while `drive`
+/// talks to it from this one; returns the terminal data. A failing driver
+/// cancels the terminal so the worker always ends.
+fn session(w : World,cmd : String,dir : String,log : String,prot : String,drive : (PtyLink,m::Cancellation) -> Result[Unit,String]) -> Result[json::Json,String] {
+  let link = pty_link()
+  let stop = m::cancellation()
+  let done : Channel[String] = Channel::new(1)
+  let driven : Array[String] = []
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let protection = if prot=="" { json::Json::Null } else { c::decode(prot).unwrap_or(c::obj()) }
+      let secrets : Array[String] = []
+      for item in c::items(protection,"secrets") { secrets.push(item.as_str().unwrap_or("")) }
+      let result = processes(w,!protection.is_null(),secrets,protection).interactive(cmd,dir,log,10000L,c::obj(),link,stop)
+      let _ = done.send(match result { Ok(v) => c::encode(v); Err(e) => "!"+e })
+    })
+    if drive(link,stop) is Err(e) {
+      driven.push(e)
+      stop.cancel(w)
+    }
+  })
+  if driven.length()>0 { return Err(driven[0]) }
+  let raw = done.recv().unwrap_or("!no result")
+  if raw.starts_with("!") { return Err(raw.slice(1,raw.length())) }
+  c::decode(raw)
+}
+
+fn input_job(log : String,id : String,args : json::Json,prot : String) -> json::Json {
+  let inv = c::obj([("invocation_id",c::str("input-1")),("tool",c::str("shell.input")),("arguments",c::put(args,"invocation_id",c::str(id)))])
+  let job = c::obj([("inv",inv),("target_log",c::str(log))])
+  if prot=="" { job } else { c::put(job,"protection",c::decode(prot).unwrap_or(c::obj())) }
+}
+
+/// Peeks (no input) until the log tail holds `want`.
+fn await_output(w : World,link : PtyLink,log : String,want : String,prot : String) -> Result[json::Json,String] {
+  for i in 0..50 {
+    let reply = send_input(w,input_job(log,"pty-1",c::obj([("settle_ms",c::num(100L))]),prot),link,m::cancellation())?
+    if c::text(reply,"tail").contains(want) { return Ok(reply) }
+  }
+  Err("missing output "+want)
+}
+
+fn temp(w : World) -> String {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-pty-*").unwrap_or("")
+  if dir=="" { panic("temp directory") }
+  dir
+}
+
+fn finish(w : World,dir : String,result : Result[Unit,String]) -> Unit {
+  let _ = fs::remove_all(w,dir)
+  if result is Err(e) { panic(e) }
+}
+
+fn interactive_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/live.log"
+  let cmd = "printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\""
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let ready = await_output(w,link,log,"READY","")?
+    check(c::enabled(ready,"running") && c::count(ready,"written_bytes")==0L && c::text(ready,"path")==log,"peek "+c::encode(ready))?
+    let reply = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("hello-pty\n")),("settle_ms",c::num(3000L))]),""),link,stop)?
+    check(c::count(reply,"written_bytes")==10L && c::text(reply,"invocation_id")=="pty-1","input reply "+c::encode(reply))
+  })?
+  check(c::count(result,"exit_code")==0L && c::text(result,"outcome")=="Succeeded","exit "+c::encode(result))?
+  check(c::text(result,"tail").contains("ECHO:hello-pty"),"echo "+c::encode(result))
+}
+
+test "pty_interactive_input_and_output" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,interactive_case(w,dir))
+}
+
+fn rounds_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/rounds.log"
+  let cmd = "printf 'READY\\n'; while IFS= read -r l; do printf 'GOT:%s\\n' \"$l\"; done; printf 'BYE\\n'"
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY","")?
+    let one = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("one\n")),("settle_ms",c::num(2000L))]),""),link,stop)?
+    check(c::text(one,"tail").contains("GOT:one") && c::enabled(one,"running"),"first round "+c::encode(one))?
+    let two = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("two\n")),("settle_ms",c::num(2000L))]),""),link,stop)?
+    check(c::text(two,"tail").contains("GOT:two"),"second round "+c::encode(two))?
+    let end = send_input(w,input_job(log,"pty-1",c::obj([("eof",c::flag(true)),("settle_ms",c::num(3000L))]),""),link,stop)?
+    check(c::enabled(end,"eof"),"eof reply "+c::encode(end))
+  })?
+  check(c::count(result,"exit_code")==0L && c::text(result,"tail").contains("BYE"),"eof exit "+c::encode(result))
+}
+
+test "pty_multiple_rounds_and_eof" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,rounds_case(w,dir))
+}
+
+fn cancel_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/cancel.log"
+  let pidfile = dir+"/child.pid"
+  let cmd = "sleep 30 & echo $! > '"+pidfile+"'; printf 'READY\\n'; wait"
+  let started = clock_monotonic_us()
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY","")?
+    stop.cancel(w)
+    Ok(())
+  })?
+  check(c::text(result,"outcome")=="Cancelled","cancel outcome "+c::encode(result))?
+  check((clock_monotonic_us()-started)/1000L<5000L,"cancel is prompt")?
+  let pid = c::decode(fs::read_to_string(w,pidfile)?.trim())?.as_i64().unwrap_or(0L).to_int()
+  check(pid>0,"background pid")?
+  for i in 0..100 {
+    if !proc::pid_alive(w,pid) { return Ok(()) }
+    sleep_ms(w,10)
+  }
+  Err("process group survived cancellation")
+}
+
+test "pty_cancel_kills_process_group" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,cancel_case(w,dir))
+}
+
+fn redaction_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/private.log"
+  let hidden = "pty-hidden-value-42"
+  let prot = c::encode(c::obj([("secrets",c::arr([c::str(hidden)]))]))
+  let cmd = "printf 'READY\\n'; IFS= read -r l; printf 'KEY=%s\\n' \"$l\"; printf '%s|%s\\n' \"$AI_AGENT\" \"$TERM\""
+  let replies : Array[String] = []
+  let result = session(w,cmd,dir,log,prot,fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY",prot)?
+    let reply = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str(hidden+"\n")),("settle_ms",c::num(3000L))]),prot),link,stop)?
+    replies.push(c::encode(reply))
+    Ok(())
+  })?
+  let tail = c::text(result,"tail")
+  check(tail.contains("KEY=") && tail.contains("mar|xterm-256color") && !tail.contains(hidden),"redacted result "+tail)?
+  check(replies.length()==1 && !replies[0].contains(hidden),"redacted input tail")?
+  check(!fs::read_to_string(w,log)?.contains(hidden),"redacted log")
+}
+
+test "pty_private_output_is_redacted" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,redaction_case(w,dir))
+}
+
+test "pty_input_after_exit_fails" (w : World) {
+  let dir = temp(w)
+  let log = dir+"/done.log"
+  let link = pty_link()
+  link.finish()
+  let result = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("x\n"))]),""),link,m::cancellation())
+  finish(w,dir,check(result is Err(e) && e==PTY_NOT_RUNNING,"finished target"))
+}
+
+test "pty_size_clamps" {
+  let (cols,rows) = pty_size(c::obj())
+  let (small_c,small_r) = pty_size(c::obj([("cols",c::num(1L)),("rows",c::num(1L))]))
+  let (big_c,big_r) = pty_size(c::obj([("cols",c::num(9999L)),("rows",c::num(9999L))]))
+  if cols!=120 || rows!=40 || small_c!=20 || small_r!=5 || big_c!=500 || big_r!=200 { panic("pty size clamp") }
+}
+
+test "pty_input_policy_matches_shell_run" {
+  for flag in ["no_local_tools","text_only"] {
+    let policy = c::obj([(flag,c::flag(true))])
+    if allowed(policy,"shell.input") || registry(policy).definitions.get("shell.input").is_some() { panic(flag+" allows shell.input") }
+  }
+  let open = registry(c::obj())
+  if open.definitions.get("shell.input").is_none() || !allowed(c::obj(),"shell.input") { panic("shell.input registered") }
+}
+
+fn exit_race_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/race.log"
+  // The program lets go of its terminal and lives on; input written in that
+  // window (accepted or refused by the terminal) never changes its status.
+  let cmd = "printf 'READY\\n'; exec 0<&- 1>&- 2>&-; sleep 1; exit 0"
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY","")?
+    sleep_ms(w,200)
+    for i in 0..3 { if !link.input.send(PtyInput::Write("late\n")) { return Err("link closed early") } }
+    let _ = link.input.send(PtyInput::Eof)
+    Ok(())
+  })?
+  check(c::text(result,"outcome")=="Succeeded" && c::count(result,"exit_code",-1L)==0L,"input racing exit "+c::encode(result))
+}
+
+test "pty_input_racing_exit_keeps_exit_status" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,exit_race_case(w,dir))
+}
+
+fn large_input_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/large.log"
+  let cmd = "printf 'READY\\n'; n=0; while IFS= read -r l; do n=$((n+1)); [ $n -eq 1000 ] && break; done; printf 'LINES:%s\\n' $n"
+  let built = StringBuilder::new()
+  for i in 0..1000 { built.write_string("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890abcdefgh\n") }
+  let data = built.to_string()
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY","")?
+    let reply = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str(data)),("settle_ms",c::num(5000L))]),""),link,stop)?
+    check(c::count(reply,"written_bytes")==100000L,"large input queued "+c::encode(reply))
+  })?
+  check(c::count(result,"exit_code",-1L)==0L && c::text(result,"tail").contains("LINES:1000"),"large input echoed "+c::text(result,"outcome"))?
+  check(c::count(result,"total_bytes")>100000L,"echo reached the log")
+}
+
+test "pty_large_input_does_not_block_on_echo" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,large_input_case(w,dir))
+}
+
+test "pty_feed_refused_terminal_is_not_an_error" (w : World) {
+  let dir = temp(w)
+  let result = (fn() -> Result[Unit,String] {
+    let pty = proc::pty_spawn(w,["/bin/sh","-c","exit 0"],80,24,proc::spawn_options())?
+    let _ = proc::pty_wait(w,pty)?
+    proc::pty_close(w,pty)
+    let file = fs::create_new(w,dir+"/sink.log")?
+    let sink = Sink::{file:file,secrets:[],pending:""}
+    // A terminal that refuses input ends feeding, never the run.
+    let fed = feed(w,pty,"late\n".to_bytes(),sink)
+    fs::close(w,file)?
+    check(fed is Ok(false),"refused write must stop feeding without an error")
+  })()
+  finish(w,dir,result)
+}

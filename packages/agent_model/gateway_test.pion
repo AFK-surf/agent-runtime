@@ -381,3 +381,23 @@ test "wire_tool_result_projects_text_results" {
     }
   }
 }
+
+test "chat_tool_call_turn_sends_null_content" {
+  let e = execution("openai_chat_completions")
+  let inv = c::obj([("invocation_id",c::str("i1")),("tool",c::str("shell.run")),("action",c::str("ls")),
+    ("arguments",c::obj([("command",c::str("ls"))]))])
+  let user = c::obj([("role",c::str("user")),("content",c::str("go"))])
+  for text in ["","Listing files."] {
+    let turn = c::obj([("role",c::str("assistant")),("assistant_text",c::str(text)),("invocations",c::arr([inv]))])
+    let messages = c::items(wire(e,[user,turn],"Conversation",false),"messages")
+    require(messages.length()==2 && c::items(messages[1],"tool_calls").length()==1,"tool call replayed")
+    let got = messages[1].get("content")
+    require(got.is_some(),"content key present")
+    let v = got.unwrap_or(json::Json::Null)
+    if text=="" { require(v.eq(json::Json::Null),"tool-only turn sends null content") }
+    else { require(v.as_str().unwrap_or("<none>")==text,"text content kept as a string") }
+  }
+  let plain = c::obj([("role",c::str("assistant")),("assistant_text",c::str(""))])
+  let only = c::items(wire(e,[user,plain],"Conversation",false),"messages")
+  require(only[1].get("content").unwrap_or(json::Json::Null).as_str().unwrap_or("<none>")=="","no tool calls keeps string content")
+}

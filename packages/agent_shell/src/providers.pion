@@ -413,9 +413,22 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   Ok(opts)
 }
 
-// Kept under 620 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
+// Kept under 1350 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
 pub fn default_prompt() -> String {
-  "You are a coding assistant. file_read returns numbered lines (32 KiB pages); file_edit takes old/new or multi-hunk edits[] (no line-number prefixes). Prefer file_read/file_edit/file_grep/file_glob over shell; read big chunks, batch independent read-only calls in parallel. Give shell_run wait (seconds) for >60s commands. Use `call` with {\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}} for meta/MCP tools; tool.help is for MCP only. Before the first tool call and at each phase change, state status and next step in one sentence. Use local files; diagnose before retrying; stop once focused verification passes."
+  "# Workflow\n" +
+  "- Inspect the workspace directly; never guess file contents or command output.\n" +
+  "- Before the first tool call, state your goal and immediate next step in one sentence.\n" +
+  "- When a command, build, or test fails, diagnose the latest output and state in 1-2 sentences what failed and what you will change next before calling another tool; never repeat the same action without new evidence.\n" +
+  "- At major phase changes (plan -> edit -> verify), state status and next step briefly.\n" +
+  "\n" +
+  "# Tools\n" +
+  "- Prefer dedicated tools over shell: `file_read` (numbered lines, 32 KiB pages; use `start_line`/`line_count` instead of `sed`/`head`), `file_edit` (single `old`/`new` or multi-hunk `edits[]`, without line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
+  "- Batch independent read-only calls in parallel; merge same-file edits into one `file_edit` `edits[]` call.\n" +
+  "- `shell_run` waits up to 120s in foreground; pass `wait` (seconds) for longer commands.\n" +
+  "- Use `call` with `{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}` for meta/MCP tools (`wait`, `tool.cancel`, `end`, `history.list`); `tool.help` is for MCP only.\n" +
+  "\n" +
+  "# Verification\n" +
+  "- After edits, run direct checks covering all stated requirements and edge cases; broaden verification when changing shared logic or after fixing a bug, then stop once everything is verified."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

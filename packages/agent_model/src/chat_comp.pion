@@ -26,7 +26,11 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
         let f = c::obj([("name",c::str(name)),("arguments",c::str(c::encode(args)))])
         calls.push(c::obj([("type",c::str("function")),("id",c::str(call_id(inv))),("function",f)]))
       }
-      if calls.length()>0 { msg=c::put(msg,"tool_calls",c::arr(calls)) }
+      if calls.length()>0 {
+        // OpenAI Chat Completions: an assistant turn carrying only tool calls sends `content: null`.
+        if content(entry)=="" { msg=c::put(msg,"content",json::Json::Null) }
+        msg=c::put(msg,"tool_calls",c::arr(calls))
+      }
       if c::enabled(entry,"runtime_generated") && c::text(c::field(execution,"thinking"),"mode","off")!="off" {
         msg=c::put(msg,"reasoning_content",c::str("Receive the runtime update."))
       }

@@ -98,7 +98,7 @@ fn tool_definition() -> json::Json {
 /// fixed wire order: (wire name, canonical name, description, schema).
 fn native_specs() -> Array[(String,String,String,String)] {
   [
-    ("shell_run","shell.run","Run a shell command (use wait seconds for >60s commands; prefer file_*).",
+    ("shell_run","shell.run","Run a shell command (120s default; pass wait seconds for >120s; prefer file_*).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 32 KiB; offset/limit for raw bytes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),

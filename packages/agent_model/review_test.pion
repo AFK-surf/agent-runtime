@@ -95,3 +95,40 @@ test "hardening_sensitive_headers_only" {
   let safe = safe_detail("west 2023-06-01 hidden-a hidden-b hidden-c hidden-d hidden-e hidden-f hidden-g hidden-path hidden-value",headers,c::obj([("auth",auth)]))
   require(safe.starts_with("west 2023-06-01 ") && !safe.contains("hidden-"),"only authentication data is sensitive")
 }
+
+test "handoff_request_wire_is_valid_user_turn" {
+  let sys = c::obj([("role",c::str("system")),("content",c::str("rules")),("tools",c::obj())])
+  let user = c::obj([("role",c::str("user")),("content",c::str("go"))])
+  let inv = c::obj([("invocation_id",c::str("i1")),("tool",c::str("shell.run")),("action",c::str("ls")),("provider_id",c::str("p1")),
+    ("arguments",c::obj()),("result",c::obj([("outcome",c::str("Succeeded")),("data",c::str("ok"))]))])
+  let said = c::obj([("role",c::str("assistant")),("assistant_text",c::str("done"))])
+  let called = c::obj([("role",c::str("assistant")),("assistant_text",c::str("")),("invocations",c::arr([inv]))])
+  let origin = c::initial_state()
+  // The prefix ends with a user message, an assistant message, or a tool result.
+  let states = [c::SessionState::{..origin,entries:[sys,user]},c::SessionState::{..origin,entries:[sys,user,said]},
+    c::SessionState::{..origin,entries:[sys,user,called],pending_tools:[inv]}]
+  for protocol in ["anthropic_messages","openai_responses","openai_codex_responses","openai_chat_completions"] {
+    let e = execution(protocol)
+    for s in states {
+      let handoff = c::handoff_request(s,"h1")
+      let prefix = handoff.copy()
+      let _ = prefix.pop()
+      let body = wire(e,handoff,"Handoff",false)
+      let main = wire(e,prefix,"Conversation",false)
+      require(c::encode(c::field(body,"tools"))==c::encode(c::field(main,"tools")),protocol+": same tools")
+      require(!c::encode(body).contains("runtime.notice"),protocol+": no fabricated tool call")
+      let key = if c::includes(["openai_responses","openai_codex_responses"],protocol) { "input" } else { "messages" }
+      let items = c::items(body,key)
+      let last = items[items.length()-1]
+      require(c::text(last,"role")=="user" && c::encode(last).contains("Context handoff requested by the runtime."),protocol+": ends with the user request "+c::encode(last))
+      if protocol=="anthropic_messages" {
+        for i in 1..items.length() {
+          require(c::text(items[i],"role")!=c::text(items[i-1],"role"),"anthropic roles alternate "+c::encode(body))
+        }
+        let blocks = c::items(last,"content")
+        let tail = blocks[blocks.length()-1]
+        require(c::text(tail,"type")=="text" && c::text(tail,"text")==c::HANDOFF_PROMPT,"user text after tool results")
+      }
+    }
+  }
+}

@@ -88,7 +88,41 @@ pub fn image_mime(bytes : Bytes) -> String {
   ""
 }
 
+/// Read whole lines `start_line..start_line+line_count-1` (1-based) as
+/// `<line_no>|<text>`, stopping at a complete line before 32 KiB.
+fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -> Result[json::Json,String] {
+  let start = c::count(args,"start_line",1L)
+  let count = c::count(args,"line_count",200L)
+  if start<1L { return Err("start_line must be at least 1") }
+  if count<1L || count>2000L { return Err("line_count must be between 1 and 2000") }
+  if size>16777216L { return Err("line reads require UTF-8 up to 16 MiB") }
+  let bytes = io.read(path,0L,16777217)?
+  if bytes.length()>16777216 || !websocket::validate_utf8(bytes) { return Err("line reads require UTF-8 up to 16 MiB") }
+  let text = bytes.to_string()
+  let lines = text.split("\n")
+  // A trailing newline ends the last line instead of starting an empty one.
+  let total = if text=="" { 0 } else if text.ends_with("\n") { lines.length()-1 } else { lines.length() }
+  let line_total = total.to_int64()
+  let last = if start>line_total { start-1L } else if count-1L<line_total-start { start+count-1L } else { line_total }
+  let out = StringBuilder::new()
+  let mut end = start-1L
+  let mut n = start
+  while n<=last {
+    let row = n.to_string()+"|"+lines[(n-1L).to_int()]+"\n"
+    if out.length()+row.length()>32768 && n>start { break }
+    out.write_string(row)
+    end=n
+    n+=1L
+  }
+  Ok(c::obj([("size",c::num(size)),("total_lines",c::num(line_total)),("start_line",c::num(start)),
+    ("end_line",c::num(end)),("eof",c::flag(end>=line_total)),("content",c::str(out.to_string()))]))
+}
+
 fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json::Json,String] {
+  let by_line = args.get("start_line").is_some() || args.get("line_count").is_some()
+  if by_line && args.get("offset").is_some() && c::count(args,"offset")!=0L {
+    return Err("cannot combine offset with start_line/line_count")
+  }
   let offset = c::count(args,"offset")
   let limit = c::count(args,"limit",32768L)
   if offset<0L || limit<=0L || limit>1048576L { return Err("invalid byte range") }
@@ -101,6 +135,7 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
     let image = c::obj([("mime",c::str(mime)),("base64",c::str(base64::encode(bytes)))])
     return Ok(c::obj([("images",c::arr([image])),("size",c::num(size))]))
   }
+  if by_line { return read_lines(io,path,size,args) }
   let b = io.read(path,offset,limit.to_int())?
   let next = offset+b.length().to_int64()
   let data = c::obj([("size",c::num(size)),("next_offset",c::num(next)),("eof",c::flag(next>=size))])
@@ -155,7 +190,12 @@ fn enumerate(io : m::FileSystem,root : String,name : String,args : json::Json) -
 }
 
 pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {
-  let path = resolve(root,c::text(args,"path","."))
+  let raw_path = c::text(args,"path").trim()
+  // Only the directory walkers default to the workspace root. A file
+  // operation without a path must never fall back to ".".
+  let single = name=="file.read" || name=="file.write" || name=="file.edit"
+  if single && raw_path=="" { return Err("missing required parameter \"path\"") }
+  let path = resolve(root,if raw_path=="" { "." } else { c::text(args,"path") })
   if name=="file.read" { return read_file(io,path,args) }
   if name=="file.write" || name=="file.edit" {
     let mut content = c::text(args,"content")

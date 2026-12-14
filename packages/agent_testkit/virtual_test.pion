@@ -461,10 +461,85 @@ fn raw_replay_case() -> Result[Unit,String] {
   let ok = c::obj([("tool",c::str("shell.run")),("action",c::str("Probe")),("arguments",c::obj([("command",c::str("echo ok"))]))])
   let (transcript,wires) = replay_wires("call",c::encode(ok),false)?
   require(!transcript.contains("raw_arguments"),"successful call keeps no raw arguments")
-  require(wires[1].contains(c::encode(ok)),"successful call envelope replayed")
+  // A plain core tool call replays natively; a call with `wait` keeps its envelope.
+  require(!wires[1].contains(c::encode(ok)) && wires[1].contains(c::encode(c::field(ok,"arguments"))),"core call replayed natively")
+  let waited = c::put(ok,"wait",c::num(5L))
+  let (_,wires_w) = replay_wires("call",c::encode(waited),false)?
+  require(wires_w[1].contains(c::encode(waited)),"waited call envelope replayed")
   Ok(())
 }
 
 test "runner_replays_raw_arguments_of_failed_calls" {
   if raw_replay_case() is Err(e) { panic(e) }
+}
+
+fn native_inbound_case() -> Result[Unit,String] {
+  let (invs,_) = run_raw(c::obj(),"shell_run","{\"command\":\"\\n  echo hi  \\nls\"}",false)?
+  require(invs.length()==1 && c::text(invs[0],"tool")=="shell.run","shell_run dispatched as shell.run")
+  require(c::text(invs[0],"action")=="echo hi","auto action from first command line: "+c::text(invs[0],"action"))
+  let edit = c::encode(c::obj([("file_path",c::str("src/a.txt")),("old",c::str("x")),("new",c::str("y"))]))
+  let (invs2,_) = run_raw(c::obj(),"file_edit",edit,false)?
+  require(invs2.length()==1 && c::text(invs2[0],"tool")=="file.edit","file_edit dispatched as file.edit")
+  require(c::text(c::field(invs2[0],"arguments"),"path")=="src/a.txt","native call arguments repaired")
+  require(c::text(invs2[0],"action")=="file.edit","auto action without canonical path")
+  let (invs3,_) = run_raw(c::obj(),"file_read","{\"path\":\"README.md\",\"start_line\":\"3\"}",false)?
+  require(invs3.length()==1 && c::text(invs3[0],"action")=="file.read README.md","file action names the path")
+  require(c::count(c::field(invs3[0],"arguments"),"start_line")==3L,"line field repaired")
+  // Policy still applies.
+  let (invs4,transcript4) = run_raw(c::obj([("no_local_tools",c::flag(true))]),"shell_run","{\"command\":\"ls\"}",false)?
+  require(invs4.length()==0 && transcript4.contains("Only call is supported"),"no_local_tools rejects shell_run")
+  let (invs5,_) = run_raw(c::obj([("deny",c::arr([c::str("file.write")]))]),"file_write","{\"path\":\"a\",\"content\":\"b\"}",false)?
+  require(invs5.length()==0,"deny blocks native call")
+  let (blocked,transcript6) = run_raw(c::obj(),"shell_run","{\"command\":\"ls\"}",true)?
+  require(blocked.length()==0 && transcript6.contains("configured credential") && !transcript6.contains("raw_name"),"blocked native call")
+  // Labels stay within 1..=80 bytes and never split UTF-8.
+  let long = StringBuilder::new()
+  for _ in 0..40 { long.write_string("é") }
+  let label = runtime::auto_action("shell.run",c::obj([("command",c::str(long.to_string()))]))
+  require(label.length()<=64 && label.length()>0 && label.length()%2==0,"shell label bounded")
+  require(runtime::auto_action("shell.run",c::obj([("command",c::str(" \n "))]))=="run command","empty command label")
+  let path_label = runtime::auto_action("file.read",c::obj([("path",c::str(long.to_string()+long.to_string()))]))
+  require(path_label.length()<=80 && path_label.starts_with("file.read "),"path label bounded")
+  require(runtime::auto_action("file.list",c::obj())=="file.list","path-less label")
+  require(runtime::canonical_tool_name("file_glob")=="file.glob" && runtime::canonical_tool_name("bogus")=="bogus","canonical names")
+  Ok(())
+}
+
+test "runner_dispatches_native_core_tools" {
+  if native_inbound_case() is Err(e) { panic(e) }
+}
+
+/// A wire body without its tool list, so only the replayed history remains.
+fn history_only(body : String) -> String {
+  c::encode(c::remove_keys(c::decode(body).unwrap_or(c::obj()),["tools"]))
+}
+
+fn native_replay_case() -> Result[Unit,String] {
+  let (transcript,wires) = replay_wires("shell_run","{\"command\":\"echo native\"}",false)?
+  require(!transcript.contains("raw_arguments"),"successful native call keeps no raw arguments")
+  let args = c::obj([("command",c::str("echo native"))])
+  for full in wires {
+    let body = history_only(full)
+    require(body.contains("\"name\":\"shell_run\"") && !body.contains("\"name\":\"call\""),"replayed natively: "+body)
+    require(!body.contains("\"action\":"),"no call envelope: "+body)
+  }
+  require(wires[0].contains(c::encode(c::str(c::encode(args)))),"chat replays native arguments")
+  require(wires[1].contains(c::encode(args)),"anthropic replays native arguments")
+  require(wires[2].contains(c::encode(c::str(c::encode(args)))),"responses replays native arguments")
+  // A failed native call replays its original object under its original name.
+  let long = StringBuilder::new()
+  for _ in 0..90 { long.write_string("a") }
+  let bad = c::encode(c::obj([("action",c::str(long.to_string())),("arguments",c::obj([("command",c::str("echo bad-native"))]))]))
+  let (transcript2,wires2) = replay_wires("shell_run",bad,false)?
+  require(transcript2.contains("raw_name"),"native name kept")
+  require(wires2[1].contains(bad),"failed native call replays raw object")
+  for full in wires2 {
+    let body = history_only(full)
+    require(!body.contains("\"tool\":\"invalid\"") && body.contains("\"name\":\"shell_run\"") && !body.contains("\"name\":\"call\""),"failed native call replays under its name")
+  }
+  Ok(())
+}
+
+test "runner_replays_native_core_tools" {
+  if native_replay_case() is Err(e) { panic(e) }
 }

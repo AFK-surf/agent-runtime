@@ -176,3 +176,26 @@ test "parse_call_names_the_failing_field" {
   cr_require(parse_error(remove_keys(ok, ["arguments"])) == prefix + "missing \"arguments\"", "missing arguments")
   cr_require(parse_error(put(ok, "arguments", str("{}"))) == prefix + "\"arguments\" must be an object", "string arguments")
 }
+
+test "tool_repair_file_and_filename_aliases_and_line_fields" {
+  for tool in ["file.read", "file.write", "file.edit", "file.list", "file.glob", "file.grep"] {
+    for alias in ["file", "filename"] {
+      let base = if tool == "file.write" { obj([("content", str("c"))]) }
+      else if tool == "file.edit" { obj([("old", str("x")), ("new", str("y"))]) }
+      else if tool == "file.glob" || tool == "file.grep" { obj([("pattern", str("x"))]) }
+      else { obj() }
+      match repair_builtin_tool_args(tool, put(base, alias, str("p"))) {
+        Repaired(fixed, kinds) => cr_require(text(fixed, "path") == "p" && fixed.get(alias).is_none() && kinds[0] is AliasField, alias + " alias " + tool)
+        _ => panic("expected Repaired for " + alias + " on " + tool)
+      }
+    }
+  }
+  // Two different aliases for path stay ambiguous.
+  let twin = obj([("file", str("a")), ("filename", str("b"))])
+  cr_require(repair_builtin_tool_args("file.read", twin) is Invalid, "ambiguous path aliases rejected")
+  match repair_builtin_tool_args("file.read", obj([("path", str("a")), ("start_line", str("10")), ("line_count", json::Json::Null)])) {
+    Repaired(fixed, _) => cr_require(count(fixed, "start_line") == 10L && fixed.get("line_count").is_none(), "line fields repaired")
+    _ => panic("expected Repaired for line fields")
+  }
+  cr_require(repair_builtin_tool_args("file.read", obj([("path", str("a")), ("start_line", num(3L)), ("line_count", num(5L))])) is Valid, "line fields valid")
+}

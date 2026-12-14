@@ -168,3 +168,127 @@ test "call_replay_arguments" {
   require(c::field(tool_definition(),"parameters").eq(minimal),"call schema stays minimal")
   require(!params.contains("description"),"no field-level descriptions in call schema")
 }
+
+fn catalog_system(names : Array[String]) -> json::Json {
+  let mut tools = c::obj()
+  for name in names { tools=c::put(tools,name,c::str(name+" description")) }
+  c::obj([("role",c::str("system")),("content",c::str("rules")),("tools",tools)])
+}
+
+fn local_catalog() -> json::Json {
+  catalog_system(["file.edit","file.glob","file.grep","file.list","file.read","file.write","shell.run","tool.help","wait","end"])
+}
+
+fn wire_tool_names(protocol : String,body : json::Json) -> Array[String] {
+  let names : Array[String] = []
+  for tool in c::items(body,"tools") {
+    let def = if protocol=="openai_chat_completions" { c::field(tool,"function") } else { tool }
+    names.push(c::text(def,"name"))
+  }
+  names
+}
+
+test "native_core_tools_hybrid_projection" {
+  let expected = ["shell_run","file_read","file_edit","file_write","file_list","file_glob","file_grep","call"]
+  let user = c::obj([("role",c::str("user")),("content",c::str("go"))])
+  for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
+    let e = execution(protocol)
+    let body = wire(e,[local_catalog(),user],"Conversation",false)
+    let names = wire_tool_names(protocol,body)
+    require(names.length()==8,"eight tools for "+protocol)
+    for i in 0..8 { require(names[i]==expected[i],"fixed order "+protocol+" "+names[i]) }
+    let handoff = wire(e,[local_catalog(),user],"Handoff",false)
+    require(c::encode(c::field(body,"tools"))==c::encode(c::field(handoff,"tools")),"handoff tools byte-identical "+protocol)
+    // Without local tools (no_local_tools or no catalog) only `call` is exposed.
+    for entries in [[catalog_system(["tool.help","wait"]),user],[user],[c::obj([("role",c::str("system")),("content",c::str("x"))]),user]] {
+      let only = wire_tool_names(protocol,wire(e,entries,"Conversation",false))
+      require(only.length()==1 && only[0]=="call","only call for "+protocol)
+    }
+    require(wire(e,[local_catalog(),user],"Compaction",false).get("tools").is_none(),"no tools for summary "+protocol)
+  }
+  let partial = wire_tool_names("openai_responses",wire(execution("openai_responses"),[catalog_system(["file.read","shell.run"]),user],"Conversation",false))
+  require(partial.length()==3 && partial[0]=="shell_run" && partial[1]=="file_read" && partial[2]=="call","only present core tools")
+  let ant = wire(execution("anthropic_messages"),[local_catalog(),user],"Conversation",false)
+  require(c::encode(ant).split("cache_control").length()==4,"three cache markers")
+  let tools = c::items(ant,"tools")
+  for i in 0..7 { require(tools[i].get("cache_control").is_none() && tools[i].get("input_schema").is_some(),"no breakpoint before call") }
+  require(tools[7].get("cache_control").is_some() && c::text(tools[7],"name")=="call","breakpoint on call")
+  for def in tool_definitions([local_catalog()]) {
+    require(c::text(def,"description").length()<=45 || c::text(def,"name")=="call","short description "+c::text(def,"name"))
+    if c::text(def,"name")!="call" {
+      let params = c::field(def,"parameters")
+      require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
+      require(!c::encode(params).contains("description"),"no field descriptions")
+    }
+  }
+  let read = tool_definitions([local_catalog()])[1]
+  let props = c::field(c::field(read,"parameters"),"properties")
+  require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
+  require(wire_name("file.grep")=="file_grep" && canonical_name("shell_run")=="shell.run" && canonical_name("call")=="call","name map")
+  require(wire_name("tool.help")=="","meta tools stay behind call")
+}
+
+fn wired_name(protocol : String,body : json::Json) -> (String,json::Json) {
+  match protocol {
+    "openai_chat_completions" => {
+      for m in c::items(body,"messages") {
+        for call in c::items(m,"tool_calls") {
+          let f = c::field(call,"function")
+          return (c::text(f,"name"),c::decode(c::text(f,"arguments")).unwrap_or(json::Json::Null))
+        }
+      }
+    }
+    "anthropic_messages" => {
+      for m in c::items(body,"messages") {
+        for b in c::items(m,"content") {
+          if c::text(b,"type")=="tool_use" { return (c::text(b,"name"),c::field(b,"input")) }
+        }
+      }
+    }
+    _ => {
+      for item in c::items(body,"input") {
+        if c::text(item,"type")=="function_call" { return (c::text(item,"name"),c::decode(c::text(item,"arguments")).unwrap_or(json::Json::Null)) }
+      }
+    }
+  }
+  ("",json::Json::Null)
+}
+
+test "native_core_tools_history_replay" {
+  let args = c::obj([("command",c::str("ls"))])
+  let native = c::obj([("invocation_id",c::str("i1")),("provider_id",c::str("p1")),("tool",c::str("shell.run")),
+    ("action",c::str("List")),("arguments",args)])
+  let waited = c::put(native,"wait",c::num(5L))
+  let notice = c::obj([("invocation_id",c::str("i2")),("tool",c::str("runtime.notice")),("action",c::str("Runtime update")),("arguments",c::obj())])
+  let raw = c::obj([("action",c::str("x")),("arguments",args)])
+  let failed_native = c::obj([("invocation_id",c::str("i3")),("tool",c::str("invalid")),("action",c::str("")),("arguments",json::Json::Null),
+    ("error",c::str("bad")),("raw_arguments",raw),("raw_name",c::str("shell_run"))])
+  let failed_call = c::remove_keys(failed_native,["raw_name"])
+  let help = c::obj([("invocation_id",c::str("i4")),("tool",c::str("tool.help")),("action",c::str("help")),("arguments",c::obj([("tool",c::str("x"))]))])
+  let entries = [local_catalog()]
+  let envelope = c::obj([("tool",c::str("shell.run")),("action",c::str("List")),("arguments",args),("wait",c::num(5L))])
+  let cases = [
+    (native,"shell_run",args),
+    (waited,"call",envelope),
+    (notice,"call",c::obj([("tool",c::str("runtime.notice")),("action",c::str("Runtime update")),("arguments",c::obj())])),
+    (failed_native,"shell_run",raw),
+    (failed_call,"call",raw),
+    (help,"call",c::obj([("tool",c::str("tool.help")),("action",c::str("help")),("arguments",c::obj([("tool",c::str("x"))]))]))
+  ]
+  for case in cases {
+    let (inv,name,value) = case
+    let (got,sent) = wire_call(inv,entries)
+    require(got==name && sent.eq(value),"wire_call "+name+" "+c::encode(sent))
+    for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
+      let assistant = c::obj([("role",c::str("assistant")),("invocations",c::arr([inv]))])
+      let result = c::obj([("role",c::str("tool")),("invocation_id",c::field(inv,"invocation_id")),("data",c::obj())])
+      let body = wire(execution(protocol),[local_catalog(),assistant,result],"Conversation",false)
+      let (wired,input) = wired_name(protocol,body)
+      require(wired==name && input.eq(value),"replay "+protocol+" "+name+" "+c::encode(input))
+    }
+  }
+  // Without the native tool exposed, the same calls fall back to `call`.
+  let (plain,_) = wire_call(native,[catalog_system(["tool.help"])])
+  let (raw_plain,raw_value) = wire_call(failed_native,[])
+  require(plain=="call" && raw_plain=="call" && raw_value.eq(raw),"unexposed tools replay through call")
+}

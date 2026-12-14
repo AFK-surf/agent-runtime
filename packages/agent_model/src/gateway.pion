@@ -94,6 +94,67 @@ fn tool_definition() -> json::Json {
     ("parameters",c::decode(schema).unwrap_or(c::obj()))])
 }
 
+/// The static built-in core tools exposed natively beside `call`, in their
+/// fixed wire order: (wire name, canonical name, description, schema).
+fn native_specs() -> Array[(String,String,String,String)] {
+  [
+    ("shell_run","shell.run","Run a shell command.",
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"command\"],\"additionalProperties\":false}"),
+    ("file_read","file.read","Read a file by bytes or lines.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
+    ("file_edit","file.edit","Replace literal text in a file.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}"),
+    ("file_write","file.write","Write a file.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"create_new\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}"),
+    ("file_list","file.list","List a directory.",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}"),
+    ("file_glob","file.glob","Find files by glob pattern.",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}"),
+    ("file_grep","file.grep","Search files by regular expression.",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
+  ]
+}
+
+/// The provider wire name of a native core tool, or "" for any other tool.
+pub fn wire_name(canonical : String) -> String {
+  for spec in native_specs() { if spec.1==canonical { return spec.0 } }
+  ""
+}
+
+/// The canonical catalog name of a native wire name; other names unchanged.
+pub fn canonical_name(wire : String) -> String {
+  for spec in native_specs() { if spec.0==wire { return spec.1 } }
+  wire
+}
+
+/// The generation's immutable initial catalog descriptions, carried by the
+/// first system entry. Absent when the request has no system entry.
+fn catalog_tools(entries : Array[json::Json]) -> json::Json {
+  for entry in entries {
+    if c::text(entry,"role")=="system" { return c::field(entry,"tools") }
+  }
+  json::Json::Null
+}
+
+fn exposed(tools : json::Json,canonical : String) -> Bool {
+  wire_name(canonical)!="" && tools.get(canonical).is_some()
+}
+
+/// Native core tools present in the generation's initial catalog, in fixed
+/// order, followed by `call`. The list depends only on the immutable initial
+/// catalog, so it stays byte-identical for a whole generation.
+pub fn tool_definitions(entries : Array[json::Json]) -> Array[json::Json] {
+  let tools = catalog_tools(entries)
+  let out : Array[json::Json] = []
+  for spec in native_specs() {
+    let (wire,canonical,description,schema) = spec
+    if tools.get(canonical).is_none() { continue }
+    out.push(c::obj([("name",c::str(wire)),("description",c::str(description)),("parameters",c::decode(schema).unwrap_or(c::obj()))]))
+  }
+  out.push(tool_definition())
+  out
+}
+
 fn content(entry : json::Json) -> String {
   if c::text(entry,"role")=="system" {
     return c::text(entry,"content")+"\n"+c::encode(c::field(entry,"tools"))
@@ -108,6 +169,23 @@ fn arguments(inv : json::Json) -> json::Json {
   let mut value = c::obj([("tool",c::field(inv,"tool")),("action",c::field(inv,"action")),("arguments",c::field(inv,"arguments"))])
   if inv.get_i64("wait").is_some() { value=c::put(value,"wait",c::field(inv,"wait")) }
   value
+}
+
+/// The provider tool name and arguments used to replay one invocation.
+/// A failed call replays the model's original object under its original
+/// name when that name is still exposed. A plain native core tool call
+/// replays natively; everything else replays as a `call` envelope.
+pub fn wire_call(inv : json::Json,entries : Array[json::Json]) -> (String,json::Json) {
+  let tools = catalog_tools(entries)
+  if inv.get("raw_arguments") is Some(raw) && raw.as_obj().is_some() {
+    let name = c::text(inv,"raw_name")
+    if name!="" && exposed(tools,canonical_name(name)) && wire_name(canonical_name(name))==name { return (name,raw) }
+    return ("call",raw)
+  }
+  let tool = c::text(inv,"tool")
+  let args = c::field(inv,"arguments")
+  if inv.get("wait").is_none() && exposed(tools,tool) && args.as_obj().is_some() { return (wire_name(tool),args) }
+  ("call",arguments(inv))
 }
 
 fn data_uri(image : json::Json) -> String { "data:"+c::text(image,"mime")+";base64,"+c::text(image,"base64") }

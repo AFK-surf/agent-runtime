@@ -35,6 +35,8 @@ fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
       FieldSpec::{ name: "path", kind: FieldKind::Path, required: true },
       FieldSpec::{ name: "offset", kind: FieldKind::Int, required: false },
       FieldSpec::{ name: "limit", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "start_line", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "line_count", kind: FieldKind::Int, required: false },
     ])
     "file.write" => Some([
       FieldSpec::{ name: "path", kind: FieldKind::Path, required: true },
@@ -91,8 +93,8 @@ fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
 /// other agent harnesses' parameter names.
 fn field_aliases(tool : String, field : String) -> Array[String] {
   match (tool, field) {
-    ("file.read", "path") | ("file.write", "path") | ("file.edit", "path") => ["file_path"]
-    ("file.list", "path") | ("file.glob", "path") | ("file.grep", "path") => ["file_path"]
+    ("file.read", "path") | ("file.write", "path") | ("file.edit", "path") => ["file_path", "file", "filename"]
+    ("file.list", "path") | ("file.glob", "path") | ("file.grep", "path") => ["file_path", "file", "filename"]
     ("file.edit", "old") => ["old_string", "old_text"]
     ("file.edit", "new") => ["new_string", "new_text"]
     ("shell.run", "command") => ["cmd"]

@@ -111,23 +111,36 @@ pub fn apply_edit(src : String,old : String,new : String,all : Bool,path : Strin
 
 /// The edits of a `file.edit` call: one `{old,new,all}` from the top level or
 /// each entry of `edits[]`, which may not be combined.
+// Structured-output models fill every optional field: empty `old`/`new`
+// beside `edits`, or `edits: []` beside a single edit, are placeholders.
+fn substantive(args : json::Json,key : String) -> Bool {
+  match args.get(key) {
+    None => false
+    Some(v) => !v.is_null() && args.get_str(key).unwrap_or("x")!=""
+  }
+}
+
+fn single_edit(args : json::Json) -> Result[Array[(String,String,Bool)],String] {
+  let old = c::text(args,"old")
+  if old=="" || args.get_str("new").is_none() { return Err("old and new are required") }
+  Ok([(old,c::text(args,"new"),c::enabled(args,"all"))])
+}
+
 pub fn edit_list(args : json::Json) -> Result[Array[(String,String,Bool)],String] {
-  let out : Array[(String,String,Bool)] = []
   let listed = match args.get("edits") { Some(v) => !v.is_null(); None => false }
-  if !listed {
-    let old = c::text(args,"old")
-    if old=="" || args.get_str("new").is_none() { return Err("old and new are required") }
-    out.push((old,c::text(args,"new"),c::enabled(args,"all")))
-    return Ok(out)
-  }
-  if args.get("old").is_some() || args.get("new").is_some() {
-    return Err("give either old/new or edits, not both")
-  }
+  if !listed { return single_edit(args) }
   let items = match args.get_array("edits") {
     Some(v) => v
     None => return Err("edits must be a non-empty array of {old,new,all?}")
   }
-  if items.length()==0 { return Err("edits must be a non-empty array of {old,new,all?}") }
+  if items.length()==0 {
+    if c::text(args,"old")!="" && args.get_str("new").is_some() { return single_edit(args) }
+    return Err("edits must be a non-empty array of {old,new,all?}")
+  }
+  if substantive(args,"old") || substantive(args,"new") {
+    return Err("give either old/new or edits, not both")
+  }
+  let out : Array[(String,String,Bool)] = []
   for i,item in items {
     let old = c::text(item,"old")
     if item.as_obj().is_none() || old=="" || item.get_str("new").is_none() {

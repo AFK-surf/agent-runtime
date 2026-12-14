@@ -1,6 +1,7 @@
 import "agent_core" as c
 import "agent_model" as m
 import "agent_runtime" as runtime
+import "agent_store" as store
 import "agent_tools" as tools
 import "json"
 
@@ -668,6 +669,34 @@ fn live_wait_case() -> Result[Unit,String] {
 
 test "runner_reports_live_progress_on_auto_wait_timeout" {
   if live_wait_case() is Err(e) { panic(e) }
+}
+
+test "runner_wait_tool_shares_the_batch_deadline" {
+  // Time passes between StepCompleted and dispatch (commit, fsync, load).
+  // The wait tool must still settle at the batch's own auto-wait deadline
+  // instead of being backgrounded as a pending placeholder of itself.
+  let v = virtual()
+  let base = v.ports()
+  let io = base.io
+  // While the model reply is committed, every durable append takes 5 ms, as a
+  // loaded fsync would; afterwards time only moves when the test moves it.
+  let loaded = [true]
+  let slow = store::StoreIo::{..io,append:fn(path : String,data : Bytes,sync : Bool) -> Result[Unit,String] {
+    if loaded[0] { v.time+=5L }
+    (io.append)(path,data,sync)
+  }}
+  let ports = runtime::Ports::{..base,io:slow}
+  let r = match runtime::open_session(ports,config(),tools::registry(c::obj())) { Ok(r) => r; Err(e) => panic(e) }
+  if r.handle(input("prompt",1L)) is Err(e) { panic(e) }
+  if reply(r,Ok(answer("wait",c::obj([("seconds",c::num(1L))]),60L))) is Err(e) { panic(e) }
+  loaded[0]=false
+  let deadline = c::count(r.log.state.auto_wait,"deadline_ms",-1L)
+  require(deadline>0L,"auto-wait armed "+c::encode(r.log.state.auto_wait))
+  v.time=deadline
+  if r.drive() is Err(e) { panic(e) }
+  let data = c::field(tool_entry(r,"wait"),"data")
+  require(c::encode(data)=="{\"timed_out\":true}","wait settles at the batch deadline: "+c::encode(tool_entry(r,"wait")))
+  r.log.close()
 }
 
 fn explicit_wait_case() -> Result[Unit,String] {

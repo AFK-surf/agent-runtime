@@ -344,7 +344,7 @@ fn live_progress(w : World,f : Fixture) -> Result[Unit,String] {
   let _ = peer_request(w,cli,2L,"prompt",input(1L))?
   let (a,_,_) = take_request(w,f)?
   // Output arrives, then the command goes quiet with a credential in the log.
-  let cmd = "printf 'phase \\303\\251 one\\n'; cat credentials.json; echo; sleep 8"
+  let cmd = "printf 'phase \\303\\251 one\\n'; cat credentials.json; echo; sleep 30"
   respond(w,a,"text/event-stream",invoke("shell.run",c::obj([("command",c::str(cmd))]),1L))
   let (b,_,timed) = take_request(w,f)?
   let pending = wire_text(timed,"[running invocation_id=")

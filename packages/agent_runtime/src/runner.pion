@@ -367,7 +367,7 @@ pub fn Runner::model_done(self : Runner,id : String,result : Result[json::Json,j
   }
   self.step_execution=json::Json::Null
   self.summary_range=None
-  if inv.length()>0 { dispatch(self,inv)? }
+  if inv.length()>0 { dispatch(self,inv,now)? }
   Ok(())
 }
 

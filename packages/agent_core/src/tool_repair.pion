@@ -7,6 +7,7 @@ pub enum RepairKind {
   MarkdownAutolinkPath
   BareStringForArray
   AliasField
+  EncodedArray
 }
 
 pub enum RepairOutcome {
@@ -21,6 +22,7 @@ enum FieldKind {
   Int
   Bool
   StrArray
+  EditArray
 }
 
 struct FieldSpec {
@@ -45,9 +47,10 @@ fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
     ])
     "file.edit" => Some([
       FieldSpec::{ name: "path", kind: FieldKind::Path, required: true },
-      FieldSpec::{ name: "old", kind: FieldKind::Str, required: true },
-      FieldSpec::{ name: "new", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "old", kind: FieldKind::Str, required: false },
+      FieldSpec::{ name: "new", kind: FieldKind::Str, required: false },
       FieldSpec::{ name: "all", kind: FieldKind::Bool, required: false },
+      FieldSpec::{ name: "edits", kind: FieldKind::EditArray, required: false },
     ])
     "file.list" => Some([
       FieldSpec::{ name: "path", kind: FieldKind::Path, required: false },
@@ -186,7 +189,40 @@ fn field_valid(v : json::Json, kind : FieldKind) -> Bool {
       }
       None => false
     }
+    EditArray => match v.as_array() {
+      Some(items) => {
+        for item in items {
+          if item.as_obj().is_none() || item.get_str("old").is_none() || item.get_str("new").is_none() { return false }
+          if item.get("all") is Some(all) && all.as_bool().is_none() { return false }
+        }
+        true
+      }
+      None => false
+    }
   }
+}
+
+/// `file.edit` requires `old` and `new` unless it carries `edits[]`.
+fn edit_pair_missing(tool : String, args : json::Json) -> Bool {
+  tool == "file.edit" && args.get("edits").is_none() && (args.get("old").is_none() || args.get("new").is_none())
+}
+
+/// One `edits[]` entry with the `old`/`new` aliases of other harnesses renamed
+/// (only when the canonical key is absent and exactly one alias is present).
+fn edit_item_aliases(item : json::Json) -> json::Json {
+  let mut next = item
+  for pair in [("old", ["old_string", "old_text"]), ("new", ["new_string", "new_text"])] {
+    let (name, aliases) = pair
+    if next.get(name).is_some() { continue }
+    let present : Array[String] = []
+    for alias in aliases {
+      if next.get(alias).is_some() { present.push(alias) }
+    }
+    if present.length() == 1 {
+      if next.get(present[0]) is Some(v) { next = put(remove_keys(next, [present[0]]), name, v) }
+    }
+  }
+  next
 }
 
 fn schema_valid(args : json::Json, specs : Array[FieldSpec]) -> Bool {
@@ -207,6 +243,7 @@ fn repair_eq(a : RepairKind, b : RepairKind) -> Bool {
     (MarkdownAutolinkPath, MarkdownAutolinkPath) => true
     (BareStringForArray, BareStringForArray) => true
     (AliasField, AliasField) => true
+    (EncodedArray, EncodedArray) => true
     _ => false
   }
 }
@@ -224,7 +261,7 @@ pub fn repair_builtin_tool_args(tool : String, args : json::Json) -> RepairOutco
     None => return RepairOutcome::Valid
   }
   if args.as_obj().is_none() { return RepairOutcome::Invalid }
-  if schema_valid(args, specs) && !alias_pending(tool, args, specs) { return RepairOutcome::Valid }
+  if schema_valid(args, specs) && !alias_pending(tool, args, specs) && !edit_pair_missing(tool, args) { return RepairOutcome::Valid }
 
   let mut next = args
   let repairs : Array[RepairKind] = []
@@ -246,6 +283,38 @@ pub fn repair_builtin_tool_args(tool : String, args : json::Json) -> RepairOutco
         }
         None => ()
       }
+    }
+  }
+
+  // 0b. EncodedArray: `edits` sent as a JSON string of an object array is
+  // decoded; aliased `old`/`new` inside each entry are renamed.
+  if tool == "file.edit" {
+    if next.get("edits") is Some(v) {
+      let mut list = v
+      if v.as_str() is Some(s) {
+        if decode(s) is Ok(parsed) && parsed.as_array() is Some(items) && items.length() > 0 {
+          let mut objects = true
+          for item in items {
+            if item.as_obj().is_none() { objects = false }
+          }
+          if objects {
+            list = parsed
+            record_repair(repairs, RepairKind::EncodedArray)
+          }
+        }
+      }
+      if list.as_array() is Some(items) {
+        let fixed : Array[json::Json] = []
+        let mut renamed = false
+        for item in items {
+          let one = if item.as_obj().is_some() { edit_item_aliases(item) } else { item }
+          if !one.eq(item) { renamed = true }
+          fixed.push(one)
+        }
+        if renamed { record_repair(repairs, RepairKind::AliasField) }
+        list = arr(fixed)
+      }
+      next = put(next, "edits", list)
     }
   }
 
@@ -317,7 +386,7 @@ pub fn repair_builtin_tool_args(tool : String, args : json::Json) -> RepairOutco
     }
   }
 
-  if repairs.length() > 0 && schema_valid(next, specs) && !alias_pending(tool, next, specs) {
+  if repairs.length() > 0 && schema_valid(next, specs) && !alias_pending(tool, next, specs) && !edit_pair_missing(tool, next) {
     RepairOutcome::Repaired(next, repairs)
   } else {
     RepairOutcome::Invalid

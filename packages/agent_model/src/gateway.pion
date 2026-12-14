@@ -100,10 +100,10 @@ fn native_specs() -> Array[(String,String,String,String)] {
   [
     ("shell_run","shell.run","Run a shell command (use wait seconds for >60s commands; prefer file_*).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"command\"],\"additionalProperties\":false}"),
-    ("file_read","file.read","Read a file up to 32 KiB (use start_line/line_count for numbered lines).",
+    ("file_read","file.read","Read a file as numbered lines (up to 32 KiB; offset/limit for raw bytes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
-    ("file_edit","file.edit","Replace literal text in a file.",
-      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}"),
+    ("file_edit","file.edit","Replace literal text in a file (single old/new or multi-hunk edits[]).",
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"old\",\"new\"],\"additionalProperties\":false}}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_write","file.write","Write a file.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"create_new\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}"),
     ("file_list","file.list","List a directory.",
@@ -113,6 +113,35 @@ fn native_specs() -> Array[(String,String,String,String)] {
     ("file_grep","file.grep","Search file/dir by regex (include glob, case_insensitive, files_only).",
       "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"include\":{\"type\":\"string\"},\"case_insensitive\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
   ]
+}
+
+/// The provider-facing text of a tool result. Successful `file.read` text
+/// pages and `shell.run` results become a one-line header plus the raw text,
+/// so code and logs reach the model without JSON escaping; every other result,
+/// errors, cancellations and pending placeholders stay compact JSON. The
+/// stored `ToolResult.data` is never changed.
+pub fn wire_tool_result(entry : json::Json) -> String {
+  let tool = c::text(entry,"tool")
+  let data = c::field(entry,"data")
+  let outcome = c::text(entry,"outcome")
+  if (outcome!="" && outcome!="Succeeded") || data.get("error").is_some() || data.get("pending").is_some() { return c::encode(data) }
+  if tool=="file.read" && data.get_str("content") is Some(body) {
+    let size = c::count(data,"size").to_string()
+    let eof = c::enabled(data,"eof")
+    if data.get("start_line").is_some() {
+      return "[lines "+c::count(data,"start_line").to_string()+"-"+c::count(data,"end_line").to_string()+" of "+
+      c::count(data,"total_lines").to_string()+", "+size+" bytes"+(if eof { ", eof" } else { ", more lines follow" })+"]\n"+body
+    }
+    if data.get("next_offset").is_some() {
+      return "[bytes up to "+c::count(data,"next_offset").to_string()+" of "+size+(if eof { ", eof" } else { ", more bytes follow" })+"]\n"+body
+    }
+  }
+  if tool=="shell.run" && data.get_str("tail") is Some(body) {
+    let shell_outcome = if outcome=="" { "Succeeded" } else { outcome }
+    let cut = if c::enabled(data,"truncated") { " truncated=true total_bytes="+c::count(data,"total_bytes").to_string() } else { "" }
+    return "[exit_code="+c::count(data,"exit_code").to_string()+" outcome="+shell_outcome+cut+" log="+c::text(data,"path")+"]\n"+body
+  }
+  c::encode(data)
 }
 
 /// The provider wire name of a native core tool, or "" for any other tool.

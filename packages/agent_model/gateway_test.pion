@@ -320,3 +320,64 @@ test "system_catalog_text_omits_native_core_tools" {
   require(content(plain)=="rules\n"+c::encode(meta),"remaining catalog unchanged")
   require(content(c::obj([("role",c::str("system")),("content",c::str("x"))]))=="x\nnull","absent catalog unchanged")
 }
+
+/// The text the provider receives for the single tool result in `body`.
+fn wired_result(protocol : String,body : json::Json) -> String {
+  match protocol {
+    "openai_chat_completions" => {
+      for m in c::items(body,"messages") { if c::text(m,"role")=="tool" { return c::text(m,"content") } }
+    }
+    "anthropic_messages" => {
+      for m in c::items(body,"messages") {
+        for b in c::items(m,"content") {
+          if c::text(b,"type")=="tool_result" { return c::text(c::items(b,"content")[0],"text") }
+        }
+      }
+    }
+    _ => {
+      for item in c::items(body,"input") { if c::text(item,"type")=="function_call_output" { return c::text(item,"output") } }
+    }
+  }
+  ""
+}
+
+test "wire_tool_result_projects_text_results" {
+  let code = "let s = \"a\\tb\"\n  return s\n"
+  let read_lines = c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("size",c::num(120L)),("total_lines",c::num(9L)),
+    ("start_line",c::num(3L)),("end_line",c::num(4L)),("eof",c::flag(false)),("content",c::str("3|"+code))]))])
+  let read_bytes = c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("size",c::num(10L)),("next_offset",c::num(10L)),
+    ("eof",c::flag(true)),("content",c::str("say \"hi\""))]))])
+  let shell = c::obj([("tool",c::str("shell.run")),("outcome",c::str("Succeeded")),("data",c::obj([("exit_code",c::num(2L)),("path",c::str("/w/live.log")),
+    ("tail",c::str("error: \"x\"\nfailed\n")),("truncated",c::flag(false)),("total_bytes",c::num(19L))]))])
+  let cut = c::put(shell,"data",c::put(c::put(c::field(shell,"data"),"truncated",c::flag(true)),"total_bytes",c::num(90000L)))
+  let cases = [
+    (read_lines,"[lines 3-4 of 9, 120 bytes, more lines follow]\n3|"+code),
+    (read_bytes,"[bytes up to 10 of 10, eof]\nsay \"hi\""),
+    (shell,"[exit_code=2 outcome=Succeeded log=/w/live.log]\nerror: \"x\"\nfailed\n"),
+    (cut,"[exit_code=2 outcome=Succeeded truncated=true total_bytes=90000 log=/w/live.log]\nerror: \"x\"\nfailed\n")
+  ]
+  // Errors, cancellations, pending placeholders, images and other tools stay JSON.
+  let structured = [
+    c::obj([("tool",c::str("shell.run")),("outcome",c::str("TimedOut")),("data",c::obj([("exit_code",c::num(137L)),("tail",c::str("x")),("error",c::str("TimedOut"))]))]),
+    c::obj([("tool",c::str("file.read")),("outcome",c::str("Failed")),("data",c::obj([("error",c::str("missing"))]))]),
+    c::obj([("tool",c::str("file.read")),("outcome",c::str("Cancelled")),("data",c::obj([("content",c::str("x")),("next_offset",c::num(1L))]))]),
+    c::obj([("tool",c::str("shell.run")),("data",c::obj([("pending",c::flag(true)),("invocation_id",c::str("i"))]))]),
+    c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("size",c::num(4L)),("next_offset",c::num(4L)),("base64",c::str("AAEC"))]))]),
+    c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("content",c::str("orphan"))]))]),
+    c::obj([("tool",c::str("file.edit")),("outcome",c::str("Succeeded")),("data",c::obj([("bytes",c::num(3L))]))]),
+    c::obj([("tool",c::str("file.grep")),("outcome",c::str("Succeeded")),("data",c::obj([("entries",c::arr([])),("truncated",c::flag(false))]))]),
+    c::obj([("tool",c::str("runtime.notice")),("data",c::obj([("tail",c::str("x"))]))])
+  ]
+  for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
+  for case in cases {
+    let (entry,want) = case
+    require(wire_tool_result(entry)==want,"projection "+c::encode(entry)+" -> "+wire_tool_result(entry))
+    let call = c::obj([("invocation_id",c::str("i1")),("provider_id",c::str("p1")),("tool",c::field(entry,"tool")),("action",c::str("go")),("arguments",c::obj())])
+    let assistant = c::obj([("role",c::str("assistant")),("invocations",c::arr([call]))])
+    let result = c::put(c::put(entry,"role",c::str("tool")),"invocation_id",c::str("i1"))
+    for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
+      let got = wired_result(protocol,wire(execution(protocol),[local_catalog(),assistant,result],"Conversation",false))
+      require(got==want,"wire "+protocol+": "+got)
+    }
+  }
+}

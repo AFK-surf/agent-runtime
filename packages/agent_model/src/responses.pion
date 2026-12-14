@@ -18,7 +18,7 @@ fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json
           ("arguments",c::str(c::encode(args)))]))
       }
     } else if role=="tool" {
-      let result = c::encode(c::field(entry,"data"))
+      let result = wire_tool_result(entry)
       let parts = [block("input_text",result)]
       for image in c::items(entry,"images") {
         parts.push(c::obj([("type",c::str("input_image")),("image_url",c::str(data_uri(image)))]))

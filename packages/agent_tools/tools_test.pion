@@ -146,38 +146,35 @@ test "review_utf8_shell_tail" (w : World) {
   let result = processes(w).run("printf '中文%.0s' $(seq 1 1500)",dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
   let _ = fs::remove_all(w,dir)
   let tail = c::text(result,"tail")
-  require(tail.length()==9000 && tail.ends_with("中文") && !c::enabled(result,"truncated") && c::count(result,"total_bytes")==9000L,"whole log up to 16 KiB")
+  require(tail.length()==9000 && tail.ends_with("中文") && !c::enabled(result,"truncated") && c::count(result,"total_bytes")==9000L,"whole log up to 32 KiB")
 }
 
 test "shell_head_tail_summary" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-summary-*").unwrap_or("")
   require(dir!="","temp directory")
-  // 4095 ASCII bytes put a 3-byte character across the 4 KiB head cut; 6000
-  // three-byte characters (18000 bytes) put the 12 KiB back cut mid-character.
-  let cmd = "printf 'E%.0s' $(seq 1 4095); printf '中%.0s' $(seq 1 6000); printf 'DONE'"
+  // 8191 ASCII bytes put a 3-byte character across the 8 KiB head cut; 12000
+  // three-byte characters (36000 bytes) put the 24 KiB back cut mid-character.
+  let cmd = "printf 'E%.0s' $(seq 1 8191); printf '中%.0s' $(seq 1 12000); printf 'DONE'"
   let result = processes(w).run(cmd,dir,dir+"/big.log",5000L,m::cancellation()).unwrap_or(c::obj())
-  let exact = processes(w).run("printf 'x%.0s' $(seq 1 16384)",dir,dir+"/edge.log",5000L,m::cancellation()).unwrap_or(c::obj())
+  let exact = processes(w).run("printf 'x%.0s' $(seq 1 32768)",dir,dir+"/edge.log",5000L,m::cancellation()).unwrap_or(c::obj())
   let _ = fs::remove_all(w,dir)
-  let total = 4095L+18000L+4L
+  let total = 8191L+36000L+4L
   require(c::enabled(result,"truncated") && c::count(result,"total_bytes")==total,"summary flags: "+c::encode(c::remove_keys(result,["tail"])))
   require(c::count(result,"exit_code")==0L && c::text(result,"outcome")=="Succeeded" && c::text(result,"path")==dir+"/big.log","legacy fields kept")
   let tail = c::text(result,"tail")
-  let marker = "\n... ["
-  let parts = tail.split(marker)
+  let parts = tail.split("\n... [")
   require(parts.length()==2,"one omission marker")
   let head = parts[0]
-  require(head.length()==4095 && !head.contains("中"),"head drops the cut character: "+head.length().to_string())
-  let rest = parts[1]
-  let close = "] ...\n"
-  let at = rest.split(close)
+  require(head.length()==8191 && !head.contains("中"),"head drops the cut character: "+head.length().to_string())
+  let at = parts[1].split("] ...\n")
   require(at.length()==2,"marker closes")
-  // The back window starts 12288 bytes before the end: 4 bytes of DONE plus 12284
+  // The back window starts 24576 bytes before the end: 4 bytes of DONE plus 24572
   // bytes of characters, cut 1 byte into a character, so 2 continuation bytes go.
   let back = at[1]
-  require(back.length()==12286 && back.ends_with("中DONE") && back.starts_with("中"),"back drops leading continuation bytes: "+back.length().to_string())
-  let omitted = total-4095L-12286L
+  require(back.length()==24574 && back.ends_with("中DONE") && back.starts_with("中"),"back drops leading continuation bytes: "+back.length().to_string())
+  let omitted = total-8191L-24574L
   require(at[0]==omitted.to_string()+" bytes omitted; full log: "+dir+"/big.log","marker names omitted bytes and log: "+at[0])
-  require(!c::enabled(exact,"truncated") && c::count(exact,"total_bytes")==16384L && c::text(exact,"tail").length()==16384,"16 KiB stays whole")
+  require(!c::enabled(exact,"truncated") && c::count(exact,"total_bytes")==32768L && c::text(exact,"tail").length()==32768,"32 KiB stays whole")
 }
 
 test "shell_preview_utf8_cuts" {
@@ -242,7 +239,7 @@ test "tools_write_creates_parents_and_read_default_window" (w : World) {
   let io = files(w)
   let nested = c::obj([("path",c::str("a/b/c.txt")),("content",c::str("deep"))])
   require(file_tool(io,dir,"file.write",nested).is_ok(),"nested write")
-  require(c::text(file_tool(io,dir,"file.read",nested).unwrap_or(c::obj()),"content")=="deep","nested read back")
+  require(c::text(file_tool(io,dir,"file.read",nested).unwrap_or(c::obj()),"content")=="1|deep\n","nested read back as numbered lines")
   require(file_tool(io,dir,"file.write",c::put(nested,"create_new",c::flag(true))).is_err(),"create_new keeps refusing existing file")
   require(file_tool(io,dir,"file.write",c::obj([("path",c::str("x/y.txt")),("content",c::str("n")),("create_new",c::flag(true))])).is_ok(),"create_new nested")
   require(parent_dir("name.txt")=="" && parent_dir("/name.txt")=="" && parent_dir("/a/b//c")=="/a/b","parent_dir edges")
@@ -251,7 +248,86 @@ test "tools_write_creates_parents_and_read_default_window" (w : World) {
   for _ in 0..40000 { big.write_string("z") }
   require(file_tool(io,dir,"file.write",c::obj([("path",c::str("big.txt")),("content",c::str(big.to_string()))])).is_ok(),"big write")
   let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("big.txt"))])).unwrap_or(c::obj())
-  require(c::count(page,"next_offset")==32768L && !c::enabled(page,"eof"),"default 32 KiB window")
+  require(c::count(page,"next_offset")==32768L && !c::enabled(page,"eof"),"one line over 32 KiB falls back to the byte window")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_read_defaults_to_numbered_lines" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-read-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  let body = StringBuilder::new()
+  for i in 1..3001 { body.write_string("row "+i.to_string()+"\n") }
+  require(io.write(dir+"/rows.txt",body.to_string().to_bytes(),true).is_ok(),"rows")
+  let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("rows.txt"))])).unwrap_or(c::obj())
+  require(c::text(page,"content").starts_with("1|row 1\n2|row 2\n") && c::count(page,"start_line")==1L,"numbered by default: "+c::prefix(c::encode(page),200))
+  require(c::count(page,"end_line")==2000L && c::count(page,"total_lines")==3000L && !c::enabled(page,"eof"),"2000 lines by default")
+  let bytes = file_tool(io,dir,"file.read",c::obj([("path",c::str("rows.txt")),("limit",c::num(5L))])).unwrap_or(c::obj())
+  require(c::text(bytes,"content")=="row 1" && c::count(bytes,"next_offset")==5L,"limit keeps byte paging")
+  let offset = file_tool(io,dir,"file.read",c::obj([("path",c::str("rows.txt")),("offset",c::num(0L))])).unwrap_or(c::obj())
+  require(c::count(offset,"next_offset")==body.to_string().length().to_int64() && offset.get("start_line").is_none(),"offset keeps byte paging")
+  require(io.write(dir+"/blob.bin","\x00\xff\xfe\n\x01".to_bytes(),true).is_ok(),"binary")
+  let blob = file_tool(io,dir,"file.read",c::obj([("path",c::str("blob.bin"))])).unwrap_or(c::obj())
+  require(c::text(blob,"base64")!="" && c::count(blob,"next_offset")==5L,"binary falls back to bytes: "+c::encode(blob))
+  match file_tool(io,dir,"file.read",c::obj([("path",c::str("blob.bin")),("start_line",c::num(1L))])) {
+    Err(e) => require(e=="line reads require UTF-8 up to 16 MiB","explicit line read of binary: "+e)
+    Ok(_) => panic("explicit line read of binary accepted")
+  }
+  // A full numbered page stays inline even when JSON escaping pushes it over 32 KiB.
+  let quoted = StringBuilder::new()
+  for _ in 0..2000 { quoted.write_string("\"q\"\t\"r\"\t\"s\"\t\"t\"\n") }
+  require(io.write(dir+"/quoted.txt",quoted.to_string().to_bytes(),true).is_ok(),"quoted")
+  let job = c::obj([("inv",c::obj([("invocation_id",c::str("r1")),("tool",c::str("file.read")),("arguments",c::obj([("path",c::str("quoted.txt"))]))])),
+    ("workspace",c::str(dir)),("log",c::str(dir+"/r1.log"))])
+  let read = file_tool(io,dir,"file.read",c::obj([("path",c::str("quoted.txt"))]))
+  require(c::encode(read.unwrap_or(c::obj())).length()>32768,"escaped page exceeds 32 KiB")
+  let result = normalize(io,job,file_tool(io,dir,"file.read",c::obj([("path",c::str("quoted.txt"))])),m::cancellation(),1L)
+  require(c::text(c::field(result,"data"),"content").starts_with("1|\"q\"") && c::field(result,"data").get("head").is_none(),"page kept inline")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_edit_batches_and_unique_fallbacks" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-edit-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  let path = dir+"/a.txt"
+  let reset = fn(text : String) -> Unit { require(io.write(path,text.to_bytes(),false).is_ok(),"reset") }
+  let read = fn() -> String { io.read(path,0L,65536).unwrap_or(Bytes::new(0)).to_string() }
+  let edit = fn(args : json::Json) -> Result[json::Json,String] { file_tool(io,dir,"file.edit",c::put(args,"path",c::str("a.txt"))) }
+  let hunk = fn(old : String,new : String) -> json::Json { c::obj([("old",c::str(old)),("new",c::str(new))]) }
+  reset("alpha\nbeta\ngamma\n")
+  let done = edit(c::obj([("edits",c::arr([hunk("alpha","ALPHA"),hunk("gamma","GAMMA")]))])).unwrap_or(c::obj())
+  require(read()=="ALPHA\nbeta\nGAMMA\n" && c::count(done,"edits_applied")==2L && c::count(done,"bytes")==17L,"two hunks: "+c::encode(done))
+  // Later hunks see earlier ones.
+  require(edit(c::obj([("edits",c::arr([hunk("beta","b2"),hunk("b2","b3")]))])).is_ok() && read()=="ALPHA\nb3\nGAMMA\n","sequential hunks")
+  // One failing hunk writes nothing and names its index.
+  match edit(c::obj([("edits",c::arr([hunk("ALPHA","x"),hunk("missing","y")]))])) {
+    Err(e) => require(e=="edit[1] conflict: old text not found in "+path,"indexed failure: "+e)
+    Ok(_) => panic("failed batch accepted")
+  }
+  require(read()=="ALPHA\nb3\nGAMMA\n","failed batch leaves the file untouched")
+  reset("x\nx\n")
+  match edit(c::obj([("edits",c::arr([hunk("x","y")]))])) {
+    Err(e) => require(e.starts_with("edit[0] conflict: old text matched 2 times"),"ambiguous hunk: "+e)
+    Ok(_) => panic("ambiguous hunk accepted")
+  }
+  require(edit(c::obj([("edits",c::arr([c::put(hunk("x","y"),"all",c::flag(true))]))])).is_ok() && read()=="y\ny\n","all in a hunk")
+  for bad in [c::obj([("edits",c::arr([]))]),c::obj([("edits",c::str("nope"))]),c::obj([("old",c::str("y")),("new",c::str("z")),("edits",c::arr([hunk("y","z")]))]),
+    c::obj([("edits",c::arr([c::obj([("old",c::str("y"))])]))])] {
+    require(edit(bad).is_err() && read()=="y\ny\n","rejected: "+c::encode(bad))
+  }
+  require(c::field(edit(hunk("y\ny","z")).unwrap_or(c::obj()),"edits_applied").is_null() && read()=="z\n","single edit keeps its result shape")
+  // Line-number prefixes copied from file_read are stripped from old (and new when it has them too).
+  reset("fn a() {\n  return 1\n}\n")
+  require(edit(hunk("2|  return 1\n3|}","2|  return 2\n3|}")).is_ok() && read()=="fn a() {\n  return 2\n}\n","numbered old and new")
+  require(edit(hunk("9|  return 9","x")).is_err() && read()=="fn a() {\n  return 2\n}\n","prefix strip still needs a match")
+  require(edit(hunk("2\t  return 2","  return 3")).is_ok() && read()=="fn a() {\n  return 3\n}\n","tab prefix, plain new")
+  // CRLF files accept LF old text; new keeps CRLF endings.
+  reset("one\r\ntwo\r\nthree\r\n")
+  require(edit(hunk("one\ntwo","uno\ndos")).is_ok() && read()=="uno\r\ndos\r\nthree\r\n","crlf normalization")
+  reset("k\r\nv\r\nk\r\nv\r\n")
+  require(edit(hunk("k\nv","x\ny")).is_err(),"crlf fallback still needs a unique match")
+  require(edit(c::put(hunk("k\nv","x\ny"),"all",c::flag(true))).is_ok() && read()=="x\r\ny\r\nx\r\ny\r\n","crlf with all")
   let _ = fs::remove_all(w,dir)
 }
 
@@ -259,7 +335,7 @@ test "catalog_lists_builtin_signatures" {
   let r = registry(c::obj())
   let before = c::field(r.catalog(),"versions")
   let d = c::field(r.catalog(),"descriptions")
-  require(c::text(d,"file.edit").ends_with(" {path:string,old:string,new:string,all?:boolean}"),"file.edit signature")
+  require(c::text(d,"file.edit").ends_with(" {path:string,old?:string,new?:string,all?:boolean,edits?:{old:string,new:string,all?:boolean}[]}"),"file.edit signature")
   require(c::text(d,"shell.run").ends_with(" {command:string,cwd?:string,timeout_ms?:number,wait?:number}"),"shell.run signature")
   require(c::text(d,"file.write").ends_with(" {path:string,content:string,create_new?:boolean}"),"file.write signature")
   for name in c::keys(r.definitions) {

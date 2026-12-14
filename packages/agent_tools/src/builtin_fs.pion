@@ -92,7 +92,7 @@ pub fn image_mime(bytes : Bytes) -> String {
 /// `<line_no>|<text>`, stopping at a complete line before 32 KiB.
 fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -> Result[json::Json,String] {
   let start = c::count(args,"start_line",1L)
-  let count = c::count(args,"line_count",200L)
+  let count = c::count(args,"line_count",2000L)
   if start<1L { return Err("start_line must be at least 1") }
   if count<1L || count>2000L { return Err("line_count must be between 1 and 2000") }
   if size>16777216L { return Err("line reads require UTF-8 up to 16 MiB") }
@@ -118,11 +118,20 @@ fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -
     ("end_line",c::num(end)),("eof",c::flag(end>=line_total)),("content",c::str(out.to_string()))]))
 }
 
+fn present(args : json::Json,key : String) -> Bool {
+  match args.get(key) { Some(v) => !v.is_null(); None => false }
+}
+
+/// Numbered lines by default; byte paging only when `offset` or `limit` is
+/// given without line fields. A default read of a file that cannot be shown
+/// as lines (binary, over 16 MiB, or a first line over 32 KiB) falls back to
+/// the first 32 KiB of bytes.
 fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json::Json,String] {
-  let by_line = args.get("start_line").is_some() || args.get("line_count").is_some()
-  if by_line && args.get("offset").is_some() && c::count(args,"offset")!=0L {
+  let by_line = present(args,"start_line") || present(args,"line_count")
+  if by_line && present(args,"offset") && c::count(args,"offset")!=0L {
     return Err("cannot combine offset with start_line/line_count")
   }
+  let implicit = !by_line && !present(args,"offset") && !present(args,"limit")
   let offset = c::count(args,"offset")
   let limit = c::count(args,"limit",32768L)
   if offset<0L || limit<=0L || limit>1048576L { return Err("invalid byte range") }
@@ -136,6 +145,12 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
     return Ok(c::obj([("images",c::arr([image])),("size",c::num(size))]))
   }
   if by_line { return read_lines(io,path,size,args) }
+  if implicit {
+    match read_lines(io,path,size,args) {
+      Ok(page) => if c::text(page,"content").length()<=32768 { return Ok(page) }
+      Err(e) => if e!="line reads require UTF-8 up to 16 MiB" { return Err(e) }
+    }
+  }
   let b = io.read(path,offset,limit.to_int())?
   let next = offset+b.length().to_int64()
   let data = c::obj([("size",c::num(size)),("next_offset",c::num(next)),("eof",c::flag(next>=size))])
@@ -145,10 +160,8 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
 
 fn join_path(dir : String,child : String) -> String { if dir=="/" { "/"+child } else { dir+"/"+child } }
 
-/// `file.grep` on a single file: match its lines when it is UTF-8 text, no
-/// matches for a binary file, and the original listing error otherwise.
-// Appends matching lines of one UTF-8 file under `shown`; `files_only` keeps
-// one `{path}` entry per matching file and stops scanning that file.
+/// Appends matching lines of one UTF-8 file under `shown`; `files_only` keeps
+/// one `{path}` entry per matching file and stops scanning that file.
 fn grep_lines(text : String,shown : String,re : regex::Regex,limit : Int,files_only : Bool,result : Array[json::Json]) -> Unit {
   for i,line in text.split("\n") {
     if result.length()>=limit { break }
@@ -166,6 +179,8 @@ fn included(include : Option[glob::Glob],rel : String,cname : String) -> Bool {
   }
 }
 
+/// `file.grep` on a single file: match its lines when it is UTF-8 text, no
+/// matches for a binary file, and the original listing error otherwise.
 fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,include : Option[glob::Glob],limit : Int,args : json::Json,list_err : String) -> Result[json::Json,String] {
   let b = match io.read(root,0L,2097152) {
     Ok(v) => v
@@ -252,21 +267,27 @@ pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Jso
   if name=="file.read" { return read_file(io,path,args) }
   if name=="file.write" || name=="file.edit" {
     let mut content = c::text(args,"content")
+    let mut applied = 0
     if name=="file.edit" {
-      let old = c::text(args,"old")
-      if old=="" || args.get_str("new").is_none() { return Err("old and new are required") }
+      let edits = edit_list(args)?
       let bytes = io.read(path,0L,16777217)?
       if bytes.length()>16777216 || !websocket::validate_utf8(bytes) { return Err("edit requires UTF-8 up to 16 MiB") }
-      let src = bytes.to_string()
-      let n = src.split(old).length()-1
-      if n==0 { return Err("edit conflict: old text not found in "+path) }
-      if n>1 && !c::enabled(args,"all") {
-        return Err("edit conflict: old text matched "+n.to_string()+" times; provide more context or set all:true")
+      // Apply every edit in memory first: one failure writes nothing.
+      let batch = args.get_array("edits").is_some()
+      content=bytes.to_string()
+      for i,edit in edits {
+        let (old,new,all) = edit
+        content=match apply_edit(content,old,new,all,path) {
+          Ok(v) => v
+          Err(e) => return Err((if batch { "edit["+i.to_string()+"]" } else { "edit" })+" conflict: "+e)
+        }
+        applied+=1
       }
-      content=src.replace(old,c::text(args,"new"))
+      if !batch { applied=0 }
     } else if args.get_str("content").is_none() { return Err("missing content") }
     io.write(path,content.to_bytes(),c::enabled(args,"create_new"))?
-    return Ok(c::obj([("bytes",c::num(content.length().to_int64()))]))
+    let written = c::obj([("bytes",c::num(content.length().to_int64()))])
+    return Ok(if applied>0 { c::put(written,"edits_applied",c::num(applied.to_int64())) } else { written })
   }
   enumerate(io,path,name,args)
 }

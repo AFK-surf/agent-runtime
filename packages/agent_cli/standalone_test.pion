@@ -142,14 +142,15 @@ fn hot_attach(w : World,f : Fixture) -> Result[Unit,String] {
 fn cli_case(w : World,f : Fixture) -> Result[Unit,String] {
   let cli = peer(w,f)?
   for i in 0..3 {
-    let argv = if i==0 { [f.bin,"-p","first","--json"] }
-    else if i==1 { [f.bin,"run","second","--continue"] }
+    // Prompt markers must not occur in the default system prompt.
+    let argv = if i==0 { [f.bin,"-p","prompt-one","--json"] }
+    else if i==1 { [f.bin,"run","prompt-two","--continue"] }
     else { [f.bin,"-p","isolated","--no-daemon","--no-agents-md"] }
     let child = proc::start(w,argv,local_opts(f.dir))?
     let (fd,_,request) = take_request(w,f)?
     let body = c::encode(request)
-    if (i==1 && (!body.contains("first") || !body.contains("second"))) ||
-    (i==2 && (body.contains("first") || body.contains("workspace directive"))) { return Err("wrong session context") }
+    if (i==1 && (!body.contains("prompt-one") || !body.contains("prompt-two"))) ||
+    (i==2 && (body.contains("prompt-one") || body.contains("workspace directive"))) { return Err("wrong session context") }
     respond(w,fd,"text/event-stream",transcript("openai_responses"))
     let result = proc::child_communicate(w,child,Bytes::new(0),5000)?
     let status = proc::child_wait_timeout(w,child,5000)?

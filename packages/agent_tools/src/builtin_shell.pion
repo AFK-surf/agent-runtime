@@ -65,15 +65,15 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     let meta = fs::stat(w,log)?
     let preview = log_preview(w,log,meta.size)?
     Ok(c::obj([("exit_code",c::num(code.to_int64())),("path",c::str(log)),("tail",c::str(preview)),("outcome",c::str(outcome)),
-      ("truncated",c::flag(meta.size>16384L)),("total_bytes",c::num(meta.size))]))
+      ("truncated",c::flag(meta.size>(PREVIEW_HEAD+PREVIEW_BACK).to_int64())),("total_bytes",c::num(meta.size))]))
   }}
 }
 
-let PREVIEW_HEAD : Int = 4096
-let PREVIEW_BACK : Int = 12288
+let PREVIEW_HEAD : Int = 8192
+let PREVIEW_BACK : Int = 24576
 
-/// Up to 16 KiB of a shell log: the whole log, or its first 4 KiB and last
-/// 12 KiB around a marker naming the omitted byte count and the full log, so
+/// Up to 32 KiB of a shell log: the whole log, or its first 8 KiB and last
+/// 24 KiB around a marker naming the omitted byte count and the full log, so
 /// the first root-cause error of a long build stays visible.
 fn log_preview(w : World,log : String,size : Int64) -> Result[String,String] {
   if size<=(PREVIEW_HEAD+PREVIEW_BACK).to_int64() {

@@ -15,7 +15,7 @@ fn anthropic_blocks(entry : json::Json,role : String,entries : Array[json::Json]
       blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str(name)),("input",args)]))
     }
   } else if role=="tool" {
-    let parts = [block("text",c::encode(c::field(entry,"data")))]
+    let parts = [block("text",wire_tool_result(entry))]
     for image in c::items(entry,"images") {
       let source = c::obj([("type",c::str("base64")),("media_type",c::field(image,"mime")),("data",c::field(image,"base64"))])
       parts.push(c::obj([("type",c::str("image")),("source",source)]))

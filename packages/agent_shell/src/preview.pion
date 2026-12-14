@@ -11,6 +11,13 @@ pub fn preview(s : String) -> String {
 pub fn file_diff(tool : String,args : json::Json) -> String {
   let edit = tool=="file.edit"
   if !edit && tool!="file.write" { return "" }
+  if edit && args.get_array("edits") is Some(items) {
+    let parts : Array[String] = []
+    for item in items {
+      if item.get_str("old").is_some() && item.get_str("new").is_some() { parts.push(file_diff(tool,c::put(item,"path",c::field(args,"path")))) }
+    }
+    return parts.join("")
+  }
   let after = if edit { "new" } else { "content" }
   if args.get_str(after).is_none() || (edit && args.get_str("old").is_none()) { return "" }
   let path = c::text(args,"path")

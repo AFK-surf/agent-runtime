@@ -1,0 +1,103 @@
+import "agent_core" as c
+import "json"
+
+/// Occurrences of `needle` in `text`.
+fn occurrences(text : String,needle : String) -> Int { text.split(needle).length()-1 }
+
+/// Length of a line-number prefix (`12|`, `12: `, `12\t`, after optional
+/// spaces) at the start of `line`, or -1 when there is none.
+fn number_prefix(line : String) -> Int {
+  let n = line.length()
+  let mut i = 0
+  while i<n && line.code_unit_at(i)==32 { i+=1 }
+  let digits = i
+  while i<n && line.code_unit_at(i)>=48 && line.code_unit_at(i)<=57 { i+=1 }
+  if i==digits || i>=n { return -1 }
+  let ch = line.code_unit_at(i)
+  if ch==124 || ch==9 { return i+1 }
+  if ch==58 && i+1<n && line.code_unit_at(i+1)==32 { return i+2 }
+  -1
+}
+
+/// `text` with the line-number prefix removed from every non-empty line, or
+/// None unless every non-empty line has one.
+fn strip_numbers(text : String) -> Option[String] {
+  let lines = text.split("\n")
+  let out : Array[String] = []
+  let mut any = false
+  for line in lines {
+    let bare = if line.ends_with("\r") { line.slice(0,line.length()-1) } else { line }
+    if bare=="" { out.push(line); continue }
+    let cut = number_prefix(line)
+    if cut<0 { return None }
+    any=true
+    out.push(line.slice(cut,line.length()))
+  }
+  if any { Some(out.join("\n")) } else { None }
+}
+
+/// `text` with every bare `\n` written as `\r\n`.
+fn to_crlf(text : String) -> String { text.replace("\r\n","\n").replace("\n","\r\n") }
+
+/// Apply one literal replacement to `src`. An exact match is required; only
+/// when it finds nothing, two deterministic rewrites of `old` are tried (a
+/// copied `file_read` line-number prefix, then CRLF line endings) and still
+/// need a unique match (or `all`). The error is the text after `conflict: `.
+pub fn apply_edit(src : String,old : String,new : String,all : Bool,path : String) -> Result[String,String] {
+  let mut target = old
+  let mut replacement = new
+  let mut n = occurrences(src,old)
+  if n==0 {
+    let candidates : Array[(String,String)] = []
+    if strip_numbers(old) is Some(bare) {
+      let bare_new = strip_numbers(new).unwrap_or(new)
+      candidates.push((bare,bare_new))
+    }
+    if src.contains("\r\n") && !old.contains("\r\n") && old.contains("\n") {
+      candidates.push((to_crlf(old),to_crlf(new)))
+      if strip_numbers(old) is Some(bare) { candidates.push((to_crlf(bare),to_crlf(strip_numbers(new).unwrap_or(new)))) }
+    }
+    for pair in candidates {
+      let (o,r) = pair
+      let hits = if o=="" { 0 } else { occurrences(src,o) }
+      if hits==1 || (all && hits>1) {
+        target=o
+        replacement=r
+        n=hits
+        break
+      }
+    }
+  }
+  if n==0 { return Err("old text not found in "+path) }
+  if n>1 && !all { return Err("old text matched "+n.to_string()+" times; provide more context or set all:true") }
+  Ok(src.replace(target,replacement))
+}
+
+/// The edits of a `file.edit` call: one `{old,new,all}` from the top level or
+/// each entry of `edits[]`, which may not be combined.
+pub fn edit_list(args : json::Json) -> Result[Array[(String,String,Bool)],String] {
+  let out : Array[(String,String,Bool)] = []
+  let listed = match args.get("edits") { Some(v) => !v.is_null(); None => false }
+  if !listed {
+    let old = c::text(args,"old")
+    if old=="" || args.get_str("new").is_none() { return Err("old and new are required") }
+    out.push((old,c::text(args,"new"),c::enabled(args,"all")))
+    return Ok(out)
+  }
+  if args.get("old").is_some() || args.get("new").is_some() {
+    return Err("give either old/new or edits, not both")
+  }
+  let items = match args.get_array("edits") {
+    Some(v) => v
+    None => return Err("edits must be a non-empty array of {old,new,all?}")
+  }
+  if items.length()==0 { return Err("edits must be a non-empty array of {old,new,all?}") }
+  for i,item in items {
+    let old = c::text(item,"old")
+    if item.as_obj().is_none() || old=="" || item.get_str("new").is_none() {
+      return Err("edit["+i.to_string()+"] requires old and new")
+    }
+    out.push((old,c::text(item,"new"),c::enabled(item,"all")))
+  }
+  Ok(out)
+}

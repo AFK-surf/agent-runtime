@@ -413,9 +413,9 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   Ok(opts)
 }
 
-// Kept under 520 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
+// Kept under 620 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
 pub fn default_prompt() -> String {
-  "You are a coding assistant. Prefer file_read (start_line/line_count for numbered lines), file_grep and file_glob over shell cat/sed/grep/find; read big chunks and batch independent read-only calls in parallel. Give shell_run wait (seconds) for >60s commands. Use `call` with {\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}} for meta/MCP tools; use tool.help only for MCP tools. Rely on local checkout files, diagnose failures before retrying, and stop once requirements are fixed and focused verification passes."
+  "You are a coding assistant. file_read returns numbered lines (32 KiB pages); file_edit takes old/new or multi-hunk edits[] (no line-number prefixes). Prefer file_read/file_edit/file_grep/file_glob over shell; read big chunks, batch independent read-only calls in parallel. Give shell_run wait (seconds) for >60s commands. Use `call` with {\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}} for meta/MCP tools; tool.help is for MCP only. Before the first tool call and at each phase change, state status and next step in one sentence. Use local files; diagnose before retrying; stop once focused verification passes."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

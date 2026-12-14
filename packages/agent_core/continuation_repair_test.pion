@@ -199,3 +199,25 @@ test "tool_repair_file_and_filename_aliases_and_line_fields" {
   }
   cr_require(repair_builtin_tool_args("file.read", obj([("path", str("a")), ("start_line", num(3L)), ("line_count", num(5L))])) is Valid, "line fields valid")
 }
+
+test "tool_repair_file_edit_batches" {
+  let hunk = obj([("old", str("a")), ("new", str("b"))])
+  cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", arr([hunk]))])) is Valid, "edits without old/new valid")
+  cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("old", str("a"))])) is Invalid, "single edit still needs new")
+  cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", arr([obj([("old", str("a"))])]))])) is Invalid, "hunk needs new")
+  // A JSON-encoded edits string is decoded and hunk aliases are renamed.
+  let encoded = encode(arr([obj([("old_string", str("a")), ("new_text", str("b"))]), obj([("old", str("c")), ("new", str("d")), ("all", flag(true))])]))
+  match repair_builtin_tool_args("file.edit", obj([("file_path", str("x")), ("edits", str(encoded))])) {
+    Repaired(fixed, kinds) => {
+      let list = items(fixed, "edits")
+      cr_require(text(fixed, "path") == "x" && list.length() == 2, "decoded edits " + encode(fixed))
+      cr_require(text(list[0], "old") == "a" && text(list[0], "new") == "b" && list[0].get("old_string").is_none(), "hunk aliases renamed")
+      cr_require(enabled(list[1], "all") && kinds.length() == 2, "aliases and decoding recorded")
+    }
+    _ => panic("expected Repaired for encoded edits")
+  }
+  cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", str("not json"))])) is Invalid, "undecodable edits stay invalid")
+  cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", str("[1,2]"))])) is Invalid, "non-object edits stay invalid")
+  let twin = obj([("old_string", str("a")), ("old_text", str("z")), ("new", str("b"))])
+  cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", arr([twin]))])) is Invalid, "ambiguous hunk aliases rejected")
+}

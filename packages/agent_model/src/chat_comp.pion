@@ -14,7 +14,7 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
       if c::enabled(caps,"single_system_message") { single+=content(entry)+"\n" }
       else { messages.push(message(system,c::str(content(entry)))) }
     } else if role=="tool" {
-      messages.push(c::put(message("tool",c::str(c::encode(c::field(entry,"data")))),"tool_call_id",c::str(call_id(entry))))
+      messages.push(c::put(message("tool",c::str(wire_tool_result(entry))),"tool_call_id",c::str(call_id(entry))))
       for image in c::items(entry,"images") {
         images.push(c::obj([("type",c::str("image_url")),("image_url",c::obj([("url",c::str(data_uri(image)))]))]))
       }

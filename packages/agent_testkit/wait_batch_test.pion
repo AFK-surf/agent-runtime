@@ -1,0 +1,106 @@
+import "agent_core" as c
+import "agent_runtime" as runtime
+import "json"
+
+// [WAIT-01]: an explicit `wait` never outlives its batch's auto-wait, so the
+// next step always sees it settled, never as a background placeholder.
+
+fn batch_answer(calls : Array[(String,json::Json,Int64)]) -> json::Json {
+  let provider : Array[json::Json] = []
+  for call in calls {
+    let (tool,args,wait) = call
+    let action = c::obj([("tool",c::str(tool)),("action",c::str("test")),("arguments",args),("wait",c::num(wait))])
+    provider.push(c::obj([("id",c::str("provider-"+provider.length().to_string())),("name",c::str("call")),("arguments",c::str(c::encode(action)))]))
+  }
+  c::obj([("assistant_text",c::str("answer")),("provider_calls",c::arr(provider)),("usage",c::obj([("input_tokens",c::num(37L))]))])
+}
+
+fn seconds(n : Int64) -> json::Json { c::obj([("seconds",c::num(n))]) }
+
+/// Every `wait` result reached the next step settled as Succeeded and no
+/// entry carries a pending placeholder for a `wait`.
+fn require_waits_settled(v : Virtual,r : runtime::Runner,steps : Int,timed_out : Bool,label : String) -> Unit {
+  require(v.models.length()==steps,label+": next step started "+v.models.length().to_string())
+  require(r.log.state.auto_wait.is_null(),label+": auto-wait ended")
+  let mut waits = 0
+  for entry in r.log.state.entries {
+    if c::text(entry,"role")=="tool" && c::text(entry,"tool")=="wait" {
+      waits+=1
+      let data = c::field(entry,"data")
+      require(!c::enabled(data,"pending") && c::text(entry,"outcome")=="Succeeded",label+": wait settled "+c::encode(entry))
+      require(c::enabled(data,"timed_out")==timed_out,label+": timed_out "+c::encode(entry))
+    }
+  }
+  require(waits>0,label+": wait delivered")
+  for inv in r.log.state.pending_tools {
+    require(c::text(inv,"tool")!="wait",label+": wait left pending "+c::encode(inv))
+  }
+}
+
+fn zero_window_wait_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(batch_answer([("wait",seconds(30L),0L)])))?
+  require_waits_settled(v,r,2,true,"wait(30) with wait: 0")
+  r.log.close()
+  Ok(())
+}
+
+fn parallel_waits_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(batch_answer([("wait",seconds(1L),120L),("wait",seconds(30L),120L)])))?
+  require(v.models.length()==1,"both waits still running")
+  v.time+=1000L
+  r.drive()?
+  require_waits_settled(v,r,2,true,"wait(1) + wait(30)")
+  r.log.close()
+  Ok(())
+}
+
+fn wait_beside_background_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(batch_answer([("wait",seconds(30L),120L),("shell.run",c::obj([("command",c::str("build"))]),0L)])))?
+  require_waits_settled(v,r,2,true,"wait(30) + shell.run wait: 0")
+  let data = c::field(tool_entry(r,"wait"),"data")
+  let running = c::items(data,"running")
+  require(running.length()==1 && c::text(running[0],"tool")=="shell.run","wait reports the running shell "+c::encode(data))
+  require(c::enabled(c::field(tool_entry(r,"shell.run"),"data"),"pending"),"shell.run stays in the background")
+  r.log.close()
+  Ok(())
+}
+
+fn host_background_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(batch_answer([("wait",seconds(30L),120L)])))?
+  require(v.models.length()==1,"wait still running")
+  let req = c::Request::{method:"background_tools",id:c::num(9L),params:c::obj([("host_turn_id",c::str("turn"))])}
+  let ack = r.rpc(req)?
+  require(!c::enabled(ack,"ignored"),"background accepted "+c::encode(ack))
+  r.drive()?
+  require_waits_settled(v,r,2,false,"background_tools")
+  r.log.close()
+  Ok(())
+}
+
+test "explicit_wait_settles_with_zero_window_batch" {
+  if zero_window_wait_case() is Err(e) { panic(e) }
+}
+
+test "explicit_wait_settles_with_shorter_parallel_wait" {
+  if parallel_waits_case() is Err(e) { panic(e) }
+}
+
+test "explicit_wait_settles_beside_backgrounded_tool" {
+  if wait_beside_background_case() is Err(e) { panic(e) }
+}
+
+test "explicit_wait_settles_when_host_backgrounds_tools" {
+  if host_background_case() is Err(e) { panic(e) }
+}

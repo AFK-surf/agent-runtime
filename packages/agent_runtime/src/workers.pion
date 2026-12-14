@@ -21,9 +21,12 @@ fn request_stop(r : Runner,id : String) -> Result[Unit,String] {
 }
 
 /// `now` is the batch's StepCompleted time, the base of its auto-wait
-/// deadline: a `wait` deadline must not drift past it while the step commits.
+/// deadline: a `wait` deadline must not drift past it while the step commits,
+/// nor outlive the batch's auto-wait, which a shorter `wait` field or a
+/// parallel `wait` may end first.
 fn dispatch(r : Runner,batch : Array[json::Json],now : Int64) -> Result[Unit,String] {
   phase(r,"working")
+  let batch_deadline = c::auto_deadline(batch,now)
   for inv in batch { r.live.push(c::text(inv,"invocation_id")) }
   for inv in batch {
     let id = c::text(inv,"invocation_id")
@@ -36,7 +39,10 @@ fn dispatch(r : Runner,batch : Array[json::Json],now : Int64) -> Result[Unit,Str
       let seconds = c::count(args,"seconds",-1L)
       if seconds<0L || seconds>(9223372036854775807L-now)/1000L {
         r.tool_done(tools::failed(inv,"invalid seconds",now))?
-      } else { r.waiting=c::put(r.waiting,id,c::num(now+seconds*1000L)) }
+      } else {
+        let own = now+seconds*1000L
+        r.waiting=c::put(r.waiting,id,c::num(if own<batch_deadline { own } else { batch_deadline }))
+      }
     } else if name=="tool.cancel" {
       let target = c::text(args,"invocation_id")
       let other = find_pending(r.log.state,target)
@@ -85,7 +91,11 @@ fn settle_controls(r : Runner,now : Int64) -> Result[Unit,String] {
     let inv = find_pending(s,id)
     let cancelled = c::enabled(inv,"cancel_requested") || c::enabled(s.active_turn,"cancel_requested")
     let timed = c::count(r.waiting,id)<=now
-    if wake || timed || cancelled {
+    // A wait is never projected as a background placeholder: once its
+    // batch's auto-wait has ended (host background_tools included) it settles
+    // before the next decision can start a step.
+    let ended = c::text(inv,"step_id")!=c::text(s.auto_wait,"step_id")
+    if wake || timed || cancelled || ended {
       if timed {
         r.log.commit([c::SessionEvent::DeadlineReached(c::obj([("kind",c::str("ExplicitWait")),("reached_at_ms",c::num(now))]))])?
       }

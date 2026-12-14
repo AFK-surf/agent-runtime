@@ -372,7 +372,7 @@ Provider 侧工具列表由 `agent_model::tool_definitions(entries)` 纯函数�
 ## 9. Turn、Steer、Auto-Wait、Cancel 与典型故障时序
 
 ### 9.1 `auto-wait` 唤醒规则（`[WAIT-01]`、`[WAIT-02]`）
-同批工具调用取所有显式 `call.wait` 与 `wait` 工具的最小值；全批未提供时回退默认 **120 秒**。`wait` 工具自身的截止时间与批次 auto-wait 截止同以该批 `StepCompleted.completed_at_ms` 为基准（不以提交后再读的时钟为准），到点时先结算 `wait`（`timed_out: true`）再判定批次，`wait` 绝不会被当作后台调用返回 `pending` 占位。批次等待信息落盘，崩溃/恢复不重置倒计时。以下任一条件满足即提前结束 `auto-wait` 并进入下一步决策：
+同批工具调用取所有显式 `call.wait` 与 `wait` 工具的最小值；全批未提供时回退默认 **120 秒**。`wait` 工具自身的截止时间与批次 auto-wait 截止同以该批 `StepCompleted.completed_at_ms` 为基准（不以提交后再读的时钟为准），`wait` 的截止取 `min(自身 seconds, 批次 auto-wait 截止)`（同批更短的 `wait` 字段或并行 `wait` 会提前收口），到点时先结算 `wait`（`timed_out: true`）再判定批次；批次 auto-wait 以其他原因结束（含宿主 `background_tools`）时，未到期的 `wait` 在下一步开始前以 `timed_out: false` 结算，`wait` 绝不会被当作后台调用返回 `pending` 占位。批次等待信息落盘，崩溃/恢复不重置倒计时。以下任一条件满足即提前结束 `auto-wait` 并进入下一步决策：
 1. 本批工具全部完成；
 2. 达到最短 `wait` 期限（未完成工具继续后台运行，以「仍未完成」合法占位交付本轮，占位 `message` 以 `Still running in background.` 开头并指引经 `call` 调 `wait`（`{"seconds":N}`，勿用 shell `sleep`）等待或调 `tool.cancel` 停止，后续完成时追加运行时通知）；
 3. 收到新的唤醒 mailbox 输入（用户 `steer` 插话）。

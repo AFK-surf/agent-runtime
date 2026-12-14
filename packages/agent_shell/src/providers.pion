@@ -285,8 +285,12 @@ fn provider_in_with(
   for key in c::keys(headers) {
     if headers.get_str(key).is_none() || c::text(headers,key).contains("sk-ant-oat") { return Err("invalid header") }
   }
-  let limits = c::obj([("context_window",c::num(c::count(config,"context_window",c::count(p,"context_window")))),
-    ("max_output_tokens",c::num(c::count(config,"max_output_tokens",c::count(p,"max_output_tokens"))))])
+  let window = c::count(config,"context_window",c::count(p,"context_window"))
+  let mut max_out = c::count(config,"max_output_tokens",c::count(p,"max_output_tokens"))
+  // A preset output budget never invalidates a smaller configured window: it shrinks to half the window.
+  let explicit_out = config.get("max_output_tokens").is_some() || overrides.get("max_output_tokens").is_some()
+  if !explicit_out && c::count(defaults,"max_output_tokens") > 0L && window > 1L && max_out >= window { max_out = window / 2L }
+  let limits = c::obj([("context_window",c::num(window)),("max_output_tokens",c::num(max_out))])
   let selected = if model!="" { model } else { c::text(p,"default_model") }
   let mut exec = c::obj([("profile_id",c::str(name)),("protocol",c::str(protocol)),("model",c::str(selected)),
     ("base_url",c::field(p,"base_url")),("capabilities",caps),("limits",limits),("execution_revision",c::str("1")),("headers",headers)])
@@ -423,7 +427,7 @@ pub fn default_prompt() -> String {
   "# Tools\n" +
   "- Prefer dedicated tools over shell: `file_read` (numbered lines, 48 KiB pages; use `start_line`/`line_count`, not `sed`/`head`), `file_edit` (`old`/`new` or multi-hunk `edits[]`, no line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
   "- Issue independent tool calls in parallel in one turn (reads or edits to different files); merge same-file edits into one `file_edit` `edits[]` call.\n" +
-  "- `shell_run` starts a new shell in `cwd` (default workspace) and waits 120s; pass `wait` (seconds) for longer commands. Use `setsid <cmd> >log 2>&1 </dev/null &` for daemons.\n" +
+  "- `shell_run` starts a new shell in `cwd` (default workspace) and waits 120s; pass `wait` (seconds) for longer runs. Detach daemons, e.g. `setsid <cmd> >log 2>&1 </dev/null &`.\n" +
   "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP tools (`wait`, `tool.cancel`, `end`, `history.list`); `tool.help` is for MCP only.\n" +
   "\n" +
   "# Verification\n" +

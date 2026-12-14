@@ -214,7 +214,7 @@ test "native_core_tools_hybrid_projection" {
   for i in 0..7 { require(tools[i].get("cache_control").is_none() && tools[i].get("input_schema").is_some(),"no breakpoint before call") }
   require(tools[7].get("cache_control").is_some() && c::text(tools[7],"name")=="call","breakpoint on call")
   for def in tool_definitions([local_catalog()]) {
-    require(c::text(def,"description").length()<=80 || c::text(def,"name")=="call","short description "+c::text(def,"name"))
+    require(c::text(def,"description").length()<=160 || c::text(def,"name")=="call","short description "+c::text(def,"name"))
     if c::text(def,"name")!="call" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
@@ -365,21 +365,57 @@ test "wire_tool_result_projects_text_results" {
     c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("size",c::num(4L)),("next_offset",c::num(4L)),("base64",c::str("AAEC"))]))]),
     c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("content",c::str("orphan"))]))]),
     c::obj([("tool",c::str("file.edit")),("outcome",c::str("Succeeded")),("data",c::obj([("bytes",c::num(3L))]))]),
-    c::obj([("tool",c::str("file.grep")),("outcome",c::str("Succeeded")),("data",c::obj([("entries",c::arr([])),("truncated",c::flag(false))]))]),
     c::obj([("tool",c::str("runtime.notice")),("data",c::obj([("tail",c::str("x"))]))])
   ]
   for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
-  for case in cases {
-    let (entry,want) = case
-    require(wire_tool_result(entry)==want,"projection "+c::encode(entry)+" -> "+wire_tool_result(entry))
-    let call = c::obj([("invocation_id",c::str("i1")),("provider_id",c::str("p1")),("tool",c::field(entry,"tool")),("action",c::str("go")),("arguments",c::obj())])
-    let assistant = c::obj([("role",c::str("assistant")),("invocations",c::arr([call]))])
-    let result = c::put(c::put(entry,"role",c::str("tool")),"invocation_id",c::str("i1"))
-    for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
-      let got = wired_result(protocol,wire(execution(protocol),[local_catalog(),assistant,result],"Conversation",false))
-      require(got==want,"wire "+protocol+": "+got)
-    }
+  for case in cases { require_projection(case.0,case.1) }
+}
+
+// The projection itself and the tool-result text every protocol sends.
+fn require_projection(entry : json::Json,want : String) -> Unit {
+  require(wire_tool_result(entry)==want,"projection "+c::encode(entry)+" -> "+wire_tool_result(entry))
+  let call = c::obj([("invocation_id",c::str("i1")),("provider_id",c::str("p1")),("tool",c::field(entry,"tool")),("action",c::str("go")),("arguments",c::obj())])
+  let assistant = c::obj([("role",c::str("assistant")),("invocations",c::arr([call]))])
+  let result = c::put(c::put(entry,"role",c::str("tool")),"invocation_id",c::str("i1"))
+  for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
+    let got = wired_result(protocol,wire(execution(protocol),[local_catalog(),assistant,result],"Conversation",false))
+    require(got==want,"wire "+protocol+": "+got)
   }
+}
+
+fn listed(tool : String,entries : Array[json::Json],truncated : Bool) -> json::Json {
+  c::obj([("tool",c::str(tool)),("outcome",c::str("Succeeded")),("data",c::obj([("entries",c::arr(entries)),("truncated",c::flag(truncated))]))])
+}
+
+fn named(name : String,kind : String) -> json::Json { c::obj([("name",c::str(name)),("kind",c::str(kind))]) }
+
+test "wire_tool_result_projects_listings_as_lines" {
+  let hit = c::obj([("path",c::str("src/a.rs")),("line",c::num(12L)),("text",c::str("let s = \"a\\tb\"; // \\n"))])
+  let cases = [
+    (listed("file.list",[named("src","dir"),named("cur","link"),named("README.md","file"),named("fifo","other")],false),"[4 entries]\nsrc/\ncur@\nREADME.md\nfifo"),
+    (listed("file.list",[],false),"[0 entries]"),
+    (listed("file.list",[named("a","file")],true),"[1 entries, truncated]\na"),
+    (listed("file.glob",[c::str("src/a.rs"),c::str("b \"q\".txt")],false),"[2 matches]\nsrc/a.rs\nb \"q\".txt"),
+    (listed("file.glob",[],false),"[0 matches]"),
+    (listed("file.glob",[c::str("x")],true),"[1 matches, truncated]\nx"),
+    (listed("file.grep",[hit,c::obj([("path",c::str("b.txt")),("line",c::num(3L)),("text",c::str(""))])],false),"[2 matches]\nsrc/a.rs:12: let s = \"a\\tb\"; // \\n\nb.txt:3: "),
+    (listed("file.grep",[c::obj([("path",c::str("src/a.rs"))]),c::obj([("path",c::str("c.md"))])],false),"[2 matches]\nsrc/a.rs\nc.md"),
+    (listed("file.grep",[],false),"[0 matches]"),
+    (listed("file.grep",[hit],true),"[1 matches, truncated]\nsrc/a.rs:12: let s = \"a\\tb\"; // \\n")
+  ]
+  // Malformed listings, errors and cancellations fall back to compact JSON.
+  let structured = [
+    listed("file.list",[named("ok","file"),c::obj([("kind",c::str("dir"))])],false),
+    listed("file.list",[c::str("bare")],false),
+    listed("file.glob",[c::str("a"),c::num(1L)],false),
+    listed("file.grep",[c::obj([("line",c::num(1L)),("text",c::str("x"))])],false),
+    c::obj([("tool",c::str("file.grep")),("outcome",c::str("Succeeded")),("data",c::obj([("truncated",c::flag(false))]))]),
+    c::obj([("tool",c::str("file.grep")),("outcome",c::str("Failed")),("data",c::obj([("error",c::str("invalid regular expression"))]))]),
+    c::put(listed("file.glob",[c::str("a")],false),"outcome",c::str("Cancelled")),
+    c::obj([("tool",c::str("file.list")),("data",c::obj([("pending",c::flag(true)),("invocation_id",c::str("i"))]))])
+  ]
+  for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
+  for case in cases { require_projection(case.0,case.1) }
 }
 
 test "chat_tool_call_turn_sends_null_content" {

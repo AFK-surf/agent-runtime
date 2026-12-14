@@ -89,8 +89,8 @@ pub fn image_mime(bytes : Bytes) -> String {
 }
 
 /// Read whole lines `start_line..start_line+line_count-1` (1-based) as
-/// `<line_no>|<text>`, stopping at a complete line before 32 KiB. A first
-/// line that alone exceeds 32 KiB is refused so the caller pages by bytes.
+/// `<line_no>|<text>`, stopping at a complete line before 48 KiB. A first
+/// line that alone exceeds 48 KiB is refused so the caller pages by bytes.
 fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -> Result[json::Json,String] {
   let start = c::count(args,"start_line",1L)
   let count = c::count(args,"line_count",2000L)
@@ -110,9 +110,9 @@ fn read_lines(io : m::FileSystem,path : String,size : Int64,args : json::Json) -
   let mut n = start
   while n<=last {
     let row = n.to_string()+"|"+lines[(n-1L).to_int()]+"\n"
-    if out.length()+row.length()>32768 {
+    if out.length()+row.length()>49152 {
       if n>start { break }
-      return Err("line "+start.to_string()+" exceeds 32 KiB; use byte offset/limit")
+      return Err("line "+start.to_string()+" exceeds 48 KiB; use byte offset/limit")
     }
     out.write_string(row)
     end=n
@@ -128,8 +128,8 @@ fn present(args : json::Json,key : String) -> Bool {
 
 /// Numbered lines by default; byte paging only when `offset` or `limit` is
 /// given without line fields. A default read of a file that cannot be shown
-/// as lines (binary, over 16 MiB, or a first line over 32 KiB) falls back to
-/// the first 32 KiB of bytes.
+/// as lines (binary, over 16 MiB, or a first line over 48 KiB) falls back to
+/// the first 48 KiB of bytes.
 fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json::Json,String] {
   let by_line = present(args,"start_line") || present(args,"line_count")
   if by_line && present(args,"offset") && c::count(args,"offset")!=0L {
@@ -137,7 +137,7 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
   }
   let implicit = !by_line && !present(args,"offset") && !present(args,"limit")
   let offset = c::count(args,"offset")
-  let limit = c::count(args,"limit",32768L)
+  let limit = c::count(args,"limit",49152L)
   if offset<0L || limit<=0L || limit>1048576L { return Err("invalid byte range") }
   let size = io.size(path)?
   let mime = image_mime(io.read(path,0L,12)?)
@@ -151,8 +151,8 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
   if by_line { return read_lines(io,path,size,args) }
   if implicit {
     match read_lines(io,path,size,args) {
-      Ok(page) => if c::text(page,"content").length()<=32768 { return Ok(page) }
-      Err(e) => if e!="line reads require UTF-8 up to 16 MiB" && !e.ends_with("exceeds 32 KiB; use byte offset/limit") { return Err(e) }
+      Ok(page) => if c::text(page,"content").length()<=49152 { return Ok(page) }
+      Err(e) => if e!="line reads require UTF-8 up to 16 MiB" && !e.ends_with("exceeds 48 KiB; use byte offset/limit") { return Err(e) }
     }
   }
   let b = io.read(path,offset,limit.to_int())?

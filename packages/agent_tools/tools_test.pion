@@ -245,10 +245,10 @@ test "tools_write_creates_parents_and_read_default_window" (w : World) {
   require(parent_dir("name.txt")=="" && parent_dir("/name.txt")=="" && parent_dir("/a/b//c")=="/a/b","parent_dir edges")
   require(parent_dir("C:\\x")=="" && parent_dir("a\\b")=="a","parent_dir windows")
   let big = StringBuilder::new()
-  for _ in 0..40000 { big.write_string("z") }
+  for _ in 0..60000 { big.write_string("z") }
   require(file_tool(io,dir,"file.write",c::obj([("path",c::str("big.txt")),("content",c::str(big.to_string()))])).is_ok(),"big write")
   let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("big.txt"))])).unwrap_or(c::obj())
-  require(c::count(page,"next_offset")==32768L && !c::enabled(page,"eof"),"one line over 32 KiB falls back to the byte window")
+  require(c::count(page,"next_offset")==49152L && !c::enabled(page,"eof"),"one line over 48 KiB falls back to the byte window")
   let _ = fs::remove_all(w,dir)
 }
 
@@ -273,16 +273,38 @@ test "file_read_defaults_to_numbered_lines" (w : World) {
     Err(e) => require(e=="line reads require UTF-8 up to 16 MiB","explicit line read of binary: "+e)
     Ok(_) => panic("explicit line read of binary accepted")
   }
-  // A full numbered page stays inline even when JSON escaping pushes it over 32 KiB.
+  // A full numbered page stays inline even when JSON escaping pushes it over 48 KiB.
   let quoted = StringBuilder::new()
   for _ in 0..2000 { quoted.write_string("\"q\"\t\"r\"\t\"s\"\t\"t\"\n") }
   require(io.write(dir+"/quoted.txt",quoted.to_string().to_bytes(),true).is_ok(),"quoted")
   let job = c::obj([("inv",c::obj([("invocation_id",c::str("r1")),("tool",c::str("file.read")),("arguments",c::obj([("path",c::str("quoted.txt"))]))])),
     ("workspace",c::str(dir)),("log",c::str(dir+"/r1.log"))])
   let read = file_tool(io,dir,"file.read",c::obj([("path",c::str("quoted.txt"))]))
-  require(c::encode(read.unwrap_or(c::obj())).length()>32768,"escaped page exceeds 32 KiB")
+  require(c::encode(read.unwrap_or(c::obj())).length()>49152,"escaped page exceeds 48 KiB")
   let result = normalize(io,job,file_tool(io,dir,"file.read",c::obj([("path",c::str("quoted.txt"))])),m::cancellation(),1L)
   require(c::text(c::field(result,"data"),"content").starts_with("1|\"q\"") && c::field(result,"data").get("head").is_none(),"page kept inline")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_read_returns_40_kib_file_in_one_inline_page" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-read-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  // About 40 KiB of source: over the old 32 KiB page, within the 48 KiB one.
+  let body = StringBuilder::new()
+  for i in 0..500 { body.write_string("let value_"+(1000+i).to_string()+" = \"payload\" // 0123456789abcdefghijklmnopqrstuvwxyz0123456789abc\n") }
+  let text = body.to_string()
+  require(text.length()>=40000 && text.length()<=41000,"fixture is about 40 KiB: "+text.length().to_string())
+  require(io.write(dir+"/forty.txt",text.to_bytes(),true).is_ok(),"forty")
+  let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("forty.txt"))])).unwrap_or(c::obj())
+  let content = c::text(page,"content")
+  require(c::count(page,"start_line")==1L && c::count(page,"end_line")==500L && c::enabled(page,"eof"),"whole file in one page: "+c::prefix(c::encode(page),160))
+  require(content.length()>32768 && content.length()<=49152 && content.ends_with("500|"+text.split("\n")[499]+"\n"),"page holds every line")
+  let job = c::obj([("inv",c::obj([("invocation_id",c::str("r40")),("tool",c::str("file.read")),("arguments",c::obj([("path",c::str("forty.txt"))]))])),
+    ("workspace",c::str(dir)),("log",c::str(dir+"/r40.log"))])
+  let result = normalize(io,job,Ok(page),m::cancellation(),1L)
+  let data = c::field(result,"data")
+  require(c::text(data,"content")==content && data.get("head").is_none() && data.get("tail").is_none(),"normalize keeps the page inline")
   let _ = fs::remove_all(w,dir)
 }
 
@@ -396,13 +418,13 @@ test "file_tools_require_path_and_read_line_ranges" (w : World) {
   require(file_tool(io,dir,"file.write",c::obj([("path",c::str("empty.txt")),("content",c::str(""))])).is_ok(),"empty write")
   let empty = file_tool(io,dir,"file.read",c::obj([("path",c::str("empty.txt")),("start_line",c::num(1L))])).unwrap_or(c::obj())
   require(c::count(empty,"total_lines")==0L && c::text(empty,"content")=="" && c::enabled(empty,"eof"),"empty file has no lines")
-  // Whole lines stop before the 32 KiB inline limit.
+  // Whole lines stop before the 48 KiB inline limit.
   let wide = StringBuilder::new()
   for _ in 0..1000 { wide.write_string("0123456789012345678901234567890123456789012345678901234567890123456789\n") }
   require(file_tool(io,dir,"file.write",c::obj([("path",c::str("wide.txt")),("content",c::str(wide.to_string()))])).is_ok(),"wide write")
   let big = file_tool(io,dir,"file.read",c::obj([("path",c::str("wide.txt")),("line_count",c::num(2000L))])).unwrap_or(c::obj())
   let text = c::text(big,"content")
-  require(text.length()<=32768 && text.ends_with("\n") && !c::enabled(big,"eof"),"bounded whole lines")
+  require(text.length()<=49152 && text.length()>32768 && text.ends_with("\n") && !c::enabled(big,"eof"),"bounded whole lines")
   require(c::count(big,"end_line")==text.split("\n").length().to_int64()-1L,"end_line matches emitted lines")
   // Byte paging is unchanged when no line fields are given.
   let bytes = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("offset",c::num(5L)),("limit",c::num(1L))])).unwrap_or(c::obj())
@@ -452,17 +474,17 @@ test "file_read_explicit_wide_line_pages_by_bytes" (w : World) {
   require(dir!="","temp directory")
   let io = files(w)
   let wide = StringBuilder::new()
-  for _ in 0..40000 { wide.write_string("z") }
+  for _ in 0..60000 { wide.write_string("z") }
   require(io.write(dir+"/second.txt",("short\n"+wide.to_string()+"\n").to_bytes(),true).is_ok(),"second wide")
   match file_tool(io,dir,"file.read",c::obj([("path",c::str("second.txt")),("start_line",c::num(2L))])) {
-    Err(e) => require(e=="line 2 exceeds 32 KiB; use byte offset/limit","explicit wide line: "+e)
+    Err(e) => require(e=="line 2 exceeds 48 KiB; use byte offset/limit","explicit wide line: "+e)
     Ok(v) => panic("explicit wide line returned "+c::prefix(c::encode(v),120))
   }
   let first = file_tool(io,dir,"file.read",c::obj([("path",c::str("second.txt")),("start_line",c::num(1L))])).unwrap_or(c::obj())
   require(c::text(first,"content")=="1|short\n" && c::count(first,"end_line")==1L && !c::enabled(first,"eof"),"page stops before the wide line")
   require(io.write(dir+"/first.txt",(wide.to_string()+"\nshort\n").to_bytes(),true).is_ok(),"first wide")
   let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("first.txt"))])).unwrap_or(c::obj())
-  require(c::count(page,"next_offset")==32768L && !c::enabled(page,"eof") && page.get("start_line").is_none(),"default read falls back to bytes")
+  require(c::count(page,"next_offset")==49152L && !c::enabled(page,"eof") && page.get("start_line").is_none(),"default read falls back to bytes")
   let _ = fs::remove_all(w,dir)
 }
 

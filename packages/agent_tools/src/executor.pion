@@ -55,9 +55,9 @@ pub fn normalize(io : m::FileSystem,job : json::Json,result : Result[json::Json,
     return terminal(inv,outcome,value,now)
   }
   let body = c::encode(c::remove_keys(data,["images"]))
-  // A file.read page is already bounded to 32 KiB of text; JSON escaping must
+  // A file.read page is already bounded to 48 KiB of text; JSON escaping must
   // not turn it into a head/tail preview.
-  let page = c::text(inv,"tool")=="file.read" && data.get_str("content") is Some(text) && text.length()<=32768
+  let page = c::text(inv,"tool")=="file.read" && data.get_str("content") is Some(text) && text.length()<=49152
   if page || body.length()<=32768 { return terminal(inv,"Succeeded",data,now) }
   let path = c::text(job,"log")
   if io.write(path,body.to_bytes(),false) is Err(e) { return failed(inv,e,now) }

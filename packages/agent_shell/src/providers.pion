@@ -18,8 +18,8 @@ fn preset(name : String) -> json::Json {
     "ollama" => ("openai_chat","http://127.0.0.1:11434/v1","","llama3.2",8192L,2048L)
     "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
     "copilot" => ("openai_chat","https://api.githubcopilot.com","","gpt-4.1",128000L,8192L)
-    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",200000L,32768L)
-    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",200000L,32768L)
+    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",262144L,65536L)
+    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",262144L,65536L)
     _ => return c::obj()
   }
   let caps = match name {
@@ -413,22 +413,21 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   Ok(opts)
 }
 
-// Kept under 1350 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
+// Kept within 1350 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
 pub fn default_prompt() -> String {
   "# Workflow\n" +
   "- Inspect the workspace directly; never guess file contents or command output.\n" +
-  "- Before the first tool call, state your goal and immediate next step in one sentence.\n" +
-  "- When a command, build, or test fails, diagnose the latest output and state in 1-2 sentences what failed and what you will change next before calling another tool; never repeat the same action without new evidence.\n" +
-  "- At major phase changes (plan -> edit -> verify), state status and next step briefly.\n" +
+  "- Before the first tool call, state goal and next step in one sentence; update briefly only at phase changes or plan shifts; do not narrate routine calls.\n" +
+  "- On failure, diagnose the latest output before retrying; never repeat the same action without new evidence.\n" +
   "\n" +
   "# Tools\n" +
-  "- Prefer dedicated tools over shell: `file_read` (numbered lines, 32 KiB pages; use `start_line`/`line_count` instead of `sed`/`head`), `file_edit` (single `old`/`new` or multi-hunk `edits[]`, without line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
-  "- Batch independent read-only calls in parallel; merge same-file edits into one `file_edit` `edits[]` call.\n" +
-  "- `shell_run` waits up to 120s in foreground; pass `wait` (seconds) for longer commands.\n" +
-  "- Use `call` with `{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}` for meta/MCP tools (`wait`, `tool.cancel`, `end`, `history.list`); `tool.help` is for MCP only.\n" +
+  "- Prefer dedicated tools over shell: `file_read` (numbered lines, 48 KiB pages; use `start_line`/`line_count`, not `sed`/`head`), `file_edit` (`old`/`new` or multi-hunk `edits[]`, no line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
+  "- Issue independent tool calls in parallel in one turn (reads or edits to different files); merge same-file edits into one `file_edit` `edits[]` call.\n" +
+  "- `shell_run` starts a new shell in `cwd` (default workspace) and waits 120s; pass `wait` (seconds) for longer commands. Use `setsid <cmd> >log 2>&1 </dev/null &` for daemons.\n" +
+  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP tools (`wait`, `tool.cancel`, `end`, `history.list`); `tool.help` is for MCP only.\n" +
   "\n" +
   "# Verification\n" +
-  "- After edits, run direct checks covering all stated requirements and edge cases; broaden verification when changing shared logic or after fixing a bug, then stop once everything is verified."
+  "- After edits, verify the requested behavior with focused direct checks (build, test or CLI); broaden only if a check fails or requested, then stop once target checks pass; do not build extra throwaway test suites."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

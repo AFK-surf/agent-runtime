@@ -306,7 +306,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
    - `kept_range = [start,end)` 的右端取最后一个调用与结果全部闭合的边界。按预算从右向左寻找目标，再向右对齐闭合边界，若存在完整记录则至少移出最早一组。摘要请求发出时固定保留区间，调参不改变在途摘要的切分位置。新代只复制保留区间。未闭合尾部调用用 `runtime_generated` 摘要列出，由 `carried_tools` 结转，结果通过 `late-<id>` 的 `runtime.notice` 交付。
    - 移出的旧前缀与排除的尾部按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。
 3. **Handoff（可选策略）**：
-   - 在当前 generation 尾部追加合成运行时通知，与主对话保持字节一致的 `tools` 数组。只接受一次 `call({"tool":"handoff","action":"submit handoff","arguments":{"document":"..."}})`，文档不得为空。交接时 `start = end`，不保留原文。
+   - 在当前 generation 尾部追加一条 `user` 角色的交接请求消息（不伪造 `runtime.notice` 调用与工具结果，模型会把工具结果里的指令当注入拒答），此前条目与主对话前缀及 `tools` 数组逐字节一致。只接受一次 `call({"tool":"handoff","action":"submit handoff","arguments":{"document":"..."}})`，文档不得为空。交接时 `start = end`，不保留原文。
 4. **统一 `ContextApplied` 与无文档降级**：
    - 原子写入 `ContextApplied` + `Snapshot`（此时若段超 32 MiB 触发切段），开启新 generation 并冻结当时未完成工具为 `carried_tools`（新 generation 不伪造旧 call/result 对，后到结果仅追加通知）；
    - 摘要/交接连续失败耗尽（默认 3 次）时，原子写 `ContextFailed` + `ContextApplied(document=None)`，**保留未消费输入、carried tools、tool_states 与 `history.list` 查阅指引**，保证会话永不死锁；

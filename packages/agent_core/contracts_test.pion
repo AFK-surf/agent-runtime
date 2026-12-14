@@ -159,3 +159,20 @@ test "contracts_auto_wait_live_snapshot" {
   // Replaying the same events gives the same state.
   require(encode(event_json(snapshot(fold(fold(active(),completed),ended))))==encode(event_json(snapshot(next))),"deterministic fold")
 }
+
+test "handoff_request_appends_user_prompt" {
+  let fresh = obj([("invocation_id",str("fresh")),("tool",str("shell.run")),("provider_id",str("p")),("result",obj([("outcome",str("Succeeded"))]))])
+  let assistant = obj([("role",str("assistant")),("invocations",arr([fresh]))])
+  let origin = active()
+  for s in [origin,SessionState::{..origin,entries:appended(origin.entries,assistant),pending_tools:[fresh]}] {
+    let projected = project(begin_step(s,obj([("purpose",str("Conversation")),("step_id",str("step"))])),false)
+    let handoff = handoff_request(s,"h1")
+    require(handoff.length()==projected.length()+1,"one appended request")
+    for i in 0..projected.length() {
+      require(encode(handoff[i])==encode(projected[i]),"conversation prefix kept byte for byte")
+    }
+    let last = handoff[handoff.length()-1]
+    require(text(last,"role")=="user" && text(last,"content")==HANDOFF_PROMPT,"handoff asks as the user")
+    require(!enabled(last,"runtime_generated") && !encode(arr(handoff)).contains("handoff-h1"),"no fabricated runtime.notice")
+  }
+}

@@ -159,8 +159,9 @@ fn repair_tool_key(r : Runner,args : json::Json) -> json::Json {
 /// canonical catalog name. Every other name is returned unchanged.
 pub fn canonical_tool_name(name : String) -> String { m::canonical_name(name) }
 
-/// A short activity label (1..=80 bytes) for a native call that carried no
-/// `action`: the first command line for `shell.run`, else the tool and path.
+/// A short activity label (1..=80 bytes) for a call that carried no usable
+/// `action`: the first command line for `shell.run`, the tool and path for
+/// `file.*`, a compact label for the meta tools, else the tool name.
 pub fn auto_action(canon : String,args : json::Json) -> String {
   if canon=="shell.run" {
     for line in c::text(args,"command").split("\n") {
@@ -169,10 +170,55 @@ pub fn auto_action(canon : String,args : json::Json) -> String {
     }
     return "run command"
   }
+  if canon=="wait" {
+    let seconds = c::count(args,"seconds",-1L)
+    return if seconds>=0L { "wait "+seconds.to_string()+"s" } else { "wait" }
+  }
+  if canon=="tool.help" {
+    let target = c::text(args,"tool").trim()
+    return if target!="" { c::prefix("tool.help "+target,80) } else { "tool.help" }
+  }
+  if canon=="tool.cancel" {
+    let id = c::text(args,"invocation_id").trim()
+    return if id!="" { c::prefix("tool.cancel "+id,80) } else { "tool.cancel" }
+  }
+  if canon=="end" { return "end" }
   let path = c::text(args,"path").trim()
   let label = if canon.starts_with("file.") && path!="" { canon+" "+path } else { canon }
   let short = c::prefix(label,80)
   if short=="" { "call" } else { short }
+}
+
+/// `action` is only a UI label. For a `call` naming a registered tool with an
+/// object `arguments`, fill a missing, null or blank `action` with
+/// `auto_action` and cut an action over 80 code points to a UTF-8-safe
+/// 80-byte prefix. Other envelopes (unknown tools, non-object arguments,
+/// non-string actions) are left for `parse_call` to reject.
+fn normalize_call_action(r : Runner,args : json::Json) -> json::Json {
+  if args.as_obj().is_none() { return args }
+  let tool = c::text(args,"tool")
+  if tool=="" || r.registry.definitions.get(tool).is_none() { return args }
+  let arguments = c::field(args,"arguments")
+  if arguments.as_obj().is_none() { return args }
+  let fill = c::str(auto_action(tool,arguments))
+  match args.get("action") {
+    None => c::put(args,"action",fill)
+    Some(v) => {
+      if v.is_null() { return c::put(args,"action",fill) }
+      match v.as_str() {
+        Some(s) => {
+          let trimmed = s.trim()
+          if trimmed=="" { return c::put(args,"action",fill) }
+          let mut chars = 0
+          for i in 0..trimmed.length() {
+            if (trimmed.code_unit_at(i) & 192)!=128 { chars+=1 }
+          }
+          if chars>80 { c::put(args,"action",c::str(c::prefix(trimmed,80))) } else { args }
+        }
+        None => args
+      }
+    }
+  }
 }
 
 /// A provider call named after a registered tool instead of `call`: either the
@@ -209,7 +255,10 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
     let name = c::text(call,"name")
     let mut supported = name=="call"
     if !blocked {
-      if supported { args=repair_tool_key(r,args) }
+      if supported {
+        args=repair_tool_key(r,args)
+        args=normalize_call_action(r,args)
+      }
       else if r.registry.definitions.get(canonical_tool_name(name)).is_some() && decoded is Ok(value) && value.as_obj().is_some() {
         args=direct_envelope(canonical_tool_name(name),value)
         supported=true

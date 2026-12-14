@@ -354,6 +354,60 @@ fn run_raw(policy : json::Json,name : String,arguments : String,blocked : Bool) 
   Ok((invs,transcript))
 }
 
+/// Run one provider call and return every recorded invocation (inline control
+/// tools included) with the projected transcript.
+fn run_recorded(name : String,arguments : String,blocked : Bool) -> Result[(Array[json::Json],String),String] {
+  let v = virtual()
+  let r = runtime::open_session(v.ports(),config(),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(raw_call(name,arguments,blocked)))?
+  let invs : Array[json::Json] = []
+  for e in r.log.state.entries { for inv in c::items(e,"invocations") { invs.push(inv) } }
+  let transcript = c::encode(c::arr(c::project(r.log.state,true)))
+  r.log.close()
+  Ok((invs,transcript))
+}
+
+fn call_action_case() -> Result[Unit,String] {
+  // A registered tool without `action` gets an automatic label and runs.
+  let (waits,_) = run_recorded("call","{\"tool\":\"wait\",\"arguments\":{\"seconds\":60}}",false)?
+  require(waits.length()==1 && c::text(waits[0],"tool")=="wait","wait recorded")
+  require(c::text(waits[0],"action")=="wait 60s" && c::text(waits[0],"error")=="","missing action filled for wait")
+  // A blank action is filled the same way.
+  let (helps,help_transcript) = run_recorded("call","{\"tool\":\"tool.help\",\"action\":\"   \",\"arguments\":{\"tool\":\"wait\"}}",false)?
+  require(helps.length()==1 && c::text(helps[0],"action")=="tool.help wait" && c::text(helps[0],"error")=="","blank action filled")
+  require(!help_transcript.contains("invalid \\\"action\\\" length"),"blank action not rejected")
+  // An action over 80 code points is cut to a UTF-8-safe prefix of at most 80 bytes.
+  let long = StringBuilder::new()
+  for _ in 0..90 { long.write_string("中") }
+  let cut = StringBuilder::new()
+  for _ in 0..26 { cut.write_string("中") }
+  let over = c::encode(c::obj([("tool",c::str("end")),("action",c::str(long.to_string())),("arguments",c::obj())]))
+  let (ends,_) = run_recorded("call",over,false)?
+  require(ends.length()==1 && c::text(ends[0],"error")=="","long action accepted")
+  let label = c::text(ends[0],"action")
+  require(label.length()<=80 && label==cut.to_string(),"long action cut on a UTF-8 boundary")
+  // Unknown tools keep the strict envelope error and the raw arguments.
+  let (unknown,unknown_transcript) = run_recorded("call","{\"tool\":\"unknown.tool\",\"arguments\":{}}",false)?
+  require(unknown.length()==1 && c::text(unknown[0],"error").contains("missing \"action\""),"unknown tool still needs action")
+  require(!c::field(unknown[0],"raw_arguments").is_null() && unknown_transcript.contains("raw_arguments"),"unknown tool keeps raw arguments")
+  // Credential-blocked calls are never normalized or kept raw.
+  let (held,held_transcript) = run_recorded("call","{\"tool\":\"wait\",\"arguments\":{\"seconds\":1}}",true)?
+  require(held.length()==1 && c::text(held[0],"error").contains("configured credential"),"blocked call reports credential")
+  require(c::field(held[0],"raw_arguments").is_null() && !held_transcript.contains("raw_arguments"),"blocked call keeps no raw arguments")
+  require(c::text(held[0],"action")=="","blocked call not normalized")
+  // Meta tool labels.
+  require(runtime::auto_action("wait",c::obj())=="wait","wait without seconds")
+  require(runtime::auto_action("tool.cancel",c::obj([("invocation_id",c::str("inv-7"))]))=="tool.cancel inv-7","cancel label")
+  require(runtime::auto_action("tool.help",c::obj())=="tool.help" && runtime::auto_action("end",c::obj())=="end","bare meta labels")
+  require(runtime::auto_action("mcp.search",c::obj())=="mcp.search","other tools use their name")
+  Ok(())
+}
+
+test "runner_fills_call_action_for_registered_tools" {
+  if call_action_case() is Err(e) { panic(e) }
+}
+
 fn call_envelope_case() -> Result[Unit,String] {
   // Single-hit tool-prefix key: renamed to `tool` and executed.
   let slip = c::encode(c::obj([("shell",c::str("shell.run")),("action",c::str("Start nginx")),

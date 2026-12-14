@@ -20,7 +20,7 @@ pub fn failed(inv : json::Json,msg : String,now : Int64) -> json::Json {
   terminal(inv,"Failed",c::obj([("error",c::str(msg))]),now)
 }
 
-pub fn local(io : m::FileSystem,proc : ProcessSpawner,reader : store::SessionQuery,job : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
+pub fn local(io : m::FileSystem,proc : ProcessSpawner,reader : store::SessionQuery,job : json::Json,stop : m::Cancellation,link : Option[PtyLink] = None) -> Result[json::Json,String] {
   let inv = c::field(job,"inv")
   let args = c::field(inv,"arguments")
   let name = c::text(inv,"tool")
@@ -28,6 +28,12 @@ pub fn local(io : m::FileSystem,proc : ProcessSpawner,reader : store::SessionQue
   if stop.cancelled() { return Err("cancelled") }
   if name=="shell.run" {
     let cwd = resolve(root,c::text(args,"cwd","."))
+    if c::enabled(args,"pty") {
+      return match link {
+        Some(l) => proc.interactive(c::text(args,"command"),cwd,c::text(job,"log"),c::count(args,"timeout_ms"),args,l,stop)
+        None => Err("pty is unavailable in this executor")
+      }
+    }
     return proc.run(c::text(args,"command"),cwd,c::text(job,"log"),c::count(args,"timeout_ms"),stop)
   }
   if name=="file.read" && c::text(args,"path").starts_with("agent://history/") {
@@ -69,7 +75,9 @@ pub fn normalize(io : m::FileSystem,job : json::Json,result : Result[json::Json,
   terminal(inv,"Succeeded",preview,now)
 }
 
-pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health = health()) -> json::Json {
+/// Runs one supervised invocation. `link` is the input path of a
+/// `shell.run {pty:true}` being started, or of the target of a `shell.input`.
+pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health = health(),link : Option[PtyLink] = None) -> json::Json {
   let protection = c::field(job,"protection")
   let private_env = !protection.is_null()
   let secrets : Array[String] = []
@@ -91,9 +99,11 @@ pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health
   let server = c::field(job,"server")
   let result = if !server.is_null() {
     invoke_mcp(w,server,c::field(c::field(job,"inv"),"arguments"),stop,health)
+  } else if c::text(c::field(job,"inv"),"tool")=="shell.input" {
+    match link { Some(l) => send_input(w,job,l,stop); None => Err(PTY_NOT_RUNNING) }
   } else {
     match store::query(store::disk(w),c::text(job,"root"),c::text(job,"session_id")) {
-      Ok(reader) => local(io,processes(w,private_env,secrets,protection),reader,job,stop)
+      Ok(reader) => local(io,processes(w,private_env,secrets,protection),reader,job,stop,link)
       Err(e) => Err(e)
     }
   }

@@ -52,6 +52,8 @@ fn dispatch(r : Runner,batch : Array[json::Json],now : Int64) -> Result[Unit,Str
         request_stop(r,target)?
         r.cancelling=c::put(r.cancelling,id,c::str(target))
       }
+    } else if name=="shell.input" && !pty_running(r,c::text(args,"invocation_id")) {
+      r.tool_done(tools::failed(inv,tools::PTY_NOT_RUNNING,now))?
     } else if name=="tool.help" || name=="end" {
       let result = tools::control(name,args,r.registry,r.log.reader)
       match result {
@@ -63,6 +65,14 @@ fn dispatch(r : Runner,batch : Array[json::Json],now : Int64) -> Result[Unit,Str
     }
   }
   Ok(())
+}
+
+/// A `shell.input` target must be an unfinished, uncancelled `shell.run
+/// {pty:true}` of this session; the executor then checks it is live here.
+fn pty_running(r : Runner,id : String) -> Bool {
+  let target = find_pending(r.log.state,id)
+  !target.is_null() && c::text(target,"tool")=="shell.run" && c::enabled(c::field(target,"arguments"),"pty") &&
+  c::field(target,"result").is_null() && !c::enabled(target,"cancel_requested") && c::includes(r.live,id)
 }
 
 pub fn Runner::tool_done(self : Runner,result : json::Json) -> Result[Unit,String] {

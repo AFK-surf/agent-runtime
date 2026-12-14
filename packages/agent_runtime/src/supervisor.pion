@@ -63,7 +63,7 @@ fn model_worker(w : World,mailbox : Channel[Mail],id : String,raw : String,stop 
   }
 }
 
-fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[String,m::Cancellation],send : (json::Json) -> Unit) -> Ports {
+fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[String,m::Cancellation],ptys : Map[String,tools::PtyLink],send : (json::Json) -> Unit) -> Ports {
   let cancel = fn(id : String) -> Unit { if active.get(id) is Some(stop) { stop.cancel(w) } }
   let model = m::ModelPort::{cancel:cancel,start:fn(job : json::Json) -> Unit {
     let stop = m::cancellation()
@@ -74,13 +74,23 @@ fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[St
   }}
   let executor = tools::ToolExecutor::{cancel:cancel,start:fn(job : json::Json) -> Unit {
     let stop = m::cancellation()
-    let id = c::text(c::field(job,"inv"),"invocation_id")
+    let inv = c::field(job,"inv")
+    let id = c::text(inv,"invocation_id")
     let raw = c::encode(job)
     active.set(id,stop)
+    // Only this loop maps invocations to PTY input links: a `shell.input`
+    // reaches a terminal started by this process, never one from before a
+    // restart, and a finished target's link is already closed.
+    let link = if c::text(inv,"tool")=="shell.input" { ptys.get(c::text(c::field(inv,"arguments"),"invocation_id")) }
+    else if c::text(inv,"tool")=="shell.run" && c::enabled(c::field(inv,"arguments"),"pty") {
+      let fresh = tools::pty_link()
+      ptys.set(id,fresh)
+      Some(fresh)
+    } else { None }
     spawn(scope_id,fn() -> Unit {
       let task = c::decode(raw).unwrap_or(c::obj())
       let health = tools::health()
-      let result = tools::execute(w,task,stop,health)
+      let result = tools::execute(w,task,stop,health,link)
       if health.renewed is Some(pair) {
         let binding = c::remove_keys(c::field(task,"server"),["remote_name"])
         let _ = mailbox.send(Mail::Renew(c::hash(binding),pair.0,pair.1))
@@ -137,7 +147,7 @@ fn cancel_discovery(w : World,active : Map[String,m::Cancellation]) -> Unit {
   }
 }
 
-fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mail,active : Map[String,m::Cancellation]) -> Result[Unit,String] {
+fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mail,active : Map[String,m::Cancellation],ptys : Map[String,tools::PtyLink]) -> Result[Unit,String] {
   match mail {
     Host(line) => {
       let req = match c::parse_request(line,c::enabled(r.options,"standalone")) {
@@ -198,6 +208,8 @@ fn handle_mail(w : World,s : Scope,mailbox : Channel[Mail],r : Runner,mail : Mai
       return Ok(())
     }
     Tool(id,raw) => {
+      if ptys.get(id) is Some(link) { link.finish() }
+      let _ = ptys.remove(id)
       r.tool_done(c::decode(raw)?)?
       let _ = active.remove(id)
     }
@@ -244,7 +256,8 @@ pub fn Runner::fault(self : Runner,stage : String,message : String) -> Result[Bo
 /// All external producers enqueue messages. Only this loop touches the log.
 pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Mail],send : (json::Json) -> Unit,once : Bool,initial : m::Cancellation = m::cancellation()) -> Unit {
   let active : Map[String,m::Cancellation] = Map::new()
-  let ports = real_ports(w,s,mailbox,active,send)
+  let ptys : Map[String,tools::PtyLink] = Map::new()
+  let ports = real_ports(w,s,mailbox,active,ptys,send)
   let mut opened : Option[Runner] = None
   while opened.is_none() {
     let line = match mailbox.recv() { Some(Mail::Host(line)) => line; _ => return }
@@ -280,7 +293,7 @@ pub fn run_slot(w : World,s : Scope,alarms : Channel[Alarm],mailbox : Channel[Ma
       if fired!=armed { continue }
       armed=-1L
     }
-    let result = handle_mail(w,s,mailbox,r,mail,active)
+    let result = handle_mail(w,s,mailbox,r,mail,active,ptys)
     if result is Err(e) {
       match r.fault("runner",e) {
         Ok(false) => { r.due=Some(clock_now_ms(w)); continue }

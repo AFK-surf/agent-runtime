@@ -218,8 +218,9 @@ test "native_core_tools_hybrid_projection" {
     if c::text(def,"name")!="call" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
-      let wait_desc = c::text(c::field(c::field(params,"properties"),"wait"),"description")
-      require(c::encode(params).split("description").length()==(if wait_desc=="" { 1 } else { 2 }),"only wait carries a field description")
+      let props = c::field(params,"properties")
+      let described = (if c::text(c::field(props,"wait"),"description")=="" { 0 } else { 1 })+(if c::text(c::field(props,"pty"),"description")=="" { 0 } else { 1 })
+      require(c::encode(params).split("description").length()==described+1,"only wait and pty carry a field description")
     }
   }
   let read = tool_definitions([local_catalog()])[1]
@@ -228,6 +229,8 @@ test "native_core_tools_hybrid_projection" {
   let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
   require(c::text(c::field(shell_props,"wait"),"type")=="integer","shell_run optional wait")
   require(c::text(c::field(shell_props,"wait"),"description")=="Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)","shell_run wait says 0 backgrounds")
+  let pty_desc = c::text(c::field(shell_props,"pty"),"description")
+  require(c::text(c::field(shell_props,"pty"),"type")=="boolean" && pty_desc.length()<=60 && pty_desc.contains("shell.input"),"shell_run optional pty")
   let grep_props = c::field(c::field(tool_definitions([local_catalog()])[6],"parameters"),"properties")
   require(c::text(c::field(grep_props,"include"),"type")=="string" && c::text(c::field(grep_props,"case_insensitive"),"type")=="boolean" &&
     c::text(c::field(grep_props,"files_only"),"type")=="boolean","file_grep optional filters")
@@ -352,11 +355,15 @@ test "wire_tool_result_projects_text_results" {
   let shell = c::obj([("tool",c::str("shell.run")),("outcome",c::str("Succeeded")),("data",c::obj([("exit_code",c::num(2L)),("path",c::str("/w/live.log")),
     ("tail",c::str("error: \"x\"\nfailed\n")),("truncated",c::flag(false)),("total_bytes",c::num(19L))]))])
   let cut = c::put(shell,"data",c::put(c::put(c::field(shell,"data"),"truncated",c::flag(true)),"total_bytes",c::num(90000L)))
+  let typed = c::obj([("tool",c::str("shell.input")),("outcome",c::str("Succeeded")),("data",c::obj([("invocation_id",c::str("t1")),
+    ("written_bytes",c::num(4L)),("eof",c::flag(false)),("running",c::flag(true)),("elapsed_s",c::num(3L)),("output_bytes",c::num(12L)),
+    ("idle_s",c::num(0L)),("path",c::str("/w/live-t1.log")),("tail",c::str("> yes\r\nok \"1\"\r\n"))]))])
   let cases = [
     (read_lines,"[lines 3-4 of 9, 120 bytes, more lines follow]\n3|"+code),
     (read_bytes,"[bytes up to 10 of 10, eof]\nsay \"hi\""),
     (shell,"[exit_code=2 outcome=Succeeded log=/w/live.log]\nerror: \"x\"\nfailed\n"),
-    (cut,"[exit_code=2 outcome=Succeeded truncated=true total_bytes=90000 log=/w/live.log]\nerror: \"x\"\nfailed\n")
+    (cut,"[exit_code=2 outcome=Succeeded truncated=true total_bytes=90000 log=/w/live.log]\nerror: \"x\"\nfailed\n"),
+    (typed,"[pty invocation_id=t1 written_bytes=4 eof=false running=true elapsed=3s output_bytes=12 idle=0s log=/w/live-t1.log]\n> yes\r\nok \"1\"\r\n")
   ]
   // Errors, cancellations, pending placeholders, images and other tools stay JSON.
   let structured = [
@@ -367,7 +374,10 @@ test "wire_tool_result_projects_text_results" {
     c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("size",c::num(4L)),("next_offset",c::num(4L)),("base64",c::str("AAEC"))]))]),
     c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("content",c::str("orphan"))]))]),
     c::obj([("tool",c::str("file.edit")),("outcome",c::str("Succeeded")),("data",c::obj([("bytes",c::num(3L))]))]),
-    c::obj([("tool",c::str("runtime.notice")),("data",c::obj([("tail",c::str("x"))]))])
+    c::obj([("tool",c::str("runtime.notice")),("data",c::obj([("tail",c::str("x"))]))]),
+    c::obj([("tool",c::str("shell.input")),("outcome",c::str("Failed")),("data",c::obj([("error",c::str("pty invocation is not running"))]))]),
+    c::obj([("tool",c::str("shell.input")),("outcome",c::str("Succeeded")),("data",c::obj([("invocation_id",c::str("t\n1")),("running",c::flag(true)),
+      ("path",c::str("/w/l")),("tail",c::str("x"))]))])
   ]
   for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
   for case in cases { require_projection(case.0,case.1) }

@@ -134,6 +134,14 @@ pub fn Virtual::processes(self : Virtual) -> tools::ProcessSpawner {
     self.files.set(path,command.to_bytes())
     let outcome = if stop.cancelled() { "Cancelled" } else if timeout==1L { "TimedOut" } else { "Succeeded" }
     Ok(c::obj([("path",c::str(path)),("exit_code",c::num(0L)),("tail",c::str(command)),("outcome",c::str(outcome))]))
+  },interactive:fn(command : String,_cwd : String,path : String,timeout : Int64,_args : json::Json,link : tools::PtyLink,stop : m::Cancellation) -> Result[json::Json,String] {
+    // A virtual terminal: the command finishes at once, so the link closes
+    // before any `shell.input` can reach it.
+    link.finish()
+    self.executions+=1L
+    self.files.set(path,command.to_bytes())
+    let outcome = if stop.cancelled() { "Cancelled" } else if timeout==1L { "TimedOut" } else { "Succeeded" }
+    Ok(c::obj([("path",c::str(path)),("exit_code",c::num(0L)),("tail",c::str(command)),("outcome",c::str(outcome))]))
   }}
 }
 
@@ -162,7 +170,7 @@ pub fn Virtual::complete(self : Virtual,r : runtime::Runner,index : Int) -> Resu
   let job = self.jobs[index]
   let io = self.filesystem()
   let stop = m::cancellation()
-  let result = tools::local(io,self.processes(),r.log.reader,job,stop)
+  let result = tools::local(io,self.processes(),r.log.reader,job,stop,Some(tools::pty_link()))
   r.tool_done(tools::normalize(io,job,result,stop,self.time))?
   r.drive()
 }

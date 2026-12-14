@@ -1,0 +1,228 @@
+import "agent_core" as c
+import "agent_model" as m
+import "json"
+import "proc"
+import "fs"
+
+/// The `shell.input` failure for a target that is not a live PTY invocation
+/// of this process: finished, cancelled, not a PTY, or from before a restart.
+pub let PTY_NOT_RUNNING : String = "pty invocation is not running"
+
+/// One message for a running `shell.run {pty:true}`: bytes for its terminal
+/// input, or end of input (`^D`).
+pub enum PtyInput {
+  Write(String)
+  Eof
+}
+
+/// The only path into a running PTY invocation. The event loop owns the map
+/// of links; the PTY worker alone reads `input` and touches the terminal.
+/// `exited` turns 1 once the process has been reaped and its output drained.
+pub struct PtyLink {
+  pub input : Channel[PtyInput]
+  pub exited : AtomicInt
+}
+
+pub fn pty_link() -> PtyLink {
+  PtyLink::{input:Channel::new(64),exited:AtomicInt::new(0)}
+}
+
+pub fn PtyLink::running(self : PtyLink) -> Bool { self.exited.load()==0 }
+
+/// Marks the process ended and refuses further input.
+pub fn PtyLink::finish(self : PtyLink) -> Unit {
+  self.exited.store(1)
+  self.input.close()
+}
+
+/// The terminal size `shell.run {pty:true}` gets: 120x40 unless `cols` /
+/// `rows` ask otherwise, clamped to 20..500 columns and 5..200 rows.
+pub fn pty_size(args : json::Json) -> (Int,Int) {
+  let cols = c::count(args,"cols",120L).clamp(20L,500L).to_int()
+  let rows = c::count(args,"rows",40L).clamp(5L,200L).to_int()
+  (cols,rows)
+}
+
+/// Bytes handed to the terminal per write, so output keeps draining between
+/// chunks of a long input.
+let PTY_WRITE_CHUNK : Int = 512
+
+/// Terminal output on its way to the log: `pending` holds a tail that may
+/// still be the start of a secret.
+struct Sink {
+  file : fs::File
+  secrets : Array[String]
+  mut pending : String
+}
+
+fn Sink::take(self : Sink,w : World,data : Bytes) -> Result[Unit,String] {
+  let (safe,rest) = c::redact_chunk(self.pending+data.to_string(),self.secrets,false)
+  self.pending=rest
+  fs::write_str(w,self.file,safe)?
+  Ok(())
+}
+
+fn Sink::flush(self : Sink,w : World) -> Result[Unit,String] {
+  fs::write_str(w,self.file,c::redact(self.pending,self.secrets))?
+  self.pending=""
+  Ok(())
+}
+
+/// Writes `data` to the terminal in chunks, draining whatever output is
+/// already there after each one so the echo of a long input cannot fill the
+/// output side while the input side is still being written. Returns false
+/// once the terminal refuses input (`EIO` after the program has gone): that
+/// is not a failure of the run, whose real exit status is still reaped.
+fn feed(w : World,pty : proc::PtyChild,data : Bytes,sink : Sink) -> Result[Bool,String] {
+  let mut at = 0
+  while at<data.length() {
+    let end = if data.length()-at>PTY_WRITE_CHUNK { at+PTY_WRITE_CHUNK } else { data.length() }
+    match proc::pty_write(w,pty,data.slice(at,end)) {
+      Ok(n) => if n<=0 { return Ok(false) } else { at+=n }
+      Err(_) => return Ok(false)
+    }
+    while proc::pty_read_timeout(w,pty,65536,0) is Ok(proc::ReadChunk::Data(b)) { sink.take(w,b)? }
+  }
+  Ok(true)
+}
+
+/// Ends the PTY session's process group: `SIGTERM`, up to `grace_ms` for it
+/// to exit, then `SIGKILL`, and always reaps the leader.
+fn terminate_pty(w : World,pty : proc::PtyChild,grace_ms : Int) -> Result[proc::ExitStatus,String] {
+  if proc::pty_pid(pty)<=0 { return Err("invalid child identity") }
+  let _ = proc::pty_terminate_tree(w,pty)
+  let start = clock_monotonic_us()
+  while (clock_monotonic_us()-start)/1000L<grace_ms.to_int64() {
+    if proc::pty_try_wait(w,pty)? is Some(status) { return Ok(status) }
+    sleep_ms(w,10)
+  }
+  let _ = proc::pty_kill_tree(w,pty)
+  Ok(proc::pty_wait(w,pty)?)
+}
+
+/// Runs `cmd` attached to a new pseudo-terminal that leads its own session
+/// and process group, appending its (redacted when `secrets` is non-empty)
+/// output to `log` and forwarding `link` input until it exits, times out or
+/// is cancelled. Returns `(shell exit code, outcome)`.
+fn run_pty(w : World,cmd : String,cwd : String,log : String,timeout : Int64,args : json::Json,base : proc::SpawnOptions,
+  secrets : Array[String],link : PtyLink,stop : m::Cancellation) -> Result[(Int,String),String] {
+  if cmd=="" || stop.cancelled() { return Err("missing command or cancelled") }
+  let created = fs::create_new(w,log)?
+  fs::close(w,created)?
+  if base.env_set.get("TERM").is_none() { base.env_set.set("TERM","xterm-256color") }
+  let opts = proc::SpawnOptions::{..base,cwd:cwd}
+  let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { ["/bin/sh","-c",cmd] }
+  let (cols,rows) = pty_size(args)
+  let pty = proc::pty_spawn(w,argv,cols,rows,opts)?
+  if proc::pty_pid(pty)<=0 { proc::pty_close(w,pty); return Err("invalid child identity") }
+  let file = match fs::open_append(w,log) {
+    Ok(f) => f
+    Err(e) => { let _ = terminate_pty(w,pty,0); proc::pty_close(w,pty); return Err(e.to_string()) }
+  }
+  let result = pump(w,pty,file,secrets,timeout,link,stop)
+  if result.is_err() { let _ = terminate_pty(w,pty,2000) }
+  proc::pty_close(w,pty)
+  let closed = fs::close(w,file)
+  let value = result?
+  closed?
+  Ok(value)
+}
+
+fn pump(w : World,pty : proc::PtyChild,file : fs::File,secrets : Array[String],timeout : Int64,link : PtyLink,stop : m::Cancellation) -> Result[(Int,String),String] {
+  let start = clock_monotonic_us()
+  let sink = Sink::{file:file,secrets:secrets,pending:""}
+  let mut writable = true
+  let mut eof = false
+  let mut exited : Option[proc::ExitStatus] = None
+  let mut reaped = 0L
+  while true {
+    if exited.is_none() && (stop.cancelled() || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout)) {
+      let status = terminate_pty(w,pty,2000)?
+      sink.flush(w)?
+      return Ok((status.shell_code(),if stop.cancelled() { "Cancelled" } else { "TimedOut" }))
+    }
+    // Input that races the program's exit is dropped; the run still ends
+    // with the status the program exited with.
+    while writable && exited.is_none() && link.input.try_recv() is Ok(Some(msg)) {
+      writable=match msg {
+        Write(text) => feed(w,pty,text.to_bytes(),sink)?
+        Eof => feed(w,pty,"\u{4}".to_bytes(),sink)?
+      }
+    }
+    if !eof {
+      // After the leader exits, keep reading what it wrote until the
+      // terminal reports end of output or stays quiet for one poll.
+      match proc::pty_read_timeout(w,pty,65536,20)? {
+        Data(b) => {
+          sink.take(w,b)?
+          // A process left behind on the terminal cannot hold the result
+          // open for more than a second after the leader has exited.
+          if exited.is_none() || (clock_monotonic_us()-reaped)/1000L<1000L { continue }
+          eof=true
+        }
+        Timeout => if exited.is_some() { eof=true }
+        Eof => eof=true
+      }
+    } else if exited.is_none() { sleep_ms(w,20) }
+    if exited.is_none() {
+      exited=proc::pty_try_wait(w,pty)?
+      reaped=clock_monotonic_us()
+    }
+    if exited is Some(status) && eof {
+      sink.flush(w)?
+      return Ok((status.shell_code(),"Succeeded"))
+    }
+  }
+  Err("pty unavailable")
+}
+
+/// Polling step and quiet period of a `shell.input` settle window.
+let SETTLE_POLL_MS : Int = 10
+let SETTLE_QUIET_MS : Int64 = 60L
+
+/// `shell.input`: queue `data` and/or end of input for the running PTY
+/// invocation behind `link`, then wait up to `settle_ms` (default 300,
+/// 0..5000) for its reply: the wait ends early once the process has exited
+/// or its log grew and then stayed quiet for 60 ms. The result reports the
+/// target's log size, idle time and a bounded tail, redacted with `secrets`.
+pub fn send_input(w : World,job : json::Json,link : PtyLink,stop : m::Cancellation) -> Result[json::Json,String] {
+  let args = c::field(c::field(job,"inv"),"arguments")
+  let target = c::text(args,"invocation_id")
+  let data = c::text(args,"data")
+  let eof = c::enabled(args,"eof")
+  let settle = c::count(args,"settle_ms",300L).clamp(0L,5000L)
+  let log = c::text(job,"target_log")
+  let secrets : Array[String] = []
+  for secret in c::items(c::field(job,"protection"),"secrets") {
+    if secret.as_str() is Some(value) && value!="" { secrets.push(value) }
+  }
+  let size = fn() -> Int64 { match fs::stat(w,log) { Ok(meta) => meta.size; Err(_) => 0L } }
+  if !link.running() { return Err(PTY_NOT_RUNNING) }
+  let before = size()
+  if data!="" && !link.input.send(PtyInput::Write(data)) { return Err(PTY_NOT_RUNNING) }
+  if eof && !link.input.send(PtyInput::Eof) { return Err(PTY_NOT_RUNNING) }
+  let start = clock_monotonic_us()
+  let mut seen = before
+  let mut changed = start
+  while link.running() && !stop.cancelled() {
+    let now = clock_monotonic_us()
+    if (now-start)/1000L>=settle { break }
+    let current = size()
+    if current!=seen { seen=current; changed=now }
+    else if seen!=before && (now-changed)/1000L>=SETTLE_QUIET_MS { break }
+    sleep_ms(w,SETTLE_POLL_MS)
+  }
+  if stop.cancelled() { return Err("cancelled") }
+  let now = clock_now_ms(w)
+  let started = c::count(job,"target_started_at_ms",now)
+  let elapsed = if now>started { (now-started)/1000L } else { 0L }
+  let mut result = c::obj([("invocation_id",c::str(target)),("written_bytes",c::num(data.length().to_int64())),("eof",c::flag(eof)),
+    ("running",c::flag(link.running())),("elapsed_s",c::num(elapsed))])
+  if probe_log(w,log) is Some((bytes,mtime,raw)) {
+    let idle = if bytes==0L { elapsed } else if now>mtime { (now-mtime)/1000L } else { 0L }
+    let tail = live_tail(raw)
+    result=c::put(c::put(c::put(c::put(result,"output_bytes",c::num(bytes)),"idle_s",c::num(idle)),"path",c::str(log)),
+      "tail",c::str(if secrets.length()>0 { c::redact(tail,secrets) } else { tail }))
+  }
+  Ok(result)
+}

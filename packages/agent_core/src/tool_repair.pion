@@ -73,6 +73,15 @@ fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
       FieldSpec::{ name: "command", kind: FieldKind::Str, required: true },
       FieldSpec::{ name: "cwd", kind: FieldKind::Path, required: false },
       FieldSpec::{ name: "timeout_ms", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "pty", kind: FieldKind::Bool, required: false },
+      FieldSpec::{ name: "cols", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "rows", kind: FieldKind::Int, required: false },
+    ])
+    "shell.input" => Some([
+      FieldSpec::{ name: "invocation_id", kind: FieldKind::Str, required: true },
+      FieldSpec::{ name: "data", kind: FieldKind::Str, required: false },
+      FieldSpec::{ name: "eof", kind: FieldKind::Bool, required: false },
+      FieldSpec::{ name: "settle_ms", kind: FieldKind::Int, required: false },
     ])
     "tool.help" => Some([
       FieldSpec::{ name: "tool", kind: FieldKind::Str, required: true },

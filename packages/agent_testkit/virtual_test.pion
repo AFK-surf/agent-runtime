@@ -563,6 +563,31 @@ test "runner_dispatches_native_core_tools" {
   if native_inbound_case() is Err(e) { panic(e) }
 }
 
+fn native_wait_case() -> Result[Unit,String] {
+  let (invs,_) = run_raw(c::obj(),"shell_run","{\"command\":\"make -j8\",\"wait\":180}",false)?
+  require(invs.length()==1 && c::text(invs[0],"tool")=="shell.run","waited shell_run dispatched")
+  require(c::count(invs[0],"wait")==180L && c::field(invs[0],"arguments").get("wait").is_none(),"wait lifted to the envelope: "+c::encode(invs[0]))
+  require(c::text(invs[0],"action")=="make -j8" && c::text(c::field(invs[0],"arguments"),"command")=="make -j8","command kept")
+  require(c::auto_deadline(invs,1000L)==181000L,"explicit foreground window")
+  let (plain,_) = run_raw(c::obj(),"shell_run","{\"command\":\"ls\"}",false)?
+  require(plain.length()==1 && plain[0].get("wait").is_none() && c::auto_deadline(plain,0L)==60000L,"default window")
+  let (nulled,_) = run_raw(c::obj(),"shell_run","{\"command\":\"ls\",\"wait\":null}",false)?
+  require(nulled.length()==1 && nulled[0].get("wait").is_none(),"null wait stays default")
+  for bad in ["-1","\"soon\""] {
+    let (rejected,transcript) = run_raw(c::obj(),"shell_run","{\"command\":\"ls\",\"wait\":"+bad+"}",false)?
+    require(rejected.length()==0 && transcript.contains("invalid wait"),"invalid wait rejected: "+bad)
+  }
+  let env = c::encode(c::obj([("tool",c::str("shell.run")),("action",c::str("build")),
+    ("arguments",c::obj([("command",c::str("make")),("wait",c::num(120L))]))]))
+  let (via_call,_) = run_raw(c::obj(),"call",env,false)?
+  require(via_call.length()==1 && c::count(via_call[0],"wait")==120L && c::field(via_call[0],"arguments").get("wait").is_none(),"call envelope lifts shell.run wait")
+  Ok(())
+}
+
+test "runner_lifts_native_shell_wait" {
+  if native_wait_case() is Err(e) { panic(e) }
+}
+
 /// A wire body without its tool list, so only the replayed history remains.
 fn history_only(body : String) -> String {
   c::encode(c::remove_keys(c::decode(body).unwrap_or(c::obj()),["tools"]))

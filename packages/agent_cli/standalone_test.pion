@@ -254,6 +254,11 @@ test "standalone_idle_attach_keeps_policy_and_header_literals" (w : World) { sta
 fn oauth_case(w : World,f : Fixture) -> Result[Unit,String] {
   let cli = peer(w,f)?
   let opts = shell::options(w,f.dir,c::obj([("cwd",c::str(f.dir))]))?
+  let cwd = fs::canonicalize(w,f.dir)?
+  let os_name = if fs::is_windows() { "windows" } else { "unix" }
+  if !c::text(opts,"system_prompt").starts_with(shell::default_prompt()+"\nWorkspace: "+cwd+" (OS: "+os_name+").") {
+    return Err("standalone prompt omits the stable workspace context")
+  }
   let exec = c::field(opts,"execution")
   let invalid = c::obj([("kind",c::str("api_key")),("value",c::str("sk-ant-oat-fixture"))])
   let header = c::obj([("Anthropic-Beta",c::str("feature, oauth-fixture"))])

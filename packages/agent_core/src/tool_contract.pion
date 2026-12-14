@@ -49,6 +49,10 @@ pub fn parse_call(value : json::Json) -> Result[Call,String] {
   Ok(Call::{tool:name,action:action,arguments:args,wait_ms:wait_ms})
 }
 
+/// Foreground window of a batch that names no `wait`: long enough for a
+/// typical build step, short enough that a stuck run is noticed quickly.
+pub let DEFAULT_AUTO_WAIT_SECONDS : Int64 = 45L
+
 pub fn auto_deadline(invocations : Array[json::Json],now_ms : Int64) -> Int64 {
   let mut best = -1L
   for inv in invocations {
@@ -57,7 +61,7 @@ pub fn auto_deadline(invocations : Array[json::Json],now_ms : Int64) -> Int64 {
       if n >= 0L && (best < 0L || n < best) { best = n }
     }
   }
-  if best < 0L { best = 120L }
+  if best < 0L { best = DEFAULT_AUTO_WAIT_SECONDS }
   if best > (9223372036854775807L-now_ms)/1000L { return 9223372036854775807L }
   now_ms + best*1000L
 }

@@ -89,7 +89,7 @@ pub fn failure(status : Int,code : String,request_id : String,message : String,u
 
 fn tool_definition() -> json::Json {
   let schema =
-  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0,"description":"Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)"}},"required":["tool","action","arguments"],"additionalProperties":false}
+  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0,"description":"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)"}},"required":["tool","action","arguments"],"additionalProperties":false}
   c::obj([("name",c::str("call")),("description",c::str("Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.")),
     ("parameters",c::decode(schema).unwrap_or(c::obj()))])
 }
@@ -98,8 +98,8 @@ fn tool_definition() -> json::Json {
 /// fixed wire order: (wire name, canonical name, description, schema).
 fn native_specs() -> Array[(String,String,String,String)] {
   [
-    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 120s default, pass wait seconds for >120s; detach daemons e.g. setsid; prefer file_*).",
-      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
+    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; detach daemons e.g. setsid; prefer file_*).",
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 2000 lines / 48 KiB per page; offset/limit for raw bytes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_edit","file.edit","Replace literal text in a file (single old/new or multi-hunk edits[]; omit line-number prefixes).",

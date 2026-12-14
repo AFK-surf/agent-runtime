@@ -215,6 +215,25 @@ fn update_tool(s : SessionState,e : json::Json,cancel : Bool) -> SessionState {
   SessionState::{..s,pending_tools:pending,tool_states:states}
 }
 
+/// Copies each timed-out auto-wait progress snapshot onto its unfinished
+/// pending tool as `live`. Events without `running` leave the tools as they are.
+fn attach_live(tools : Array[json::Json],running : Array[json::Json]) -> Array[json::Json] {
+  if running.length()==0 { return tools }
+  let out : Array[json::Json] = []
+  for inv in tools {
+    let mut next = inv
+    if field(inv,"result").is_null() {
+      for snap in running {
+        if text(snap,"invocation_id")==text(inv,"invocation_id") {
+          next=put(inv,"live",remove_keys(snap,["invocation_id","tool","action"]))
+        }
+      }
+    }
+    out.push(next)
+  }
+  out
+}
+
 fn complete(s : SessionState,e : json::Json) -> SessionState {
   let usage = field(e,"usage")
   let next = SessionState::{..s,active_step:json::Json::Null,cumulative_usage:add_usage(s.cumulative_usage,usage),
@@ -225,7 +244,8 @@ fn complete(s : SessionState,e : json::Json) -> SessionState {
   let mut wait = json::Json::Null
   let mut deadline = json::Json::Null
   for inv in calls {
-    pending.push(put(inv,"step_id",field(e,"step_id")))
+    // The start time comes from the event itself so replay stays deterministic.
+    pending.push(put(put(inv,"step_id",field(e,"step_id")),"started_at_ms",field(e,"completed_at_ms")))
     if text(inv,"tool") == "wait" {
       deadline = num(auto_deadline([inv],count(e,"completed_at_ms")))
     }
@@ -287,7 +307,7 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
       } else { s.overflow_pending },
       cumulative_usage:add_usage(s.cumulative_usage,field(field(e,"error"),"usage")),
       consecutive_provider_failures:s.consecutive_provider_failures+1L}
-    SessionEvent::AutoWaitEnded(_) => SessionState::{..s,auto_wait:json::Json::Null}
+    SessionEvent::AutoWaitEnded(e) => SessionState::{..s,auto_wait:json::Json::Null,pending_tools:attach_live(s.pending_tools,items(e,"running"))}
     SessionEvent::ToolCancelRequested(e) => update_tool(s,e,true)
     SessionEvent::ToolResult(e) => {
       let next = update_tool(s,e,false)

@@ -17,6 +17,8 @@ pub struct Virtual {
   pub mut next_id : Int64
   pub mut crash : Crash
   pub files : Map[String,Bytes]
+  /// Optional modification times for `Ports.probe`; files without one use `time`.
+  pub mtimes : Map[String,Int64]
   pub modes : Map[String,Int]
   pub kinds : Map[String,String]
   pub models : Array[json::Json]
@@ -28,7 +30,7 @@ pub struct Virtual {
 }
 
 pub fn virtual() -> Virtual {
-  Virtual::{time:1234L,next_id:1L,crash:Crash::None,files:Map::new(),modes:Map::new(),kinds:Map::new(),
+  Virtual::{time:1234L,next_id:1L,crash:Crash::None,files:Map::new(),mtimes:Map::new(),modes:Map::new(),kinds:Map::new(),
     models:[],jobs:[],cancelled:[],messages:[],executions:0L,locked:false}
 }
 
@@ -147,7 +149,12 @@ pub fn Virtual::ports(self : Virtual) -> runtime::Ports {
     clock:runtime::Clock::{now:fn() -> Int64 { self.time }},
     model:m::ModelPort::{start:fn(job : json::Json) -> Unit { self.models.push(job) },cancel:cancel},
     executor:tools::ToolExecutor::{start:fn(job : json::Json) -> Unit { self.jobs.push(job) },cancel:cancel},
-    send:fn(value : json::Json) -> Unit { self.messages.push(value) }
+    send:fn(value : json::Json) -> Unit { self.messages.push(value) },
+    probe:fn(path : String) -> Option[(Int64,Int64,Bytes)] {
+      let data = self.files.get(path)?
+      let n = data.length().min(tools::LIVE_TAIL_BYTES)
+      Some((data.length().to_int64(),self.mtimes.get(path).unwrap_or(self.time),data.slice(data.length()-n,data.length())))
+    }
   }
 }
 

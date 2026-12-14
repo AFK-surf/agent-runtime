@@ -89,7 +89,8 @@ fn real_ports(w : World,scope_id : Scope,mailbox : Channel[Mail],active : Map[St
     })
   }}
   Ports::{clock:Clock::{now:fn() -> Int64 { clock_now_ms(w) }},ids:IdGen::{next:fn() -> String { new_id(w) }},
-    model:model,executor:executor,io:store::disk(w),send:send}
+    model:model,executor:executor,io:store::disk(w),send:send,
+    probe:fn(path : String) -> Option[(Int64,Int64,Bytes)] { tools::probe_log(w,path) }}
 }
 
 fn load_registry(w : World,options : json::Json,stop : m::Cancellation) -> (tools::ToolRegistry,Array[String]) {

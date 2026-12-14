@@ -24,7 +24,7 @@ run python3 scripts/check-source.py
 run pionc check --locked --include-tests --json .
 run pionc test --locked --json .
 run pionc test --release --locked --json .
-run pionc build --release --locked packages/agent_cli -o "$tmp/mar"
+run pionc build --release --strip --locked packages/agent_cli -o "$tmp/mar"
 run "$tmp/mar" --version
 run sh scripts/check-cli-links.sh "$tmp/mar"
 run sh scripts/test-install.sh "$tmp/mar"

@@ -16,8 +16,16 @@ fn notice(entries : Array[json::Json],id : String,data : json::Json) -> Unit {
 fn result_entry(inv : json::Json) -> json::Json {
   let result = field(inv,"result")
   if !result.is_null() { return put(put(result,"role",str("tool")),"provider_id",field(inv,"provider_id")) }
+  let mut data = obj([("pending",flag(true)),("invocation_id",field(inv,"invocation_id"))])
+  // A timed-out auto-wait records live progress; older placeholders keep
+  // exactly the original shape.
+  let live = field(inv,"live")
+  for key in ["elapsed_s","output_bytes","idle_s","path","tail"] {
+    if live.get(key) is Some(value) { data=put(data,key,value) }
+  }
+  data=put(data,"message",str("Still running in background. Use call with tool=\"wait\" and arguments={\"seconds\":N} to wait for completion (do not run shell sleep), or tool=\"tool.cancel\" to stop it."))
   obj([("role",str("tool")),("tool",field(inv,"tool")),("invocation_id",field(inv,"invocation_id")),
-    ("provider_id",field(inv,"provider_id")),("data",obj([("pending",flag(true)),("invocation_id",field(inv,"invocation_id")),("message",str("Still running in background. Use call with tool=\"wait\" and arguments={\"seconds\":N} to wait for completion (do not run shell sleep), or tool=\"tool.cancel\" to stop it."))]))])
+    ("provider_id",field(inv,"provider_id")),("data",data)])
 }
 
 fn begin_step(s : SessionState,e : json::Json) -> SessionState {

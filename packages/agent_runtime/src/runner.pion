@@ -14,6 +14,8 @@ pub struct Ports {
   pub executor : tools::ToolExecutor
   pub io : store::StoreIo
   pub send : (json::Json) -> Unit
+  /// Read-only probe of a running tool log: `(size, mtime_ms, tail bytes)`.
+  pub probe : (String) -> Option[(Int64,Int64,Bytes)]
 }
 
 pub struct Runner {
@@ -373,7 +375,7 @@ fn launch(r : Runner,inv : json::Json) -> Unit {
   let name = c::text(inv,"tool")
   let id = c::text(inv,"invocation_id")
   let job = c::obj([("inv",inv),("workspace",c::str(r.log.state.workspace)),("server",c::field(r.registry.servers,name)),
-    ("log",c::str(r.artifacts+"/live-"+id+".log")),("root",c::str(r.root)),("session_id",c::str(r.log.state.session_id))])
+    ("log",c::str(live_log(r,id))),("root",c::str(r.root)),("session_id",c::str(r.log.state.session_id))])
   let local = c::enabled(r.options,"standalone")
   r.ports.executor.start(if local { c::put(job,"protection",c::field(r.options,"protection")) } else { job })
   tasks(r)
@@ -408,7 +410,12 @@ pub fn Runner::drive(self : Runner) -> Result[Unit,String] {
         if reason=="TimedOut" {
           events.push(c::SessionEvent::DeadlineReached(c::obj([("kind",c::str("AutoWait")),("reached_at_ms",c::num(now))])))
         }
-        events.push(c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::field(s.auto_wait,"step_id")),("reason",c::str(reason)),("ended_at_ms",c::num(now))])))
+        let mut ended = c::obj([("step_id",c::field(s.auto_wait,"step_id")),("reason",c::str(reason)),("ended_at_ms",c::num(now))])
+        if reason=="TimedOut" {
+          let running = running_snapshots(self,now)
+          if running.length()>0 { ended=c::put(ended,"running",c::arr(running)) }
+        }
+        events.push(c::SessionEvent::AutoWaitEnded(ended))
         self.log.commit(events)?
         self.background=false
       }

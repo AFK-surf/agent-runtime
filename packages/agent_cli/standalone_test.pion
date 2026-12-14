@@ -328,3 +328,45 @@ fn boundary_case(w : World,f : Fixture) -> Result[Unit,String] {
 }
 
 test "standalone_prompt_text_and_tool_line_boundaries" (w : World) { standalone_case(w,boundary_case) }
+
+fn wire_text(body : json::Json,id : String) -> String {
+  // The Responses wire carries each tool result as a function_call_output.
+  let mut out = ""
+  for item in c::items(body,"input") {
+    if c::text(item,"type")=="function_call_output" && c::text(item,"output").contains(id) { out=c::text(item,"output") }
+  }
+  out
+}
+
+fn live_progress(w : World,f : Fixture) -> Result[Unit,String] {
+  let cli = peer(w,f)?
+  let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir))]))?
+  let _ = peer_request(w,cli,2L,"prompt",input(1L))?
+  let (a,_,_) = take_request(w,f)?
+  // Output arrives, then the command goes quiet with a credential in the log.
+  let cmd = "printf 'phase \\303\\251 one\\n'; cat credentials.json; echo; sleep 8"
+  respond(w,a,"text/event-stream",invoke("shell.run",c::obj([("command",c::str(cmd))]),1L))
+  let (b,_,timed) = take_request(w,f)?
+  let pending = wire_text(timed,"[running invocation_id=")
+  if !pending.starts_with("[running invocation_id=") || !pending.contains("s output_bytes=") || !pending.contains(" idle=") || !pending.contains("/live-") ||
+  !pending.contains("phase \u{e9} one\n") || !pending.contains("[redacted]") || pending.contains(CANARY) || !pending.contains("tool.cancel") {
+    return Err("auto-wait progress "+pending)
+  }
+  let header = pending.slice(0,pending.index_of("\n"))
+  let id = header.slice("[running invocation_id=".length(),header.index_of(" elapsed="))
+  respond(w,b,"text/event-stream",invoke("wait",c::obj([("seconds",c::num(1L))]),60L))
+  let (d,_,waited) = take_request(w,f)?
+  let listed = wire_text(waited,"[wait timed_out=true running=1]")
+  if !listed.starts_with("[wait timed_out=true running=1]\n--- invocation_id="+id+" tool=shell.run elapsed=") ||
+  !listed.contains(" idle=") || !listed.contains("phase \u{e9} one\n") || listed.contains(CANARY) {
+    return Err("wait progress "+listed)
+  }
+  respond(w,d,"text/event-stream",invoke("tool.cancel",c::obj([("invocation_id",c::str(id))]),60L))
+  let (g,_,_) = take_request(w,f)?
+  respond(w,g,"text/event-stream",transcript("openai_responses"))
+  let _ = reply(w,cli,0L,"turn_ended")?
+  stop_daemon(w,f,cli)?
+  verify_artifacts(w,f.dir+"/sessions")
+}
+
+test "standalone_wait_timeouts_report_live_progress" (w : World) { standalone_case(w,live_progress) }

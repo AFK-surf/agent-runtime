@@ -156,7 +156,9 @@ fn protocol_case(w : World,f : Fixture,protocol : String) -> Result[Unit,String]
     "openai_chat_completions" => "/chat/completions"
     _ => "/responses"
   }
-  if !head.starts_with("POST "+path+" ") || c::items(body,"tools").length()!=1 { return Err("invalid request "+head) }
+  if !head.starts_with("POST "+path+" ") || c::items(body,"tools").length()!=8 { return Err("invalid request "+head) }
+  let names = c::encode(c::arr(c::items(body,"tools")))
+  if !names.contains("shell_run") || !names.contains("file_grep") { return Err("missing native tools "+head) }
   if protocol=="openai_codex_responses" && body.get("max_output_tokens").is_some() { return Err("codex max") }
   respond(w,fd,"text/event-stream",transcript(protocol))
   let start = live_kind(w,f,"start")?

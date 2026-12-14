@@ -13,8 +13,9 @@ fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json
       }
       if content(entry)!="" { input.push(message("assistant",c::str(content(entry)))) }
       for inv in c::items(entry,"invocations") {
-        input.push(c::obj([("type",c::str("function_call")),("name",c::str("call")),("call_id",c::str(call_id(inv))),
-          ("arguments",c::str(c::encode(arguments(inv))))]))
+        let (name,args) = wire_call(inv,entries)
+        input.push(c::obj([("type",c::str("function_call")),("name",c::str(name)),("call_id",c::str(call_id(inv))),
+          ("arguments",c::str(c::encode(args)))]))
       }
     } else if role=="tool" {
       let result = c::encode(c::field(entry,"data"))
@@ -27,7 +28,11 @@ fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json
     } else { input.push(message("user",c::str(content(entry)))) }
   }
   let mut out = c::put(c::put(c::put(base,"input",c::arr(input)),"instructions",c::str(instructions)),"store",c::flag(false))
-  if tools { out=c::put(out,"tools",c::arr([c::put(tool_definition(),"type",c::str("function"))])) }
+  if tools {
+    let defs : Array[json::Json] = []
+    for def in tool_definitions(entries) { defs.push(c::put(def,"type",c::str("function"))) }
+    out=c::put(out,"tools",c::arr(defs))
+  }
   let thinking = c::field(execution,"thinking")
   if c::text(thinking,"mode")=="effort" {
     out=c::put(out,"reasoning",c::obj([("effort",c::field(thinking,"value"))]))

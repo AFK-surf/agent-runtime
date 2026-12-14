@@ -3,7 +3,7 @@ import "json"
 
 fn block(kind : String,value : String) -> json::Json { c::obj([("type",c::str(kind)),("text",c::str(value))]) }
 
-fn anthropic_blocks(entry : json::Json,role : String) -> Array[json::Json] {
+fn anthropic_blocks(entry : json::Json,role : String,entries : Array[json::Json]) -> Array[json::Json] {
   let blocks : Array[json::Json] = []
   if role=="assistant" {
     for context in c::items(entry,"provider_context") {
@@ -11,7 +11,8 @@ fn anthropic_blocks(entry : json::Json,role : String) -> Array[json::Json] {
     }
     if content(entry)!="" { blocks.push(block("text",content(entry))) }
     for inv in c::items(entry,"invocations") {
-      blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str("call")),("input",arguments(inv))]))
+      let (name,args) = wire_call(inv,entries)
+      blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str(name)),("input",args)]))
     }
   } else if role=="tool" {
     let parts = [block("text",c::encode(c::field(entry,"data")))]
@@ -41,7 +42,7 @@ fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json
   for entry in entries {
     let role = c::text(entry,"role")
     if role=="system" { if content(entry).trim()!="" { systems.push(block("text",content(entry))) }; continue }
-    let parts = anthropic_blocks(entry,role)
+    let parts = anthropic_blocks(entry,role,entries)
     if parts.length()==0 { continue }
     let mapped = if role=="assistant" { "assistant" } else { "user" }
     if mapped!=current {
@@ -59,9 +60,14 @@ fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json
   cache_conversation(messages,cache)
   let mut out = c::put(c::put(base,"messages",c::arr(messages)),"system",c::arr(systems))
   if tools {
-    let def = tool_definition()
-    let spec = c::put(c::remove_keys(def,["parameters"]),"input_schema",c::field(def,"parameters"))
-    out=c::put(out,"tools",c::arr([c::put(spec,"cache_control",cache)]))
+    // Only the last tool (`call`) carries a breakpoint: three in total.
+    let specs : Array[json::Json] = []
+    for def in tool_definitions(entries) {
+      specs.push(c::put(c::remove_keys(def,["parameters"]),"input_schema",c::field(def,"parameters")))
+    }
+    let last_tool = specs.length()-1
+    specs[last_tool]=c::put(specs[last_tool],"cache_control",cache)
+    out=c::put(out,"tools",c::arr(specs))
   }
   let thinking = c::field(execution,"thinking")
   if c::text(thinking,"mode")=="budget" {

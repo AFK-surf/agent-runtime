@@ -177,3 +177,65 @@ test "catalog_lists_builtin_signatures" {
   require(c::text(c::field(after,"descriptions"),"mcp.lookup")=="Look up records","MCP schema stays behind tool.help")
   for name in c::keys(before) { require(c::text(c::field(after,"versions"),name)==c::text(before,name),"versions unchanged "+name) }
 }
+
+test "file_tools_require_path_and_read_line_ranges" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tools-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  let missing = "missing required parameter \"path\""
+  for pair in [("file.read",c::obj()),("file.write",c::obj([("content",c::str("x"))])),
+    ("file.edit",c::obj([("old",c::str("a")),("new",c::str("b"))])),("file.read",c::obj([("path",c::str("  "))]))] {
+    let (name,args) = pair
+    match file_tool(io,dir,name,args) {
+      Err(e) => require(e==missing,"missing path error for "+name+": "+e)
+      Ok(_) => panic("missing path accepted by "+name)
+    }
+  }
+  require(file_tool(io,dir,"file.list",c::obj()).is_ok(),"list keeps the root default")
+  require(file_tool(io,dir,"file.glob",c::obj([("pattern",c::str("*"))])).is_ok(),"glob keeps the root default")
+  let body = StringBuilder::new()
+  for i in 1..11 { body.write_string("line "+i.to_string()+"\n") }
+  require(file_tool(io,dir,"file.write",c::obj([("path",c::str("ten.txt")),("content",c::str(body.to_string()))])).is_ok(),"write lines")
+  let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("start_line",c::num(3L)),("line_count",c::num(2L))])).unwrap_or(c::obj())
+  require(c::text(page,"content")=="3|line 3\n4|line 4\n","numbered slice "+c::encode(page))
+  require(c::count(page,"total_lines")==10L && c::count(page,"start_line")==3L && c::count(page,"end_line")==4L && !c::enabled(page,"eof"),"line metadata")
+  require(c::count(page,"size")==body.to_string().length().to_int64(),"size reported")
+  let tail = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("start_line",c::num(9L))])).unwrap_or(c::obj())
+  require(c::text(tail,"content")=="9|line 9\n10|line 10\n" && c::enabled(tail,"eof") && c::count(tail,"end_line")==10L,"tail to eof")
+  let head = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("line_count",c::num(1L))])).unwrap_or(c::obj())
+  require(c::text(head,"content")=="1|line 1\n" && c::count(head,"start_line")==1L,"default start line")
+  let past = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("start_line",c::num(20L))])).unwrap_or(c::obj())
+  require(c::text(past,"content")=="" && c::enabled(past,"eof"),"past the end")
+  let huge = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("start_line",c::num(9223372036854775807L)),("line_count",c::num(2000L))])).unwrap_or(c::obj())
+  require(c::text(huge,"content")=="" && c::enabled(huge,"eof") && c::count(huge,"total_lines")==10L,"huge start line")
+  let zero = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("start_line",c::num(2L)),("offset",c::num(0L))])).unwrap_or(c::obj())
+  require(c::text(zero,"content").starts_with("2|line 2\n"),"explicit zero offset allowed")
+  let checks = [
+    (c::obj([("start_line",c::num(0L))]),"start_line must be at least 1"),
+    (c::obj([("line_count",c::num(0L))]),"line_count must be between 1 and 2000"),
+    (c::obj([("line_count",c::num(2001L))]),"line_count must be between 1 and 2000"),
+    (c::obj([("start_line",c::num(2L)),("offset",c::num(5L))]),"cannot combine offset with start_line/line_count")
+  ]
+  for check in checks {
+    let (args,expected) = check
+    match file_tool(io,dir,"file.read",c::put(args,"path",c::str("ten.txt"))) {
+      Err(e) => require(e==expected,"line read error: "+e)
+      Ok(_) => panic("accepted "+expected)
+    }
+  }
+  require(file_tool(io,dir,"file.write",c::obj([("path",c::str("empty.txt")),("content",c::str(""))])).is_ok(),"empty write")
+  let empty = file_tool(io,dir,"file.read",c::obj([("path",c::str("empty.txt")),("start_line",c::num(1L))])).unwrap_or(c::obj())
+  require(c::count(empty,"total_lines")==0L && c::text(empty,"content")=="" && c::enabled(empty,"eof"),"empty file has no lines")
+  // Whole lines stop before the 32 KiB inline limit.
+  let wide = StringBuilder::new()
+  for _ in 0..1000 { wide.write_string("0123456789012345678901234567890123456789012345678901234567890123456789\n") }
+  require(file_tool(io,dir,"file.write",c::obj([("path",c::str("wide.txt")),("content",c::str(wide.to_string()))])).is_ok(),"wide write")
+  let big = file_tool(io,dir,"file.read",c::obj([("path",c::str("wide.txt")),("line_count",c::num(2000L))])).unwrap_or(c::obj())
+  let text = c::text(big,"content")
+  require(text.length()<=32768 && text.ends_with("\n") && !c::enabled(big,"eof"),"bounded whole lines")
+  require(c::count(big,"end_line")==text.split("\n").length().to_int64()-1L,"end_line matches emitted lines")
+  // Byte paging is unchanged when no line fields are given.
+  let bytes = file_tool(io,dir,"file.read",c::obj([("path",c::str("ten.txt")),("offset",c::num(5L)),("limit",c::num(1L))])).unwrap_or(c::obj())
+  require(c::text(bytes,"content")=="1" && c::count(bytes,"next_offset")==6L,"byte window unchanged")
+  let _ = fs::remove_all(w,dir)
+}

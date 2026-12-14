@@ -18,8 +18,8 @@ fn preset(name : String) -> json::Json {
     "ollama" => ("openai_chat","http://127.0.0.1:11434/v1","","llama3.2",8192L,2048L)
     "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
     "copilot" => ("openai_chat","https://api.githubcopilot.com","","gpt-4.1",128000L,8192L)
-    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",128000L,32768L)
-    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",128000L,32768L)
+    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",200000L,32768L)
+    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",200000L,32768L)
     _ => return c::obj()
   }
   let caps = match name {
@@ -414,7 +414,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
 
 // Kept under 260 bytes: the catalog already lists every built-in signature.
 pub fn default_prompt() -> String {
-  "You are a coding assistant. Call tools via `call` using JSON {\"tool\":\"<catalog name>\",\"action\":\"<short label>\",\"arguments\":{...}} matching the catalog signature. Use tool.help only for MCP or unlisted tools."
+  "You are a coding assistant. Call file_* and shell_run tools directly and batch independent read-only calls in parallel. Use `call` with {\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}} for meta/MCP tools; use tool.help only for MCP tools. Diagnose failures before retrying, avoid repeating identical edits, and stop once requirements are verified."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

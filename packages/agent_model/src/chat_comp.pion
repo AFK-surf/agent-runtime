@@ -22,7 +22,8 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
       let mut msg = message(role,c::str(content(entry)))
       let calls : Array[json::Json] = []
       for inv in c::items(entry,"invocations") {
-        let f = c::obj([("name",c::str("call")),("arguments",c::str(c::encode(arguments(inv))))])
+        let (name,args) = wire_call(inv,entries)
+        let f = c::obj([("name",c::str(name)),("arguments",c::str(c::encode(args)))])
         calls.push(c::obj([("type",c::str("function")),("id",c::str(call_id(inv))),("function",f)]))
       }
       if calls.length()>0 { msg=c::put(msg,"tool_calls",c::arr(calls)) }
@@ -45,8 +46,9 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
   let thinking = c::field(execution,"thinking")
   if c::text(thinking,"mode")=="effort" { out=c::put(out,"reasoning_effort",c::field(thinking,"value")) }
   if tools {
-    let def = c::obj([("type",c::str("function")),("function",tool_definition())])
-    out=c::put(out,"tools",c::arr([def]))
+    let defs : Array[json::Json] = []
+    for def in tool_definitions(entries) { defs.push(c::obj([("type",c::str("function")),("function",def)])) }
+    out=c::put(out,"tools",c::arr(defs))
     if caps.get_bool("parallel_tool_calls") is Some(parallel) { out=c::put(out,"parallel_tool_calls",c::flag(parallel)) }
   }
   out

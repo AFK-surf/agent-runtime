@@ -1,5 +1,7 @@
 import "agent_core" as c
 import "agent_runtime" as runtime
+import "agent_store" as store
+import "agent_tools" as tools
 import "json"
 
 // [WAIT-01]: an explicit `wait` never outlives its batch's auto-wait, so the
@@ -89,6 +91,35 @@ fn host_background_case() -> Result[Unit,String] {
   Ok(())
 }
 
+fn background_then_late_clock_case() -> Result[Unit,String] {
+  let v = virtual()
+  let base = v.ports()
+  let io = base.io
+  // Committing AutoWaitEnded takes long enough for the clock to pass the
+  // wait's own deadline before the next settle reads it.
+  let slow = [false]
+  let ports = runtime::Ports::{..base,io:store::StoreIo::{..io,append:fn(path : String,data : Bytes,sync : Bool) -> Result[Unit,String] {
+    if slow[0] { v.time+=31000L }
+    (io.append)(path,data,sync)
+  }}}
+  let r = runtime::open_session(ports,config(),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(batch_answer([("wait",seconds(30L),120L)])))?
+  require(v.models.length()==1,"wait still running")
+  let req = c::Request::{method:"background_tools",id:c::num(9L),params:c::obj([("host_turn_id",c::str("turn"))])}
+  r.rpc(req)?
+  slow[0]=true
+  r.drive()?
+  slow[0]=false
+  require_waits_settled(v,r,2,false,"background_tools before a late clock")
+  let history = r.rpc(c::Request::{method:"query_history",id:c::num(10L),params:c::obj([("limit",c::num(4096L))])})?
+  let events = c::encode(history)
+  require(events.contains("AutoWaitEnded"),"history lists the session events "+events)
+  require(!events.contains("ExplicitWait"),"an early-ended wait records no ExplicitWait deadline")
+  r.log.close()
+  Ok(())
+}
+
 test "explicit_wait_settles_with_zero_window_batch" {
   if zero_window_wait_case() is Err(e) { panic(e) }
 }
@@ -103,4 +134,8 @@ test "explicit_wait_settles_beside_backgrounded_tool" {
 
 test "explicit_wait_settles_when_host_backgrounds_tools" {
   if host_background_case() is Err(e) { panic(e) }
+}
+
+test "explicit_wait_ended_by_background_is_not_timed_out" {
+  if background_then_late_clock_case() is Err(e) { panic(e) }
 }

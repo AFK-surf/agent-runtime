@@ -90,11 +90,12 @@ fn settle_controls(r : Runner,now : Int64) -> Result[Unit,String] {
   for id in c::keys(r.waiting) {
     let inv = find_pending(s,id)
     let cancelled = c::enabled(inv,"cancel_requested") || c::enabled(s.active_turn,"cancel_requested")
-    let timed = c::count(r.waiting,id)<=now
     // A wait is never projected as a background placeholder: once its
     // batch's auto-wait has ended (host background_tools included) it settles
-    // before the next decision can start a step.
+    // before the next decision can start a step. That early end is not its
+    // own timeout, even if the clock passes its deadline meanwhile.
     let ended = c::text(inv,"step_id")!=c::text(s.auto_wait,"step_id")
+    let timed = !ended && c::count(r.waiting,id)<=now
     if wake || timed || cancelled || ended {
       if timed {
         r.log.commit([c::SessionEvent::DeadlineReached(c::obj([("kind",c::str("ExplicitWait")),("reached_at_ms",c::num(now))]))])?

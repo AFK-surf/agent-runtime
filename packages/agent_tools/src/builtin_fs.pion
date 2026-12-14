@@ -143,7 +143,29 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
   Ok(c::put(data,"content",c::str(b.to_string())))
 }
 
-fn enumerate(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {
+fn join_path(dir : String,child : String) -> String { if dir=="/" { "/"+child } else { dir+"/"+child } }
+
+/// `file.grep` on a single file: match its lines when it is UTF-8 text, no
+/// matches for a binary file, and the original listing error otherwise.
+fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,limit : Int,args : json::Json,list_err : String) -> Result[json::Json,String] {
+  let b = match io.read(root,0L,2097152) {
+    Ok(v) => v
+    Err(_) => return Err(list_err)
+  }
+  if !websocket::validate_utf8(b) { return Ok(c::obj([("entries",c::arr([])),("truncated",c::flag(false))])) }
+  let given = c::text(args,"path").trim()
+  let display = if given!="" { given } else { root }
+  let result : Array[json::Json] = []
+  for i,line in b.to_string().split("\n") {
+    if result.length()>=limit { break }
+    if re.is_match(line) { result.push(c::obj([("path",c::str(display)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(line,512)))])) }
+  }
+  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(result.length()>=limit))]))
+}
+
+fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Json) -> Result[json::Json,String] {
+  let mut root = raw_root
+  while root.length()>1 && root.ends_with("/") { root=root.slice(0,root.length()-1) }
   let limit = c::count(args,"limit",100L).clamp(1L,1000L).to_int()
   let pattern = c::text(args,"pattern")
   let globber = match glob::compile(if name=="file.glob" { pattern } else { "**" }) {
@@ -160,22 +182,28 @@ fn enumerate(io : m::FileSystem,root : String,name : String,args : json::Json) -
   let mut scanned = 0
   while dirs.length()>0 && result.length()<limit && scanned<100000 {
     let dir = dirs.pop().unwrap_or(root)
-    if name!="file.list" && io.read(dir+"/.gitignore",0L,1048576) is Ok(bytes) {
+    if name!="file.list" && io.read(join_path(dir,".gitignore"),0L,1048576) is Ok(bytes) {
       let builder = glob::GitignoreBuilder::new(dir)
       let _ = builder.add_str(bytes.to_string())
       if builder.build() is Ok(rules) { stack.push(rules) }
     }
-    let entries = io.list(dir)?
+    let entries = match io.list(dir) {
+      Ok(v) => v
+      Err(e) => {
+        if name=="file.grep" && dir==root && scanned==0 { return grep_file(io,root,re,limit,args,e) }
+        return Err(e)
+      }
+    }
     for e in entries {
       if result.length()>=limit || scanned>=100000 { break }
       scanned+=1
       if name=="file.list" { result.push(e); continue }
-      let path = dir+"/"+c::text(e,"name")
+      let path = join_path(dir,c::text(e,"name"))
       let is_dir = c::text(e,"kind")=="dir"
       if c::text(e,"name")==".git" || stack.is_ignored(path,is_dir) { continue }
       if is_dir { dirs.push(path); continue }
       if c::text(e,"kind")!="file" { continue }
-      let rel = path.slice(root.length()+1,path.length())
+      let rel = if root=="/" { path.slice(1,path.length()) } else { path.slice(root.length()+1,path.length()) }
       if name=="file.glob" {
         if globber.is_match(rel) { result.push(c::str(rel)) }
       } else if io.read(path,0L,2097152) is Ok(b) && websocket::validate_utf8(b) {

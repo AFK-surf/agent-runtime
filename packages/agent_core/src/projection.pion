@@ -17,7 +17,7 @@ fn result_entry(inv : json::Json) -> json::Json {
   let result = field(inv,"result")
   if !result.is_null() { return put(put(result,"role",str("tool")),"provider_id",field(inv,"provider_id")) }
   obj([("role",str("tool")),("tool",field(inv,"tool")),("invocation_id",field(inv,"invocation_id")),
-    ("provider_id",field(inv,"provider_id")),("data",obj([("pending",flag(true)),("invocation_id",field(inv,"invocation_id")),("message",str("Still running. A notification will follow."))]))])
+    ("provider_id",field(inv,"provider_id")),("data",obj([("pending",flag(true)),("invocation_id",field(inv,"invocation_id")),("message",str("Still running in background. Use call with tool=\"wait\" and arguments={\"seconds\":N} to wait for completion (do not run shell sleep), or tool=\"tool.cancel\" to stop it."))]))])
 }
 
 fn begin_step(s : SessionState,e : json::Json) -> SessionState {

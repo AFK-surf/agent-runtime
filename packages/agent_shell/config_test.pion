@@ -312,6 +312,26 @@ test "preset_output_budget_shrinks_for_smaller_windows" (w : World) {
     Ok(exec) => require(limits_of(exec)==(65536L,16384L),"explicit output kept")
     Err(e) => panic("explicit output rejected: "+e)
   }
+  // The preset output is min(preset, floor(window / 2)): no input-budget cliff around 2 x preset output.
+  let mut prev_input = 0L
+  for case in [(65535L,32767L),(65536L,32768L),(65537L,32768L),(131071L,65535L),(131072L,65536L),(131073L,65536L)] {
+    let (window,out) = case
+    match provider_in(w,fake_env,c::obj([("context_window",c::num(window))]),"opencode-go","",c::obj()) {
+      Ok(exec) => {
+        require(limits_of(exec)==(window,out),"capped preset output for window "+window.to_string())
+        let input = window-out
+        require(input>=prev_input,"input budget monotonic at window "+window.to_string())
+        prev_input = input
+      }
+      Err(e) => panic("window rejected: "+e)
+    }
+  }
+  require(prev_input==65537L,"input budget 65537 at window 131073")
+  let large = c::obj([("context_window",c::num(100000L)),("max_output_tokens",c::num(80000L))])
+  match provider_in(w,fake_env,large,"opencode-go","",c::obj()) {
+    Ok(exec) => require(limits_of(exec)==(100000L,80000L),"explicit large output kept")
+    Err(e) => panic("explicit large output rejected: "+e)
+  }
   let scoped_explicit = c::obj([("providers",c::obj([("opencode-zen",c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(65536L))]))]))])
   require(provider_in(w,fake_env,scoped_explicit,"opencode-zen","",c::obj()).is_err(),"explicit provider limits rejected")
   for bad in [c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(65536L))]),c::obj([("context_window",c::num(1L))])] {

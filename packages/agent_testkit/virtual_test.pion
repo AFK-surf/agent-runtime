@@ -411,3 +411,60 @@ fn call_envelope_case() -> Result[Unit,String] {
 test "runner_normalizes_call_envelope" {
   if call_envelope_case() is Err(e) { panic(e) }
 }
+
+/// Run one provider call and return the projected transcript plus the wire
+/// requests the next step would send under each provider protocol.
+fn replay_wires(name : String,arguments : String,blocked : Bool) -> Result[(String,Array[String]),String] {
+  let v = virtual()
+  let r = runtime::open_session(v.ports(),config(),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(raw_call(name,arguments,blocked)))?
+  let entries = c::project(r.log.state,true)
+  let exec = c::field(config(),"execution")
+  let wires : Array[String] = []
+  for protocol in ["openai_chat_completions","anthropic_messages","openai_responses"] {
+    wires.push(c::encode(m::wire(c::put(exec,"protocol",c::str(protocol)),entries,"Conversation",false)))
+  }
+  let transcript = c::encode(c::arr(entries))
+  r.log.close()
+  Ok((transcript,wires))
+}
+
+fn raw_replay_case() -> Result[Unit,String] {
+  let missing = c::obj([("action",c::str("Probe")),("arguments",c::obj([("command",c::str("echo raw-zero"))]))])
+  let twin = c::obj([("shell",c::str("shell.run")),("file",c::str("file.read")),("action",c::str("Probe")),
+    ("arguments",c::obj([("command",c::str("echo raw-twin"))]))])
+  let unknown = c::obj([("command",c::str("echo raw-unknown"))])
+  for pair in [("call",missing,"raw-zero"),("call",twin,"raw-twin"),("bogus",unknown,"raw-unknown")] {
+    let (name,value,marker) = pair
+    let (transcript,wires) = replay_wires(name,c::encode(value),false)?
+    require(transcript.contains("raw_arguments"),"failed call keeps raw arguments: "+marker)
+    for body in wires {
+      require(!body.contains("invalid"),"no placeholder tool replayed: "+marker+" "+body)
+      require(body.contains(marker),"raw arguments replayed: "+marker)
+    }
+    // chat/responses carry the arguments as a JSON string; anthropic as the object itself.
+    require(wires[0].contains(c::encode(c::str(c::encode(value)))),"chat replays exact object: "+marker)
+    require(wires[1].contains(c::encode(value)),"anthropic replays exact object: "+marker)
+    require(wires[2].contains(c::encode(c::str(c::encode(value)))),"responses replays exact object: "+marker)
+  }
+
+  // Credential-blocked calls never keep or replay raw arguments.
+  for pair in [("call",c::encode(missing)),("call",c::encode(twin)),("shell.run",c::encode(unknown))] {
+    let (name,args) = pair
+    let (transcript,wires) = replay_wires(name,args,true)?
+    require(!transcript.contains("raw_arguments"),"blocked call keeps no raw arguments: "+name)
+    for body in wires { require(!body.contains("raw_arguments"),"blocked call replays no raw arguments: "+name) }
+  }
+
+  // Successful calls replay the normalized envelope unchanged.
+  let ok = c::obj([("tool",c::str("shell.run")),("action",c::str("Probe")),("arguments",c::obj([("command",c::str("echo ok"))]))])
+  let (transcript,wires) = replay_wires("call",c::encode(ok),false)?
+  require(!transcript.contains("raw_arguments"),"successful call keeps no raw arguments")
+  require(wires[1].contains(c::encode(ok)),"successful call envelope replayed")
+  Ok(())
+}
+
+test "runner_replays_raw_arguments_of_failed_calls" {
+  if raw_replay_case() is Err(e) { panic(e) }
+}

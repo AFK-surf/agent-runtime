@@ -90,7 +90,7 @@ pub fn failure(status : Int,code : String,request_id : String,message : String,u
 fn tool_definition() -> json::Json {
   let schema =
   #|{"type":"object","properties":{"tool":{"type":"string","description":"Exact tool name from the catalog, e.g. shell.run"},"action":{"type":"string","minLength":1,"maxLength":80,"description":"Short progress label (1-80 chars)"},"arguments":{"type":"object","description":"Arguments object matching the tool signature"},"wait":{"type":"integer","minimum":0,"description":"Optional wait timeout in seconds"}},"required":["tool","action","arguments"],"additionalProperties":false}
-  c::obj([("name",c::str("call")),("description",c::str("Run a tool. Use tool.help for its arguments.")),
+  c::obj([("name",c::str("call")),("description",c::str("Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.")),
     ("parameters",c::decode(schema).unwrap_or(c::obj()))])
 }
 
@@ -104,6 +104,7 @@ fn content(entry : json::Json) -> String {
 fn call_id(inv : json::Json) -> String { c::text(inv,"provider_id",c::text(inv,"invocation_id")) }
 
 fn arguments(inv : json::Json) -> json::Json {
+  if inv.get("raw_arguments") is Some(raw) && raw.as_obj().is_some() { return raw }
   let mut value = c::obj([("tool",c::field(inv,"tool")),("action",c::field(inv,"action")),("arguments",c::field(inv,"arguments"))])
   if inv.get_i64("wait").is_some() { value=c::put(value,"wait",c::field(inv,"wait")) }
   value

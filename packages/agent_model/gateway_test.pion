@@ -145,3 +145,20 @@ test "chat_parallel_tool_calls_only_when_specified" {
     require(body.get_bool("parallel_tool_calls")==Some(v),"explicit parallel calls")
   }
 }
+
+test "call_replay_arguments" {
+  let raw = c::obj([("shell",c::str("shell.run")),("file",c::str("file.read")),("action",c::str("go"))])
+  let failed = c::obj([("invocation_id",c::str("i1")),("tool",c::str("invalid")),("action",c::str("go")),
+    ("arguments",json::Json::Null),("error",c::str("missing tool")),("raw_arguments",raw)])
+  require(arguments(failed).eq(raw),"failed call replays raw object")
+  require(!c::encode(arguments(failed)).contains("invalid"),"no placeholder tool")
+  // A non-object raw value falls back to the envelope.
+  let odd = c::put(failed,"raw_arguments",c::str("x"))
+  require(c::text(arguments(odd),"tool")=="invalid","non-object raw ignored")
+  let ok = c::obj([("invocation_id",c::str("i2")),("tool",c::str("shell.run")),("action",c::str("run")),
+    ("arguments",c::obj([("command",c::str("ls"))])),("wait",c::num(5L))])
+  let expected = c::obj([("tool",c::str("shell.run")),("action",c::str("run")),("arguments",c::obj([("command",c::str("ls"))])),("wait",c::num(5L))])
+  require(arguments(ok).eq(expected),"successful call envelope unchanged")
+  let desc = c::text(tool_definition(),"description")
+  require(desc=="Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.","call description")
+}

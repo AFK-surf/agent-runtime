@@ -124,6 +124,15 @@ fn report_compaction(r : Runner,has_document : Bool) -> Unit {
   r.emit("compacted",c::obj([("generation",c::num(r.log.state.generation)),("has_document",c::flag(has_document))]))
 }
 
+/// Models sometimes split a dotted name such as `shell.run` into
+/// `tool:"shell", action:"run"`. Rejoin only when the bare name is unknown and
+/// the joined name is a registered tool.
+fn split_tool_name(r : Runner,tool : String,action : String) -> String {
+  if tool.contains(".") || r.registry.definitions.get(tool).is_some() { return tool }
+  let joined = tool+"."+action
+  if r.registry.definitions.get(joined).is_some() { joined } else { tool }
+}
+
 fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
   let out : Array[json::Json] = []
   for call in raw {
@@ -138,14 +147,16 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
         Err(e) => inv=c::put(inv,"error",c::str(e))
         Ok(parsed) => {
           if parsed.wait_ms is Some(ms) { inv=c::put(inv,"wait",c::num(ms/1000L)) }
-          let effective_args = match c::repair_builtin_tool_args(parsed.tool,parsed.arguments) {
+          let tool = split_tool_name(r,parsed.tool,parsed.action)
+          if tool!=parsed.tool { inv=c::put(inv,"tool",c::str(tool)) }
+          let effective_args = match c::repair_builtin_tool_args(tool,parsed.arguments) {
             Repaired(fixed,_) => {
               inv=c::put(inv,"arguments",fixed)
               fixed
             }
             _ => parsed.arguments
           }
-          let checked = tools::authorize(r.registry,r.log.state.known_tools,parsed.tool,effective_args)
+          let checked = tools::authorize(r.registry,r.log.state.known_tools,tool,effective_args)
           if checked is Err(e) { inv=c::put(inv,"error",c::str(e)) }
         }
       }

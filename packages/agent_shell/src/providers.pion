@@ -18,8 +18,8 @@ fn preset(name : String) -> json::Json {
     "ollama" => ("openai_chat","http://127.0.0.1:11434/v1","","llama3.2",8192L,2048L)
     "codex" => ("codex_responses","https://chatgpt.com/backend-api/codex","","gpt-5-codex",128000L,8192L)
     "copilot" => ("openai_chat","https://api.githubcopilot.com","","gpt-4.1",128000L,8192L)
-    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",128000L,8192L)
-    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",128000L,8192L)
+    "opencode-go" => ("openai_chat","https://opencode.ai/zen/go/v1","OPENCODE_GO_API_KEY","deepseek-v4.1-flash",128000L,32768L)
+    "opencode-zen" => ("openai_chat","https://opencode.ai/zen/v1","OPENCODE_API_KEY","deepseek-v4.1-flash",128000L,32768L)
     _ => return c::obj()
   }
   let caps = match name {
@@ -402,7 +402,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   model=c::text(args,"model",model)
   let cwd = fs::canonicalize(w,c::text(args,"cwd",workspace))?
   if !(fs::stat(w,cwd)?.kind is fs::FileKind::Dir) || (id!="" && workspace!=cwd) { return Err("invalid or changed session workspace") }
-  let prompt = "You are a coding assistant. Use call for tools, and tool.help to inspect arguments."+
+  let prompt = default_prompt()+
   if c::enabled(args,"no_agents_md") { "" } else { instructions(w,cwd)? }
   let exec = provider_with_http(w,root,cfg,name,model,auth,default_http(w))?
   let servers = mcp_servers(w,cfg)?
@@ -410,6 +410,13 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
     ("execution",exec),("system_prompt",c::str(prompt)),("no_agents_md",c::flag(c::enabled(args,"no_agents_md"))),("mcp_servers",servers)])
   if id!="" { opts=c::put(opts,"session_id",c::str(id)) }
   Ok(opts)
+}
+
+// Kept under 260 bytes: the catalog already lists every built-in signature.
+pub fn default_prompt() -> String {
+  "You are a coding assistant. Call tools via `call` with the exact catalog tool name "+
+  "(e.g. shell.run, file.read, file.edit, file.write), a short `action` label, and `arguments` matching its listed signature. "+
+  "Use tool.help only for MCP or unlisted tools."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

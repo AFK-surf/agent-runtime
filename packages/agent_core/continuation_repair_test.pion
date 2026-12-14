@@ -89,3 +89,46 @@ test "tool_repair_validate_then_repair_and_parse_call_wait" {
   let call_dec = obj([("tool", str("file.list")), ("action", str("list")), ("arguments", obj()), ("wait", str("1.5"))])
   cr_require(parse_call(call_dec).is_err(), "decimal wait rejected")
 }
+
+test "tool_repair_alias_fields" {
+  // Canonical spellings stay untouched
+  let canonical = obj([("path", str("a.txt")), ("old", str("x")), ("new", str("y"))])
+  cr_require(repair_builtin_tool_args("file.edit", canonical) is Valid, "canonical edit untouched")
+
+  // Claude Code / OpenCode style names map onto canonical fields and drop the alias
+  match repair_builtin_tool_args("file.edit", obj([("file_path", str("a.txt")), ("old_string", str("x")), ("new_text", str("y"))])) {
+    Repaired(fixed, kinds) => {
+      cr_require(text(fixed, "path") == "a.txt" && text(fixed, "old") == "x" && text(fixed, "new") == "y", "edit aliases renamed")
+      cr_require(fixed.get("file_path").is_none() && fixed.get("old_string").is_none() && fixed.get("new_text").is_none(), "aliases removed")
+      cr_require(kinds.length() == 1 && kinds[0] is AliasField, "alias repair recorded once")
+    }
+    _ => panic("expected Repaired for aliased edit")
+  }
+  for tool in ["file.read", "file.write", "file.list", "file.glob", "file.grep"] {
+    let args = if tool == "file.write" { obj([("file_path", str("p")), ("content", str("c"))]) }
+    else if tool == "file.glob" || tool == "file.grep" { obj([("file_path", str("p")), ("pattern", str("x"))]) }
+    else { obj([("file_path", str("p"))]) }
+    match repair_builtin_tool_args(tool, args) {
+      Repaired(fixed, _) => cr_require(text(fixed, "path") == "p" && fixed.get("file_path").is_none(), "file_path alias " + tool)
+      _ => panic("expected Repaired for file_path on " + tool)
+    }
+  }
+  match repair_builtin_tool_args("shell.run", obj([("cmd", str("ls")), ("timeout_ms", str("500"))])) {
+    Repaired(fixed, kinds) => {
+      cr_require(text(fixed, "command") == "ls" && fixed.get("cmd").is_none(), "cmd alias renamed")
+      cr_require(count(fixed, "timeout_ms") == 500L && kinds.length() == 2, "alias combines with other repairs")
+    }
+    _ => panic("expected Repaired for shell cmd alias")
+  }
+
+  // Never overwrite an existing canonical field, even an invalid one
+  let clash = obj([("command", num(1L)), ("cmd", str("ls"))])
+  cr_require(repair_builtin_tool_args("shell.run", clash) is Invalid, "invalid canonical kept, alias ignored")
+  // Two aliases for the same field are ambiguous: leave them alone
+  let twin = obj([("path", str("a")), ("old_string", str("x")), ("old_text", str("z")), ("new", str("y"))])
+  cr_require(repair_builtin_tool_args("file.edit", twin) is Invalid, "ambiguous aliases rejected")
+  // Aliases do not cross tools
+  cr_require(repair_builtin_tool_args("shell.run", obj([("file_path", str("x"))])) is Invalid, "no cross-tool alias")
+  // Unknown tools pass through unchanged
+  cr_require(repair_builtin_tool_args("mcp.edit", obj([("file_path", str("x"))])) is Valid, "mcp untouched")
+}

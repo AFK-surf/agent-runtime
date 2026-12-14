@@ -31,7 +31,10 @@ test "tools_real_files_and_process" (w : World) {
   let args = c::obj([("path",c::str("note.txt")),("content",c::str("abc abc"))])
   require(file_tool(io,dir,"file.write",args).is_ok(),"write")
   let edit = c::obj([("path",c::str("note.txt")),("old",c::str("abc")),("new",c::str("xyz"))])
-  require(file_tool(io,dir,"file.edit",edit).is_err(),"ambiguous")
+  let ambiguous = match file_tool(io,dir,"file.edit",edit) { Err(e) => e; Ok(_) => "" }
+  require(ambiguous.starts_with("edit conflict: old text matched 2 times") && ambiguous.contains("all:true"),"ambiguous")
+  let missing = match file_tool(io,dir,"file.edit",c::put(edit,"old",c::str("nope"))) { Err(e) => e; Ok(_) => "" }
+  require(missing=="edit conflict: old text not found in "+dir+"/note.txt","not found")
   require(file_tool(io,dir,"file.edit",c::put(edit,"all",c::flag(true))).is_ok(),"all")
   let page = file_tool(io,dir,"file.read",c::put(args,"limit",c::num(3L))).unwrap_or(c::obj())
   require(c::text(page,"content")=="xyz","byte range")
@@ -137,4 +140,40 @@ test "shell_injects_ai_agent_and_strips_credentials" (w : World) {
   let pub_res = processes(w,false).run("printf '%s' \"$AI_AGENT\"",dir,dir+"/pub.log",2000L,m::cancellation()).unwrap_or(c::obj())
   require(c::text(pub_res,"tail")=="mar","default shell sees AI_AGENT=mar")
   let _ = fs::remove_all(w,dir)
+}
+
+test "tools_write_creates_parents_and_read_default_window" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tools-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  let nested = c::obj([("path",c::str("a/b/c.txt")),("content",c::str("deep"))])
+  require(file_tool(io,dir,"file.write",nested).is_ok(),"nested write")
+  require(c::text(file_tool(io,dir,"file.read",nested).unwrap_or(c::obj()),"content")=="deep","nested read back")
+  require(file_tool(io,dir,"file.write",c::put(nested,"create_new",c::flag(true))).is_err(),"create_new keeps refusing existing file")
+  require(file_tool(io,dir,"file.write",c::obj([("path",c::str("x/y.txt")),("content",c::str("n")),("create_new",c::flag(true))])).is_ok(),"create_new nested")
+  require(parent_dir("name.txt")=="" && parent_dir("/name.txt")=="" && parent_dir("/a/b//c")=="/a/b","parent_dir edges")
+  require(parent_dir("C:\\x")=="" && parent_dir("a\\b")=="a","parent_dir windows")
+  let big = StringBuilder::new()
+  for _ in 0..40000 { big.write_string("z") }
+  require(file_tool(io,dir,"file.write",c::obj([("path",c::str("big.txt")),("content",c::str(big.to_string()))])).is_ok(),"big write")
+  let page = file_tool(io,dir,"file.read",c::obj([("path",c::str("big.txt"))])).unwrap_or(c::obj())
+  require(c::count(page,"next_offset")==32768L && !c::enabled(page,"eof"),"default 32 KiB window")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "catalog_lists_builtin_signatures" {
+  let r = registry(c::obj())
+  let before = c::field(r.catalog(),"versions")
+  let d = c::field(r.catalog(),"descriptions")
+  require(c::text(d,"file.edit").ends_with(" {path:string,old:string,new:string,all?:boolean}"),"file.edit signature")
+  require(c::text(d,"shell.run").ends_with(" {command:string,cwd?:string,timeout_ms?:number}"),"shell.run signature")
+  require(c::text(d,"file.write").ends_with(" {path:string,content:string,create_new?:boolean}"),"file.write signature")
+  for name in c::keys(r.definitions) {
+    let spec = c::field(r.definitions,name)
+    require(c::text(d,name)==c::text(spec,"description")+" "+c::text(spec,"parameters"),"untruncated "+name)
+  }
+  r.register("mcp.lookup","Look up records",c::obj([("type",c::str("object"))]),c::obj([("url",c::str("http://x"))]))
+  let after = r.catalog()
+  require(c::text(c::field(after,"descriptions"),"mcp.lookup")=="Look up records","MCP schema stays behind tool.help")
+  for name in c::keys(before) { require(c::text(c::field(after,"versions"),name)==c::text(before,name),"versions unchanged "+name) }
 }

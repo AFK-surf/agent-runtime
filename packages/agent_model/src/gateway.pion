@@ -89,7 +89,7 @@ pub fn failure(status : Int,code : String,request_id : String,message : String,u
 
 fn tool_definition() -> json::Json {
   let schema =
-  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0}},"required":["tool","action","arguments"],"additionalProperties":false}
+  #|{"type":"object","properties":{"tool":{"type":"string","description":"Exact tool name from the catalog, e.g. shell.run"},"action":{"type":"string","minLength":1,"maxLength":80,"description":"Short progress label (1-80 chars)"},"arguments":{"type":"object","description":"Arguments object matching the tool signature"},"wait":{"type":"integer","minimum":0,"description":"Optional wait timeout in seconds"}},"required":["tool","action","arguments"],"additionalProperties":false}
   c::obj([("name",c::str("call")),("description",c::str("Run a tool. Use tool.help for its arguments.")),
     ("parameters",c::decode(schema).unwrap_or(c::obj()))])
 }

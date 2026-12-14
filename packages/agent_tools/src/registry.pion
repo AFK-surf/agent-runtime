@@ -40,7 +40,12 @@ pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
   for name in c::keys(self.definitions) {
     let spec = c::field(self.definitions,name)
     versions=c::put(versions,name,c::field(spec,"version"))
-    descriptions=c::put(descriptions,name,c::str(c::prefix(c::text(spec,"description"),180)))
+    // Built-in tools carry a compact one-line signature so the model sees
+    // argument names up front; MCP object schemas stay behind tool.help.
+    let params = spec.get_str("parameters").unwrap_or("")
+    let summary = if params=="" { c::prefix(c::text(spec,"description"),180) }
+    else { c::prefix(c::text(spec,"description")+" "+params,240) }
+    descriptions=c::put(descriptions,name,c::str(summary))
   }
   c::obj([("versions",versions),("descriptions",descriptions),("stateful",c::obj())])
 }

@@ -63,14 +63,47 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     fs::close(w,out)?
     sync?
     let meta = fs::stat(w,log)?
-    let offset = if meta.size>8192L { meta.size-8192L } else { 0L }
-    let raw = disk_read(w,log,offset,8192)?
-    let mut skip = 0
-    while offset>0L && skip<3 && skip<raw.length() && (raw[skip].to_int() & 192)==128 { skip+=1 }
-    let tail = raw.slice(skip,raw.length())
-    let preview = if websocket::validate_utf8(tail) { tail.to_string() } else { "Binary output in artifact" }
-    Ok(c::obj([("exit_code",c::num(code.to_int64())),("path",c::str(log)),("tail",c::str(preview)),("outcome",c::str(outcome))]))
+    let preview = log_preview(w,log,meta.size)?
+    Ok(c::obj([("exit_code",c::num(code.to_int64())),("path",c::str(log)),("tail",c::str(preview)),("outcome",c::str(outcome)),
+      ("truncated",c::flag(meta.size>16384L)),("total_bytes",c::num(meta.size))]))
   }}
+}
+
+let PREVIEW_HEAD : Int = 4096
+let PREVIEW_BACK : Int = 12288
+
+/// Up to 16 KiB of a shell log: the whole log, or its first 4 KiB and last
+/// 12 KiB around a marker naming the omitted byte count and the full log, so
+/// the first root-cause error of a long build stays visible.
+fn log_preview(w : World,log : String,size : Int64) -> Result[String,String] {
+  if size<=(PREVIEW_HEAD+PREVIEW_BACK).to_int64() {
+    let all = disk_read(w,log,0L,PREVIEW_HEAD+PREVIEW_BACK)?
+    return Ok(if websocket::validate_utf8(all) { all.to_string() } else { "Binary output in artifact" })
+  }
+  let head = utf8_head(disk_read(w,log,0L,PREVIEW_HEAD)?)
+  let back = utf8_back(disk_read(w,log,size-PREVIEW_BACK.to_int64(),PREVIEW_BACK)?)
+  if !websocket::validate_utf8(head) || !websocket::validate_utf8(back) { return Ok("Binary output in artifact") }
+  let omitted = size-head.length().to_int64()-back.length().to_int64()
+  Ok(head.to_string()+"\n... ["+omitted.to_string()+" bytes omitted; full log: "+log+"] ...\n"+back.to_string())
+}
+
+/// Drops a multi-byte UTF-8 sequence cut at the end of `raw`.
+fn utf8_head(raw : Bytes) -> Bytes {
+  let n = raw.length()
+  let mut i = n
+  // Walk back over at most 3 continuation bytes to the lead byte.
+  while i>0 && n-i<3 && (raw[i-1].to_int() & 192)==128 { i-=1 }
+  if i==0 { return raw }
+  let lead = raw[i-1].to_int()
+  let need = if lead<128 { 1 } else if (lead & 224)==192 { 2 } else if (lead & 240)==224 { 3 } else if (lead & 248)==240 { 4 } else { 1 }
+  if n-(i-1)<need { raw.slice(0,i-1) } else { raw }
+}
+
+/// Drops up to 3 continuation bytes left at the start of `raw` by a cut.
+fn utf8_back(raw : Bytes) -> Bytes {
+  let mut skip = 0
+  while skip<3 && skip<raw.length() && (raw[skip].to_int() & 192)==128 { skip+=1 }
+  raw.slice(skip,raw.length())
 }
 
 fn capture(w : World,child : proc::Child,log : String,secrets : Array[String],timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {

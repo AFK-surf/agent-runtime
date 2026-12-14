@@ -67,6 +67,50 @@ test "tools_real_files_and_process" (w : World) {
   let _ = fs::remove_all(w,dir)
 }
 
+fn grep_paths(io : m::FileSystem,dir : String,args : json::Json) -> Array[String] {
+  let out : Array[String] = []
+  match file_tool(io,dir,"file.grep",args) {
+    Ok(v) => {
+      for e in c::items(v,"entries") { out.push(c::text(e,"path")+":"+c::count(e,"line",0L).to_string()) }
+    }
+    Err(e) => { out.push("error:"+e) }
+  }
+  out.sort()
+  out
+}
+
+test "file_grep_include_case_and_files_only" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-grep-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  require(fs::create_dir_all(w,dir+"/runtime").is_ok(),"subdirectory")
+  require(io.write(dir+"/a.c","Major GC\nminor\nmajor again\n".to_bytes(),true).is_ok(),"a.c")
+  require(io.write(dir+"/runtime/heap.c","major heap\n".to_bytes(),true).is_ok(),"heap.c")
+  require(io.write(dir+"/notes.txt","major notes\n".to_bytes(),true).is_ok(),"notes")
+  let base = c::obj([("pattern",c::str("major"))])
+  let all = grep_paths(io,dir,base)
+  require(all.join(",")=="a.c:3,notes.txt:1,runtime/heap.c:1","plain grep: "+all.join(","))
+  let c_only = grep_paths(io,dir,c::put(base,"include",c::str("*.c")))
+  require(c_only.join(",")=="a.c:3,runtime/heap.c:1","include matches root and nested names: "+c_only.join(","))
+  let nested = grep_paths(io,dir,c::put(base,"include",c::str("runtime/**")))
+  require(nested.join(",")=="runtime/heap.c:1","include matches relative paths: "+nested.join(","))
+  require(grep_paths(io,dir,c::put(base,"include",c::str("["))).join(",")=="error:invalid include glob","invalid include glob")
+  let folded = grep_paths(io,dir,c::put(c::put(base,"include",c::str("a.c")),"case_insensitive",c::flag(true)))
+  require(folded.join(",")=="a.c:1,a.c:3","case_insensitive folds case: "+folded.join(","))
+  let exact = grep_paths(io,dir,c::put(c::put(base,"include",c::str("a.c")),"case_insensitive",c::flag(false)))
+  require(exact.join(",")=="a.c:3","case sensitive by default: "+exact.join(","))
+  let listed = grep_paths(io,dir,c::put(c::put(base,"case_insensitive",c::flag(true)),"files_only",c::flag(true)))
+  require(listed.join(",")=="a.c:0,notes.txt:0,runtime/heap.c:0","files_only lists each file once: "+listed.join(","))
+  let raw = file_tool(io,dir,"file.grep",c::put(c::put(base,"files_only",c::flag(true)),"include",c::str("*.c"))).unwrap_or(c::obj())
+  require(c::field(raw,"entries").eq(c::arr([c::obj([("path",c::str("a.c"))]),c::obj([("path",c::str("runtime/heap.c"))])])) ||
+    c::field(raw,"entries").eq(c::arr([c::obj([("path",c::str("runtime/heap.c"))]),c::obj([("path",c::str("a.c"))])])),"files_only entries carry only path")
+  let single = c::obj([("pattern",c::str("MAJOR")),("path",c::str("a.c")),("case_insensitive",c::flag(true)),("files_only",c::flag(true))])
+  require(grep_paths(io,dir,single).join(",")=="a.c:0","single file files_only")
+  require(grep_paths(io,dir,c::put(single,"include",c::str("*.txt"))).length()==0,"single file outside include")
+  require(grep_paths(io,dir,c::put(single,"include",c::str("*.c"))).length()==1,"single file inside include")
+  let _ = fs::remove_all(w,dir)
+}
+
 test "tools_mcp_canonical_images" {
   let png = c::obj([("type",c::str("image")),("mimeType",c::str("image/png")),("data",c::str("iVBORw0KGgo="))])
   let text = c::obj([("type",c::str("text")),("text",c::str("caption"))])
@@ -102,7 +146,47 @@ test "review_utf8_shell_tail" (w : World) {
   let result = processes(w).run("printf '中文%.0s' $(seq 1 1500)",dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
   let _ = fs::remove_all(w,dir)
   let tail = c::text(result,"tail")
-  require(tail.length()==8190 && tail.ends_with("中文"),"utf8 boundary")
+  require(tail.length()==9000 && tail.ends_with("中文") && !c::enabled(result,"truncated") && c::count(result,"total_bytes")==9000L,"whole log up to 16 KiB")
+}
+
+test "shell_head_tail_summary" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-summary-*").unwrap_or("")
+  require(dir!="","temp directory")
+  // 4095 ASCII bytes put a 3-byte character across the 4 KiB head cut; 6000
+  // three-byte characters (18000 bytes) put the 12 KiB back cut mid-character.
+  let cmd = "printf 'E%.0s' $(seq 1 4095); printf '中%.0s' $(seq 1 6000); printf 'DONE'"
+  let result = processes(w).run(cmd,dir,dir+"/big.log",5000L,m::cancellation()).unwrap_or(c::obj())
+  let exact = processes(w).run("printf 'x%.0s' $(seq 1 16384)",dir,dir+"/edge.log",5000L,m::cancellation()).unwrap_or(c::obj())
+  let _ = fs::remove_all(w,dir)
+  let total = 4095L+18000L+4L
+  require(c::enabled(result,"truncated") && c::count(result,"total_bytes")==total,"summary flags: "+c::encode(c::remove_keys(result,["tail"])))
+  require(c::count(result,"exit_code")==0L && c::text(result,"outcome")=="Succeeded" && c::text(result,"path")==dir+"/big.log","legacy fields kept")
+  let tail = c::text(result,"tail")
+  let marker = "\n... ["
+  let parts = tail.split(marker)
+  require(parts.length()==2,"one omission marker")
+  let head = parts[0]
+  require(head.length()==4095 && !head.contains("中"),"head drops the cut character: "+head.length().to_string())
+  let rest = parts[1]
+  let close = "] ...\n"
+  let at = rest.split(close)
+  require(at.length()==2,"marker closes")
+  // The back window starts 12288 bytes before the end: 4 bytes of DONE plus 12284
+  // bytes of characters, cut 1 byte into a character, so 2 continuation bytes go.
+  let back = at[1]
+  require(back.length()==12286 && back.ends_with("中DONE") && back.starts_with("中"),"back drops leading continuation bytes: "+back.length().to_string())
+  let omitted = total-4095L-12286L
+  require(at[0]==omitted.to_string()+" bytes omitted; full log: "+dir+"/big.log","marker names omitted bytes and log: "+at[0])
+  require(!c::enabled(exact,"truncated") && c::count(exact,"total_bytes")==16384L && c::text(exact,"tail").length()==16384,"16 KiB stays whole")
+}
+
+test "shell_preview_utf8_cuts" {
+  require(utf8_head("ab\xe4\xb8".to_bytes()).length()==2,"cut 3-byte sequence dropped")
+  require(utf8_head("ab\xe4".to_bytes()).length()==2,"lone lead byte dropped")
+  require(utf8_head("ab\xe4\xb8\xad".to_bytes()).length()==5,"complete sequence kept")
+  require(utf8_head("ab\xf0\x9f\x98".to_bytes()).length()==2,"cut 4-byte sequence dropped")
+  require(utf8_head("abc".to_bytes()).length()==3,"ascii kept")
+  require(utf8_back("\xb8\xad中".to_bytes()).length()==3,"leading continuation bytes dropped")
 }
 
 test "hardening_station_catalog" {
@@ -176,7 +260,7 @@ test "catalog_lists_builtin_signatures" {
   let before = c::field(r.catalog(),"versions")
   let d = c::field(r.catalog(),"descriptions")
   require(c::text(d,"file.edit").ends_with(" {path:string,old:string,new:string,all?:boolean}"),"file.edit signature")
-  require(c::text(d,"shell.run").ends_with(" {command:string,cwd?:string,timeout_ms?:number}"),"shell.run signature")
+  require(c::text(d,"shell.run").ends_with(" {command:string,cwd?:string,timeout_ms?:number,wait?:number}"),"shell.run signature")
   require(c::text(d,"file.write").ends_with(" {path:string,content:string,create_new?:boolean}"),"file.write signature")
   for name in c::keys(r.definitions) {
     let spec = c::field(r.definitions,name)

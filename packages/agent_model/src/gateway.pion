@@ -98,9 +98,9 @@ fn tool_definition() -> json::Json {
 /// fixed wire order: (wire name, canonical name, description, schema).
 fn native_specs() -> Array[(String,String,String,String)] {
   [
-    ("shell_run","shell.run","Run a shell command.",
-      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"command\"],\"additionalProperties\":false}"),
-    ("file_read","file.read","Read a file by bytes or lines.",
+    ("shell_run","shell.run","Run a shell command (use wait seconds for >60s commands; prefer file_*).",
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"command\"],\"additionalProperties\":false}"),
+    ("file_read","file.read","Read a file up to 32 KiB (use start_line/line_count for numbered lines).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_edit","file.edit","Replace literal text in a file.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}"),
@@ -110,8 +110,8 @@ fn native_specs() -> Array[(String,String,String,String)] {
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}"),
     ("file_glob","file.glob","Find files by glob pattern.",
       "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}"),
-    ("file_grep","file.grep","Search files by regular expression.",
-      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
+    ("file_grep","file.grep","Search file/dir by regex (include glob, case_insensitive, files_only).",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"include\":{\"type\":\"string\"},\"case_insensitive\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
   ]
 }
 

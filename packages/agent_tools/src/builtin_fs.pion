@@ -147,19 +147,38 @@ fn join_path(dir : String,child : String) -> String { if dir=="/" { "/"+child } 
 
 /// `file.grep` on a single file: match its lines when it is UTF-8 text, no
 /// matches for a binary file, and the original listing error otherwise.
-fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,limit : Int,args : json::Json,list_err : String) -> Result[json::Json,String] {
+// Appends matching lines of one UTF-8 file under `shown`; `files_only` keeps
+// one `{path}` entry per matching file and stops scanning that file.
+fn grep_lines(text : String,shown : String,re : regex::Regex,limit : Int,files_only : Bool,result : Array[json::Json]) -> Unit {
+  for i,line in text.split("\n") {
+    if result.length()>=limit { break }
+    if re.is_match(line) {
+      if files_only { result.push(c::obj([("path",c::str(shown))])); break }
+      result.push(c::obj([("path",c::str(shown)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(line,512)))]))
+    }
+  }
+}
+
+fn included(include : Option[glob::Glob],rel : String,cname : String) -> Bool {
+  match include {
+    Some(g) => g.is_match(rel) || g.is_match(cname)
+    None => true
+  }
+}
+
+fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,include : Option[glob::Glob],limit : Int,args : json::Json,list_err : String) -> Result[json::Json,String] {
   let b = match io.read(root,0L,2097152) {
     Ok(v) => v
     Err(_) => return Err(list_err)
   }
-  if !websocket::validate_utf8(b) { return Ok(c::obj([("entries",c::arr([])),("truncated",c::flag(false))])) }
+  let empty = c::obj([("entries",c::arr([])),("truncated",c::flag(false))])
+  if !websocket::validate_utf8(b) { return Ok(empty) }
   let given = c::text(args,"path").trim()
   let display = if given!="" { given } else { root }
+  let parts = root.split("/")
+  if !included(include,display,parts[parts.length()-1]) { return Ok(empty) }
   let result : Array[json::Json] = []
-  for i,line in b.to_string().split("\n") {
-    if result.length()>=limit { break }
-    if re.is_match(line) { result.push(c::obj([("path",c::str(display)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(line,512)))])) }
-  }
+  grep_lines(b.to_string(),display,re,limit,c::enabled(args,"files_only"),result)
   Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(result.length()>=limit))]))
 }
 
@@ -172,10 +191,19 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
     Ok(v) => v
     Err(_) => return Err("invalid glob pattern")
   }
-  let re = match regex::compile(if name=="file.grep" { pattern } else { "." }) {
+  let insensitive = name=="file.grep" && c::enabled(args,"case_insensitive")
+  let re = match regex::compile(if name!="file.grep" { "." } else if insensitive { "(?i)"+pattern } else { pattern }) {
     Ok(v) => v
     Err(_) => return Err("invalid regular expression")
   }
+  let include_text = if name=="file.grep" { c::text(args,"include") } else { "" }
+  let include = if include_text=="" { None } else {
+    match glob::compile(include_text) {
+      Ok(g) => Some(g)
+      Err(_) => return Err("invalid include glob")
+    }
+  }
+  let files_only = name=="file.grep" && c::enabled(args,"files_only")
   let stack = glob::GitignoreStack::new()
   let dirs = [root]
   let result : Array[json::Json] = []
@@ -190,7 +218,7 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
     let entries = match io.list(dir) {
       Ok(v) => v
       Err(e) => {
-        if name=="file.grep" && dir==root && scanned==0 { return grep_file(io,root,re,limit,args,e) }
+        if name=="file.grep" && dir==root && scanned==0 { return grep_file(io,root,re,include,limit,args,e) }
         return Err(e)
       }
     }
@@ -206,11 +234,8 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
       let rel = if root=="/" { path.slice(1,path.length()) } else { path.slice(root.length()+1,path.length()) }
       if name=="file.glob" {
         if globber.is_match(rel) { result.push(c::str(rel)) }
-      } else if io.read(path,0L,2097152) is Ok(b) && websocket::validate_utf8(b) {
-        for i,line in b.to_string().split("\n") {
-          if result.length()>=limit { break }
-          if re.is_match(line) { result.push(c::obj([("path",c::str(rel)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(line,512)))])) }
-        }
+      } else if included(include,rel,c::text(e,"name")) && io.read(path,0L,2097152) is Ok(b) && websocket::validate_utf8(b) {
+        grep_lines(b.to_string(),rel,re,limit,files_only,result)
       }
     }
   }

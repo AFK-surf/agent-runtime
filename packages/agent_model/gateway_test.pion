@@ -214,7 +214,7 @@ test "native_core_tools_hybrid_projection" {
   for i in 0..7 { require(tools[i].get("cache_control").is_none() && tools[i].get("input_schema").is_some(),"no breakpoint before call") }
   require(tools[7].get("cache_control").is_some() && c::text(tools[7],"name")=="call","breakpoint on call")
   for def in tool_definitions([local_catalog()]) {
-    require(c::text(def,"description").length()<=45 || c::text(def,"name")=="call","short description "+c::text(def,"name"))
+    require(c::text(def,"description").length()<=80 || c::text(def,"name")=="call","short description "+c::text(def,"name"))
     if c::text(def,"name")!="call" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
@@ -224,6 +224,11 @@ test "native_core_tools_hybrid_projection" {
   let read = tool_definitions([local_catalog()])[1]
   let props = c::field(c::field(read,"parameters"),"properties")
   require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
+  let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
+  require(c::text(c::field(shell_props,"wait"),"type")=="integer","shell_run optional wait")
+  let grep_props = c::field(c::field(tool_definitions([local_catalog()])[6],"parameters"),"properties")
+  require(c::text(c::field(grep_props,"include"),"type")=="string" && c::text(c::field(grep_props,"case_insensitive"),"type")=="boolean" &&
+    c::text(c::field(grep_props,"files_only"),"type")=="boolean","file_grep optional filters")
   require(wire_name("file.grep")=="file_grep" && canonical_name("shell_run")=="shell.run" && canonical_name("call")=="call","name map")
   require(wire_name("tool.help")=="","meta tools stay behind call")
 }

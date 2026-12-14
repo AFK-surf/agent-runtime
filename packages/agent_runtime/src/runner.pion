@@ -230,7 +230,20 @@ fn direct_envelope(name : String,args : json::Json) -> json::Json {
     if c::text(args,"tool")=="" { return c::put(args,"tool",c::str(name)) }
     return args
   }
-  c::obj([("tool",c::str(name)),("action",c::str(auto_action(name,args))),("arguments",args)])
+  let inner = c::remove_keys(args,["wait"])
+  lift_shell_wait(c::obj([("tool",c::str(name)),("action",c::str(auto_action(name,inner))),("arguments",args)]))
+}
+
+/// `shell.run` takes its foreground wait beside its own arguments; the window
+/// moves to the envelope's `wait` so `parse_call` validates it and sets the
+/// automatic deadline. An envelope that already names `wait` keeps it.
+fn lift_shell_wait(env : json::Json) -> json::Json {
+  let args = c::field(env,"arguments")
+  if canonical_tool_name(c::text(env,"tool"))!="shell.run" || env.get("wait").is_some() { return env }
+  match args.get("wait") {
+    Some(wval) => if wval.is_null() { env } else { c::put(c::put(env,"arguments",c::remove_keys(args,["wait"])),"wait",wval) }
+    None => env
+  }
 }
 
 /// A call that failed the envelope checks keeps the model's original argument
@@ -257,7 +270,7 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
     if !blocked {
       if supported {
         args=repair_tool_key(r,args)
-        args=normalize_call_action(r,args)
+        args=lift_shell_wait(normalize_call_action(r,args))
       }
       else if r.registry.definitions.get(canonical_tool_name(name)).is_some() && decoded is Ok(value) && value.as_obj().is_some() {
         args=direct_envelope(canonical_tool_name(name),value)

@@ -57,7 +57,7 @@ pub fn auto_deadline(invocations : Array[json::Json],now_ms : Int64) -> Int64 {
       if n >= 0L && (best < 0L || n < best) { best = n }
     }
   }
-  if best < 0L { best = 60L }
+  if best < 0L { best = 120L }
   if best > (9223372036854775807L-now_ms)/1000L { return 9223372036854775807L }
   now_ms + best*1000L
 }

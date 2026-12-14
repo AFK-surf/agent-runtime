@@ -14,7 +14,7 @@ fn active() -> SessionState {
 
 test "contracts_decision_recovery_wait_and_cancel" {
   let inv = obj([("invocation_id",str("i")),("step_id",str("a"))])
-  let wait = obj([("step_id",str("a")),("deadline_ms",num(60000L))])
+  let wait = obj([("step_id",str("a")),("deadline_ms",num(120000L))])
   let s = SessionState::{..active(),pending_tools:[inv],auto_wait:wait}
   let w = facts(s,5L,["i"])
   require(decide(s,w) is Decision::Park(_),"wait")
@@ -27,6 +27,7 @@ test "contracts_decision_recovery_wait_and_cancel" {
   require(decide(SessionState::{..cancel,active_step:obj()},crash) is Decision::InterruptStep(_),"step first")
   require(auto_deadline([obj([("wait",num(75L))]),obj([("wait",num(90L))])],1L)==75001L,"explicit")
   require(auto_deadline([obj([("wait",num(0L))])],11L)==11L,"zero")
+  require(auto_deadline([obj([("tool",str("shell.run"))])],5L)==120005L,"default 120s window")
 }
 
 test "contracts_context_and_prefix" {

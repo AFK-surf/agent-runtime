@@ -3,5 +3,5 @@ import "proc"
 test "cli_version" (w : World) {
   let bin = env_get(w,"PION_TEST_BIN").unwrap_or("")
   let result = proc::output(w,[bin,"--version"],proc::spawn_options(),proc::output_options())
-  if !(result is Ok(o) && o.status.success() && o.stdout.to_string()=="agent-runtime 0.1.5 (protocol=monoid-rpc/1)\n") { panic("version") }
+  if !(result is Ok(o) && o.status.success() && o.stdout.to_string()=="agent-runtime 0.1.6 (protocol=monoid-rpc/1)\n") { panic("version") }
 }

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Fail when the mar CLI binary links a GUI or GPU library (Linux: ldd, macOS: otool -L).
+# Fail when the mar CLI binary links a GUI or GPU library (Linux: ldd, macOS: otool -L),
+# or, on Linux, the libm it does not use.
 # Usage: sh scripts/check-cli-links.sh PATH_TO_MAR
 set -eu
 [ $# -eq 1 ] && [ -f "$1" ] || { echo "usage: sh scripts/check-cli-links.sh PATH_TO_MAR" >&2; exit 2; }
@@ -20,5 +21,9 @@ esac
 printf '%s\n' "$links"
 if printf '%s\n' "$links" | grep -Eiq "$pattern"; then
   echo "mar must not link GUI or GPU libraries" >&2
+  exit 1
+fi
+if [ "$(uname -s)" = Linux ] && printf '%s\n' "$links" | grep -Eq 'libm[.]so'; then
+  echo "mar must not carry unused libm.so" >&2
   exit 1
 fi

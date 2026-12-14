@@ -1,6 +1,6 @@
 # SHA-256 of the AFK-surf/pion prebuilt toolchain archives for the commit in TOOLCHAIN
 # (setup-pion `toolchain-sha256`). Update together with TOOLCHAIN; a stale line only
 # makes CI fall back to the source bootstrap in scripts/ensure-pionc.sh.
-linux-x86_64 6ddc45324103324b8fa6958d8ed14d6f9d6faa281ab6d6535dbcdb345431a6e0
-linux-arm64 108aeb9620b5befe9230085953f477b6604992150e16688718168f831cd51c68
-darwin-arm64 8e8320791f7d14356cb82eb6675adaedf28d9bfe66aaa858696c0f7ab14e6b5e
+linux-x86_64 a7717287cbe8885b0f074484df75aa25d0af969b5016e11258d278de25022125
+linux-arm64 65355399c84afb3a0d7cdebef47421b04f447d8cd127a6f49859e95ed1b37f95
+darwin-arm64 47e65058d42ff151101212d1a0c5a00e55698f2d5b94fbc088e635b5bd810126

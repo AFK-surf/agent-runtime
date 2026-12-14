@@ -163,7 +163,7 @@ test "call_replay_arguments" {
   require(desc=="Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.","call description")
   let params = c::encode(c::field(tool_definition(),"parameters"))
   let schema =
-  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0,"description":"Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)"}},"required":["tool","action","arguments"],"additionalProperties":false}
+  #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0,"description":"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)"}},"required":["tool","action","arguments"],"additionalProperties":false}
   let minimal = c::decode(schema).unwrap_or(json::Json::Null)
   require(c::field(tool_definition(),"parameters").eq(minimal),"call schema stays minimal")
   require(params.split("description").length()==2,"only wait carries a field description in call schema")
@@ -228,7 +228,7 @@ test "native_core_tools_hybrid_projection" {
   require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
   let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
   require(c::text(c::field(shell_props,"wait"),"type")=="integer","shell_run optional wait")
-  require(c::text(c::field(shell_props,"wait"),"description")=="Foreground wait seconds (omit for 120s default; 0 backgrounds immediately)","shell_run wait says 0 backgrounds")
+  require(c::text(c::field(shell_props,"wait"),"description")=="Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)","shell_run wait says 0 backgrounds")
   let pty_desc = c::text(c::field(shell_props,"pty"),"description")
   require(c::text(c::field(shell_props,"pty"),"type")=="boolean" && pty_desc.length()<=60 && pty_desc.contains("shell.input"),"shell_run optional pty")
   let grep_props = c::field(c::field(tool_definitions([local_catalog()])[6],"parameters"),"properties")

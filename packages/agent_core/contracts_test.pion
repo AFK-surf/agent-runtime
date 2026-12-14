@@ -27,7 +27,7 @@ test "contracts_decision_recovery_wait_and_cancel" {
   require(decide(SessionState::{..cancel,active_step:obj()},crash) is Decision::InterruptStep(_),"step first")
   require(auto_deadline([obj([("wait",num(75L))]),obj([("wait",num(90L))])],1L)==75001L,"explicit")
   require(auto_deadline([obj([("wait",num(0L))])],11L)==11L,"zero")
-  require(auto_deadline([obj([("tool",str("shell.run"))])],5L)==120005L,"default 120s window")
+  require(auto_deadline([obj([("tool",str("shell.run"))])],5L)==45005L,"default 45s window")
 }
 
 test "contracts_context_and_prefix" {

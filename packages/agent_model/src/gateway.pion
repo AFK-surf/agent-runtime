@@ -98,7 +98,7 @@ fn tool_definition() -> json::Json {
 /// fixed wire order: (wire name, canonical name, description, schema).
 fn native_specs() -> Array[(String,String,String,String)] {
   [
-    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 120s default, pass wait seconds for >120s; use setsid for daemons; prefer file_*).",
+    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 120s default, pass wait seconds for >120s; detach daemons e.g. setsid; prefer file_*).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 2000 lines / 48 KiB per page; offset/limit for raw bytes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
@@ -151,19 +151,33 @@ pub fn wire_tool_result(entry : json::Json) -> String {
 /// One text line per listed entry, or None when any entry is malformed:
 /// `file.list` names (`/` for dirs, `@` for links), `file.glob` paths, and
 /// `file.grep` `<path>:<line>: <text>` matches or bare `files_only` paths.
+/// Any ambiguity (embedded `\n`/`\r`, a plain name ending in `/` or `@`, or a
+/// grep entry that is neither bare `path` nor `path` + `line >= 1` + `text`)
+/// returns None so the whole batch falls back to compact JSON.
 fn listing_line(tool : String,entry : json::Json) -> Option[String] {
-  if tool=="file.glob" { return entry.as_str() }
+  if tool=="file.glob" {
+    let path = entry.as_str()?
+    return if has_newline(path) { None } else { Some(path) }
+  }
   if tool=="file.list" {
     let name = entry.get_str("name")?
+    if has_newline(name) { return None }
     let kind = c::text(entry,"kind")
-    return Some(if kind=="dir" { name+"/" } else if kind=="link" { name+"@" } else { name })
+    if kind=="dir" { return Some(name+"/") }
+    if kind=="link" { return Some(name+"@") }
+    if name.ends_with("/") || name.ends_with("@") { return None }
+    return Some(name)
   }
   let path = entry.get_str("path")?
-  if entry.get("line").is_some() && entry.get_str("text") is Some(text) {
-    return Some(path+":"+c::count(entry,"line").to_string()+": "+text)
-  }
-  Some(path)
+  if has_newline(path) { return None }
+  if entry.get("line").is_none() && entry.get("text").is_none() { return Some(path) }
+  let line_no = entry.get_i64("line")?
+  let text = entry.get_str("text")?
+  if line_no < 1L || has_newline(text) { return None }
+  Some(path+":"+line_no.to_string()+": "+text)
 }
+
+fn has_newline(s : String) -> Bool { s.contains("\n") || s.contains("\r") }
 
 fn listing_lines(tool : String,data : json::Json) -> Option[String] {
   let entries = data.get_array("entries")?

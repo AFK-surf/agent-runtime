@@ -285,6 +285,42 @@ fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   Ok(())
 }
 
+fn limits_of(exec : json::Json) -> (Int64,Int64) {
+  let l = c::field(exec,"limits")
+  (c::count(l,"context_window"),c::count(l,"max_output_tokens"))
+}
+
+test "preset_output_budget_shrinks_for_smaller_windows" (w : World) {
+  // Global window only: the 65536 preset output shrinks to half the window.
+  let global = provider_in(w,fake_env,c::obj([("context_window",c::num(65536L))]),"opencode-go","",c::obj())
+  match global {
+    Ok(exec) => {
+      require(limits_of(exec)==(65536L,32768L),"global window halves the preset output")
+      let limits = c::field(c::selection(exec).unwrap_or(c::obj()),"limits")
+      // Decision input budget is context_window - max_output_tokens.
+      require(c::count(limits,"context_window")-c::count(limits,"max_output_tokens")==32768L,"input budget 32768")
+    }
+    Err(e) => panic("global window rejected: "+e)
+  }
+  let scoped = c::obj([("providers",c::obj([("opencode-go",c::obj([("context_window",c::num(40000L))]))]))])
+  match provider_in(w,fake_env,scoped,"opencode-go","",c::obj()) {
+    Ok(exec) => require(limits_of(exec)==(40000L,20000L),"provider window halves the preset output")
+    Err(e) => panic("provider window rejected: "+e)
+  }
+  let explicit = c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(16384L))])
+  match provider_in(w,fake_env,explicit,"opencode-go","",c::obj()) {
+    Ok(exec) => require(limits_of(exec)==(65536L,16384L),"explicit output kept")
+    Err(e) => panic("explicit output rejected: "+e)
+  }
+  let scoped_explicit = c::obj([("providers",c::obj([("opencode-zen",c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(65536L))]))]))])
+  require(provider_in(w,fake_env,scoped_explicit,"opencode-zen","",c::obj()).is_err(),"explicit provider limits rejected")
+  for bad in [c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(65536L))]),c::obj([("context_window",c::num(1L))])] {
+    for name in ["opencode-go","opencode-zen"] {
+      require(provider_in(w,fake_env,bad,name,"",c::obj()).is_err(),"invalid limits rejected: "+c::encode(bad)+" "+name)
+    }
+  }
+}
+
 test "opencode_presets_headers_environment_and_protection" (w : World) {
   for name in ["opencode-go","opencode-zen"] {
     let p = preset(name)

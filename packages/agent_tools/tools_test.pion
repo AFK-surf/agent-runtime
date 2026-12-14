@@ -469,6 +469,57 @@ test "file_edit_refuses_overlapping_matches" (w : World) {
   let _ = fs::remove_all(w,dir)
 }
 
+fn repeat(unit : String,n : Int) -> String {
+  let out = StringBuilder::new()
+  for _ in 0..n { out.write_string(unit) }
+  out.to_string()
+}
+
+fn read_job(dir : String,id : String,path : String) -> json::Json {
+  c::obj([("inv",c::obj([("invocation_id",c::str(id)),("tool",c::str("file.read")),("arguments",c::obj([("path",c::str(path))]))])),
+    ("workspace",c::str(dir)),("log",c::str(dir+"/"+id+".log"))])
+}
+
+test "file_read_48_kib_boundaries_and_binary_previews" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-read-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  // Exactly 49152 bytes of numbered text ("1|" + 49149 + "\n") stays one inline page.
+  require(io.write(dir+"/exact.txt",(repeat("z",49149)+"\n").to_bytes(),true).is_ok(),"exact")
+  let exact = file_tool(io,dir,"file.read",c::obj([("path",c::str("exact.txt"))])).unwrap_or(c::obj())
+  require(c::text(exact,"content").length()==49152 && c::count(exact,"end_line")==1L && c::enabled(exact,"eof"),"exact page: "+c::prefix(c::encode(exact),120))
+  let kept = c::field(normalize(io,read_job(dir,"e1","exact.txt"),Ok(exact),m::cancellation(),1L),"data")
+  require(c::text(kept,"content")==c::text(exact,"content") && kept.get("head").is_none(),"49152-byte page kept inline")
+  // One byte more (a 49153-byte row): an explicit line read refuses, a default read falls back to bytes.
+  require(io.write(dir+"/over.txt",(repeat("z",49150)+"\n").to_bytes(),true).is_ok(),"over")
+  match file_tool(io,dir,"file.read",c::obj([("path",c::str("over.txt")),("start_line",c::num(1L))])) {
+    Err(e) => require(e=="line 1 exceeds 48 KiB; use byte offset/limit","49153-byte line: "+e)
+    Ok(v) => panic("49153-byte line returned "+c::prefix(c::encode(v),120))
+  }
+  let over = file_tool(io,dir,"file.read",c::obj([("path",c::str("over.txt"))])).unwrap_or(c::obj())
+  require(c::count(over,"next_offset")==49151L && c::enabled(over,"eof") && c::text(over,"content").length()==49151 && over.get("start_line").is_none(),"byte window: "+c::prefix(c::encode(over),120))
+  let window = c::field(normalize(io,read_job(dir,"o1","over.txt"),Ok(over),m::cancellation(),1L),"data")
+  require(c::text(window,"content").length()==49151 && window.get("head").is_none(),"byte window text kept inline")
+  // Multi-line: the page stops before the row that would cross 49152 bytes.
+  require(io.write(dir+"/rows.txt",("a\n"+repeat("z",49147)+"\n").to_bytes(),true).is_ok(),"rows")
+  let rows = file_tool(io,dir,"file.read",c::obj([("path",c::str("rows.txt")),("start_line",c::num(1L))])).unwrap_or(c::obj())
+  require(c::text(rows,"content")=="1|a\n" && c::count(rows,"end_line")==1L && !c::enabled(rows,"eof"),"page stops before the crossing row")
+  // UTF-8: rows count bytes, and a byte window never splits a code point into text.
+  require(io.write(dir+"/wide.txt",(repeat("é",24574)+"\n").to_bytes(),true).is_ok(),"wide")
+  let wide = file_tool(io,dir,"file.read",c::obj([("path",c::str("wide.txt"))])).unwrap_or(c::obj())
+  require(c::text(wide,"content").length()==49151 && c::count(wide,"start_line")==1L,"multibyte row within 48 KiB")
+  require(io.write(dir+"/split.txt",("a"+repeat("é",24576)+"\n").to_bytes(),true).is_ok(),"split")
+  let split = file_tool(io,dir,"file.read",c::obj([("path",c::str("split.txt"))])).unwrap_or(c::obj())
+  require(c::count(split,"next_offset")==49152L && split.get("content").is_none() && c::text(split,"base64")!="","split code point is not text: "+c::prefix(c::encode(split),120))
+  // A 30 KiB binary page is about 40 KiB of base64: the 48 KiB text exemption does not apply.
+  require(io.write(dir+"/blob.bin",repeat("\x00\xff\xfe\x01",7680).to_bytes(),true).is_ok(),"blob")
+  let blob = file_tool(io,dir,"file.read",c::obj([("path",c::str("blob.bin"))])).unwrap_or(c::obj())
+  require(c::text(blob,"base64").length()==40960 && c::enabled(blob,"eof"),"binary page: "+c::prefix(c::encode(blob),120))
+  let preview = c::field(normalize(io,read_job(dir,"b1","blob.bin"),Ok(blob),m::cancellation(),1L),"data")
+  require(preview.get("base64").is_none() && c::text(preview,"path")==dir+"/b1.log" && c::count(preview,"bytes")>32768L && c::text(preview,"head")!="","binary page previewed as an artifact")
+  let _ = fs::remove_all(w,dir)
+}
+
 test "file_read_explicit_wide_line_pages_by_bytes" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-read-*").unwrap_or("")
   require(dir!="","temp directory")

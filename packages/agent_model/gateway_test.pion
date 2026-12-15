@@ -510,3 +510,56 @@ test "wire_tool_result_projects_live_progress" {
   for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
   for case in cases { require_projection(case.0,case.1) }
 }
+
+fn no_files() -> FileSystem {
+  FileSystem::{open_read_nofollow:fn(_ : String) -> Result[String,String] { Err("none") },
+    read:fn(_ : String,_ : Int64,_ : Int) -> Result[Bytes,String] { Err("none") },
+    size:fn(_ : String) -> Result[Int64,String] { Err("none") },
+    write:fn(_ : String,_ : Bytes,_ : Bool) -> Result[Unit,String] { Err("none") },
+    list:fn(_ : String) -> Result[Array[json::Json],String] { Err("none") }}
+}
+
+/// Serves one Responses stream that ends with `response.incomplete`.
+fn incomplete_request(w : World,reason : String) -> Result[json::Json,json::Json] {
+  let listener = tcp_listen(w,"127.0.0.1",0)
+  let base = "http://127.0.0.1:"+tcp_local_port(w,listener).to_string()
+  let usage = c::obj([("input_tokens",c::num(11L)),("output_tokens",c::num(65536L))])
+  let done = c::obj([("type",c::str("response.incomplete")),("response",c::obj([("usage",usage),
+    ("incomplete_details",c::obj([("reason",c::str(reason))]))]))])
+  let frames = [c::obj([("type",c::str("response.created")),("response",c::obj([("id",c::str("resp"))]))]),
+    c::obj([("type",c::str("response.reasoning_summary_text.delta")),("delta",c::str("thinking"))]),
+    c::obj([("type",c::str("response.output_text.delta")),("delta",c::str("partial answer"))]),done]
+  let body = StringBuilder::new()
+  for frame in frames { body.write_string("data: "+c::encode(frame)+"\n\n") }
+  let payload = body.to_string()
+  let mut result : Result[json::Json,json::Json] = Err(c::obj())
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let fd = tcp_accept(w,listener)
+      let _ = read_header(w,fd)
+      let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "+payload.length().to_string()+"\r\n\r\n"+payload)
+      tcp_close(w,fd)
+    })
+    let exec = c::put(c::put(execution("openai_responses"),"base_url",c::str(base)),"auth",c::obj([("kind",c::str("none"))]))
+    result=run_request(w,no_files(),exec,c::obj(),cancellation(),fn(_ : c::ModelEvent) -> Unit { () })
+  })
+  tcp_close(w,listener)
+  result
+}
+
+test "responses_incomplete_output_limit_is_a_truncated_completion" (w : World) {
+  match incomplete_request(w,"max_output_tokens") {
+    Ok(v) => {
+      require(c::text(v,"assistant_text")=="partial answer","streamed text kept")
+      require(c::text(v,"finish_reason")=="max_output_tokens" && c::items(v,"provider_calls").length()==0,"truncated finish")
+      require(c::count(c::field(v,"usage"),"output_tokens")==65536L,"usage kept")
+    }
+    Err(e) => panic("max_output_tokens must complete: "+c::encode(e))
+  }
+  require(incomplete_request(w,"content_filter").is_err(),"other incomplete reasons stay errors")
+  // Stream-level: the incomplete event stops the stream without an error.
+  let s = stream("openai_codex_responses",fn(_ : c::ModelEvent) -> Unit { () })
+  require(ingest(s,"{\"type\":\"response.output_text.delta\",\"delta\":\"a\"}")==false,"open")
+  require(ingest(s,"{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}"),"stops")
+  require(s.done && s.error.is_null() && s.finish=="max_output_tokens","codex truncated completion")
+}

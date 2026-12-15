@@ -103,9 +103,12 @@ fn apply_context(s : SessionState,e : json::Json) -> SessionState {
   if carried.length()>0 {
     entries.push(obj([("role",str("user")),("runtime_generated",flag(true)),("content",str("Carried tool calls: "+encode(arr(carried))))]))
   }
+  // Continue only if the cut assistant reply survived as the newest entry; a
+  // handoff or summary that dropped it already ends with a user message.
+  let still_cut = s.pending_continuation && entries.length()>0 && text(entries[entries.length()-1],"role")=="assistant"
   SessionState::{..s,initial_tools:current,announced_tools:current.get("versions").unwrap_or(s.announced_tools),known_tools:current.get("versions").unwrap_or(s.known_tools),
     generation:count(e,"new_generation"),entries:entries,pending_tools:pending,
     auto_wait:json::Json::Null,context_attempts:0L,token_anchor:json::Json::Null,last_step_failure:json::Json::Null,
     consecutive_overflow_compactions:if s.overflow_pending { s.consecutive_overflow_compactions+1L } else { s.consecutive_overflow_compactions },
-    overflow_pending:false,consecutive_provider_failures:0L,answered:false}
+    overflow_pending:false,consecutive_provider_failures:0L,consecutive_output_truncations:0L,pending_continuation:still_cut,answered:false}
 }

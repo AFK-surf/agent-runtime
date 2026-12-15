@@ -1,0 +1,128 @@
+import "json"
+
+fn must(ok : Bool,msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn turn() -> SessionState {
+  let limits = obj([("context_window",num(16000L)),("max_output_tokens",num(2000L))])
+  let s = SessionState::{..initial_state(),session_id:"00000000000000000000000000",generation:1L,
+    selection:obj([("limits",limits)]),entries:initial_entries("test",obj())}
+  fold(s,SessionEvent::TurnStarted(obj([("host_turn_id",str("turn"))])))
+}
+
+fn cut(id : String,reason : String) -> SessionEvent {
+  SessionEvent::StepCompleted(obj([("step_id",str(id)),("purpose",str("Conversation")),("assistant_text",str("partial")),
+    ("invocations",arr([])),("finish_reason",str(reason)),("completed_at_ms",num(10L))]))
+}
+
+fn started(id : String,continuation : Bool) -> SessionEvent {
+  SessionEvent::StepStarted(obj([("step_id",str(id)),("purpose",str("Conversation")),("input_ids",arr([])),
+    ("continuation",flag(continuation))]))
+}
+
+fn last(s : SessionState) -> json::Json { s.entries[s.entries.length()-1] }
+
+fn is_prompt(entry : json::Json) -> Bool {
+  text(entry,"role")=="user" && text(entry,"content")==TRUNCATION_CONTINUATION_PROMPT && enabled(entry,"runtime_generated")
+}
+
+test "truncation_reasons_continue_with_plain_user_message" {
+  must(is_output_truncated("length") && is_output_truncated("max_tokens") && is_output_truncated("max_output_tokens"),"limit reasons")
+  for reason in ["stop","end_turn","completed","tool_calls","content_filter",""] {
+    must(!is_output_truncated(reason),"natural finish "+reason)
+  }
+  for reason in ["length","max_tokens","max_output_tokens"] {
+    let s = fold(fold(turn(),started("a",false)),cut("a",reason))
+    must(!s.answered && s.pending_continuation && s.consecutive_output_truncations==1L,"truncated is not answered "+reason)
+    must(decide(s,facts(s,20L,[])) is Decision::StartStep("Conversation"),"continue "+reason)
+    let next = fold(s,started("b",true))
+    must(is_prompt(last(next)) && !next.pending_continuation,"plain user continuation "+reason)
+    must(!encode(arr(next.entries)).contains("runtime.notice"),"never a runtime.notice "+reason)
+    must(project(next,true).length()==s.entries.length()+1,"one appended message")
+    // A normal answer after the continuation finishes the turn and clears the count.
+    let done = fold(next,cut("b","stop"))
+    must(done.answered && !done.pending_continuation && done.consecutive_output_truncations==0L,"answer resets "+reason)
+    must(decide(done,facts(done,30L,[])) is Decision::FinishTurn("Finished",""),"finishes")
+  }
+}
+
+test "truncation_with_tool_calls_runs_the_calls" {
+  let inv = obj([("invocation_id",str("i")),("tool",str("shell.run")),("provider_id",str("p"))])
+  let s = SessionState::{..fold(turn(),started("a",false)),consecutive_output_truncations:2L,pending_continuation:false}
+  let e = SessionEvent::StepCompleted(obj([("step_id",str("a")),("purpose",str("Conversation")),("invocations",arr([inv])),
+    ("finish_reason",str("length")),("completed_at_ms",num(10L)),("auto_wait_deadline_ms",num(100L))]))
+  let next = fold(s,e)
+  must(!next.answered && !next.pending_continuation && next.consecutive_output_truncations==0L,"tool call resets")
+  must(next.pending_tools.length()==1,"tool scheduled")
+  // A truncated reply from a non-conversation step never asks to continue.
+  let summary = fold(fold(turn(),SessionEvent::StepStarted(obj([("purpose",str("Compaction"))]))),
+    SessionEvent::StepCompleted(obj([("purpose",str("Compaction")),("finish_reason",str("length"))])))
+  must(!summary.pending_continuation && summary.consecutive_output_truncations==0L,"summary untouched")
+}
+
+test "truncation_continuation_is_bounded" {
+  let mut s = fold(turn(),started("s0",false))
+  for i in 0..4 {
+    s=fold(s,cut("s"+i.to_string(),"max_output_tokens"))
+    must(s.consecutive_output_truncations==(i+1).to_int64(),"counted")
+    if i<3 {
+      must(s.pending_continuation && !s.answered,"continue "+i.to_string())
+      s=fold(s,started("s"+(i+1).to_string(),true))
+    }
+  }
+  must(!s.pending_continuation && s.answered,"fourth cut finishes")
+  must(decide(s,facts(s,40L,[])) is Decision::FinishTurn("Finished",""),"bounded finish")
+  let mut prompts = 0
+  for entry in s.entries { if is_prompt(entry) { prompts+=1 } }
+  must(prompts==3,"exactly three continuations")
+  let ended = fold(s,SessionEvent::TurnFinished(obj([("outcome",str("Finished"))])))
+  must(ended.consecutive_output_truncations==0L && !ended.pending_continuation,"turn end resets")
+}
+
+test "truncation_new_input_replaces_continuation" {
+  let s = fold(fold(turn(),started("a",false)),cut("a","length"))
+  let input = obj([("input_id",num(2L)),("request_id",str("r")),("content_hash",str(content_hash("more"))),("content",str("more"))])
+  let steered = fold(s,SessionEvent::InputAppended(obj([("input",input)])))
+  must(!steered.pending_continuation && steered.consecutive_output_truncations==0L,"input resets")
+  let next = fold(steered,SessionEvent::StepStarted(obj([("step_id",str("b")),("purpose",str("Conversation")),
+    ("input_ids",arr([num(2L)])),("continuation",flag(false))])))
+  must(text(last(next),"role")=="user" && text(last(next),"content")=="more","user input consumed")
+  must(!encode(arr(next.entries)).contains(TRUNCATION_CONTINUATION_PROMPT),"no redundant continuation")
+  let restarted = fold(s,SessionEvent::TurnStarted(obj([("host_turn_id",str("next"))])))
+  must(!restarted.pending_continuation && restarted.consecutive_output_truncations==0L,"turn start resets")
+}
+
+test "truncation_context_maintenance_keeps_or_drops_the_cut_reply" {
+  let s = fold(fold(turn(),started("a",false)),cut("a","length"))
+  let n = s.entries.length().to_int64()
+  // Compaction keeps the cut assistant reply at the end: still continue.
+  let kept = fold(s,SessionEvent::ContextApplied(obj([("new_generation",num(2L)),("document",str("summary")),
+    ("kept_range",obj([("start",num(n-1L)),("end",num(n))]))])))
+  must(text(last(kept),"role")=="assistant" && kept.pending_continuation && kept.consecutive_output_truncations==0L,"kept reply continues")
+  let resumed = fold(kept,started("b",true))
+  must(is_prompt(last(resumed)),"request does not end with assistant")
+  // Handoff replaces history with a user summary: nothing to continue.
+  let handed = fold(s,SessionEvent::ContextApplied(obj([("new_generation",num(2L)),("document",str("handoff")),
+    ("kept_range",obj([("start",num(n)),("end",num(n))]))])))
+  must(text(last(handed),"role")=="user" && !handed.pending_continuation && handed.consecutive_output_truncations==0L,"handoff drops it")
+  must(decide(handed,facts(handed,20L,[])) is Decision::StartStep("Conversation"),"handoff still answers")
+}
+
+test "truncation_snapshot_compat_and_replay" {
+  let events = [started("a",false),cut("a","max_tokens"),started("b",true),cut("b","length")]
+  let mut s = turn()
+  for e in events { s=fold(s,e) }
+  let data = event_json(snapshot(s))
+  must(count(field(data,"state"),"consecutive_output_truncations")==2L && enabled(field(data,"state"),"pending_continuation"),"snapshot writes fields")
+  let restored = migrate_snapshot(data)
+  must(restored is Ok(r) && encode(event_json(snapshot(r)))==encode(data),"roundtrip")
+  let old = put(data,"state",remove_keys(field(data,"state"),["consecutive_output_truncations","pending_continuation"]))
+  let legacy = migrate_snapshot(old)
+  must(legacy is Ok(r) && r.consecutive_output_truncations==0L && !r.pending_continuation,"old snapshot defaults")
+  let bad = put(data,"state",put(field(data,"state"),"pending_continuation",str("yes")))
+  must(migrate_snapshot(bad).is_err(),"typed field")
+  let mut again = turn()
+  for e in events { again=fold(again,e) }
+  must(encode(event_json(snapshot(again)))==encode(data),"deterministic replay")
+}

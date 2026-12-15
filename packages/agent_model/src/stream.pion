@@ -143,7 +143,12 @@ fn responses_event(s : Stream,e : json::Json) -> Unit {
     }
     "response.incomplete" => {
       accept(s,c::ModelEvent::UsageSnapshot(c::field(response,"usage")))
-      s.error=c::field(response,"incomplete_details")
+      let details = c::field(response,"incomplete_details")
+      // The output token limit is a truncated completion: keep what streamed.
+      if c::text(details,"reason")=="max_output_tokens" {
+        accept(s,c::ModelEvent::Finished("max_output_tokens"))
+        accept(s,c::ModelEvent::MessageStop)
+      } else { s.error=details }
     }
     _ => ()
   }

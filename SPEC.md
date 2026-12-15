@@ -158,8 +158,8 @@ AFK-surf/agent-runtime/
 | 回合控制 | `TurnStarted` | `turn_id`, `host_turn_id?`, `started_at_ms` |
 | | `TurnCancelRequested` | `turn_id`, `reason`, `requested_at_ms` |
 | | `TurnFinished` | `turn_id`, `outcome (Finished\|Failed\|Cancelled\|Interrupted)`, `failure_reason?`, `detail?`, `outstanding`, `finished_at_ms` |
-| 模型步骤 | `StepStarted` | `step_id`, `purpose (Conversation\|Compaction\|Handoff)`, `input_ids`, `tool_changes`, `notices`, `outstanding`, `max_output_tokens`, `input_budget`, `started_at_ms` |
-| | `StepCompleted` | `step_id`, `purpose`, `assistant_text`, `provider_calls`, `invocations`, `auto_wait_deadline_ms?`, `usage?`, `provider_context?`, `provider_input?`, `completed_at_ms` |
+| 模型步骤 | `StepStarted` | `step_id`, `purpose (Conversation\|Compaction\|Handoff)`, `input_ids`, `tool_changes`, `notices`, `outstanding`, `max_output_tokens`, `input_budget`, `started_at_ms`, `confirmation`, `continuation?` |
+| | `StepCompleted` | `step_id`, `purpose`, `assistant_text`, `provider_calls`, `invocations`, `auto_wait_deadline_ms?`, `usage?`, `provider_context?`, `provider_input?`, `completed_at_ms`, `finish_reason?` |
 | | `StepFailed` | `step_id`, `error { stage, failure_reason, retryable, status_code?, provider_code?, request_id?, message, usage? }`, `failed_at_ms` |
 | | `StepInterrupted` | `step_id`, `reason (Recovery\|TurnCancelled)`, `interrupted_at_ms` |
 | 工具与等待 | `AutoWaitEnded` | `step_id`, `reason (BatchCompleted\|NewInput\|TimedOut)`, `ended_at_ms`, `running?`（仅 `TimedOut`，见 §9.1） |
@@ -221,6 +221,7 @@ AFK-surf/agent-runtime/
    - 估算输入触及上下文维护阈值（默认 `input_budget * 0.85`）→ `StartStep(Compaction | Handoff)`；文档尝试耗尽（默认 3 次）→ 无文档降级 `ApplyContext(doc=None)`
    - 否则 `StartStep(Conversation)`
 7. 模型返回无工具调用的纯文本响应：
+   - 有界输出截断续写（`[DECISION-02]`）：主对话 `StepCompleted.finish_reason` 为 `length`（Chat Completions）、`max_tokens`（Anthropic）或 `max_output_tokens`（Responses/Codex 的 `response.incomplete` 且 `incomplete_details.reason == "max_output_tokens"`，保留已流出的文本、推理与 usage 按截断完成处理，其余 `incomplete` 原因仍为错误）且无工具调用时，不置 `answered`，置 `pending_continuation` 并递增 `consecutive_output_truncations`；下一主对话步骤在无待消费输入且非结束确认时写 `StepStarted.continuation = true`，折叠时在请求末尾追加普通 `user` 消息 `TRUNCATION_CONTINUATION_PROMPT`（绝不使用 `runtime.notice`）。连续续写至多 `TRUNCATION_CONTINUATION_LIMIT = 3` 次，第 4 次截断按纯文本完成，有界收敛。带工具调用的截断照常执行工具并清零；新输入（落盘或被 `StepStarted.input_ids` 消费）、`TurnStarted`、`TurnFinished`、`ContextApplied` 清零计数，`ContextApplied` 仅在保留区间末尾仍为截断的 `assistant` 项时保持 `pending_continuation`。`continuation` 与 `finish_reason` 均落盘，回放确定；快照保存两字段，旧快照默认为 0 和 false。
    - 若开启宿主显式结束确认（`end_confirmation`）且未声明结束状态，或 `world.outstanding` 非空且未确认 → 追加确认提醒并继续（提醒次数有界，默认上限 3 次，超限 `FinishTurn(Failed, "end_confirmation_exhausted")`）
    - 否则 `FinishTurn(Finished)`
 8. 空闲无事 → `Park(until=None)`

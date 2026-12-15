@@ -1,0 +1,97 @@
+import "agent_core" as c
+import "agent_runtime" as runtime
+import "json"
+
+// [DECISION-02]: a Conversation reply cut by the output token limit without a
+// tool call is continued with a plain user message, at most three times.
+
+fn truncated(reason : String) -> json::Json {
+  c::obj([("assistant_text",c::str("partial")),("provider_calls",c::arr([])),("finish_reason",c::str(reason)),
+    ("usage",c::obj([("input_tokens",c::num(37L))]))])
+}
+
+fn logged(r : runtime::Runner,kind : String) -> Array[json::Json] {
+  let out : Array[json::Json] = []
+  for e in r.log.reader.after("",4096).unwrap_or([]) { if c::text(e,"type")==kind { out.push(e) } }
+  out
+}
+
+fn last_message(v : Virtual) -> String {
+  c::encode(c::field(v.models[v.models.length()-1],"body"))
+}
+
+fn continue_case(reason : String) -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(truncated(reason)))?
+  require(v.models.length()==2 && !r.log.state.active_turn.is_null(),reason+": continued, not finished")
+  let steps = logged(r,"StepStarted")
+  require(!c::enabled(steps[0],"continuation") && c::enabled(steps[1],"continuation"),reason+": continuation recorded")
+  require(c::text(logged(r,"StepCompleted")[0],"finish_reason")==reason,reason+": finish reason recorded")
+  let tail = r.log.state.entries[r.log.state.entries.length()-1]
+  require(c::text(tail,"role")=="user" && c::text(tail,"content")==c::TRUNCATION_CONTINUATION_PROMPT,reason+": user continuation")
+  require(last_message(v).contains("hit the output token limit") && !last_message(v).contains("runtime.notice"),reason+": wire is a user message")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  require(v.models.length()==2 && r.log.state.active_turn.is_null(),reason+": answer finishes")
+  require(c::text(r.log.state.last_turn_outcome,"outcome")=="Finished" && r.log.state.consecutive_output_truncations==0L,reason+": reset")
+  let id = r.log.state.session_id
+  let before = c::hash(c::event_json(c::snapshot(r.log.state)))
+  r.log.close()
+  let again = open(v,id)?
+  require(c::hash(c::event_json(c::snapshot(again.log.state)))==before,reason+": replay is deterministic")
+  again.log.close()
+  Ok(())
+}
+
+fn bounded_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  for _ in 0..3 {
+    reply(r,Ok(truncated("max_output_tokens")))?
+    require(!r.log.state.active_turn.is_null(),"still continuing")
+  }
+  require(v.models.length()==4,"three continuations")
+  reply(r,Ok(truncated("max_output_tokens")))?
+  require(v.models.length()==4 && r.log.state.active_turn.is_null(),"fourth cut finishes the turn")
+  require(c::text(r.log.state.last_turn_outcome,"outcome")=="Finished","bounded finish")
+  let mut flagged = 0
+  for e in logged(r,"StepStarted") { if c::enabled(e,"continuation") { flagged+=1 } }
+  require(flagged==3,"three continuation steps")
+  r.log.close()
+  Ok(())
+}
+
+fn steer_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  r.handle(input("steer",2L))?
+  reply(r,Ok(truncated("length")))?
+  require(v.models.length()==2,"steer answered")
+  let steps = logged(r,"StepStarted")
+  require(!c::enabled(steps[1],"continuation") && c::items(steps[1],"input_ids").length()==1,"input replaces continuation")
+  require(!last_message(v).contains("hit the output token limit"),"no redundant continuation")
+  require(r.log.state.consecutive_output_truncations==0L && !r.log.state.pending_continuation,"input resets")
+  r.log.close()
+  Ok(())
+}
+
+fn tool_call_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(c::put(answer("shell.run",c::obj([("command",c::str("make"))]),60L),"finish_reason",c::str("length"))))?
+  require(v.jobs.length()==1 && v.models.length()==1,"cut reply with a tool call runs the tool")
+  require(r.log.state.consecutive_output_truncations==0L && !r.log.state.pending_continuation,"no continuation")
+  r.log.close()
+  Ok(())
+}
+
+test "runtime_continues_truncated_output" {
+  for result in [continue_case("length"),continue_case("max_tokens"),continue_case("max_output_tokens"),
+    bounded_case(),steer_case(),tool_call_case()] {
+    if result is Err(e) { panic(e) }
+  }
+}

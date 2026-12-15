@@ -10,6 +10,10 @@ fn check(ok : Bool,msg : String) -> Result[Unit,String] { if ok { Ok(()) } else 
 /// talks to it from this one; returns the terminal data. A failing driver
 /// cancels the terminal so the worker always ends.
 fn session(w : World,cmd : String,dir : String,log : String,prot : String,drive : (PtyLink,m::Cancellation) -> Result[Unit,String]) -> Result[json::Json,String] {
+  session_for(w,cmd,dir,log,prot,10000L,drive)
+}
+
+fn session_for(w : World,cmd : String,dir : String,log : String,prot : String,timeout : Int64,drive : (PtyLink,m::Cancellation) -> Result[Unit,String]) -> Result[json::Json,String] {
   let link = pty_link()
   let stop = m::cancellation()
   let done : Channel[String] = Channel::new(1)
@@ -19,7 +23,7 @@ fn session(w : World,cmd : String,dir : String,log : String,prot : String,drive 
       let protection = if prot=="" { json::Json::Null } else { c::decode(prot).unwrap_or(c::obj()) }
       let secrets : Array[String] = []
       for item in c::items(protection,"secrets") { secrets.push(item.as_str().unwrap_or("")) }
-      let result = processes(w,!protection.is_null(),secrets,protection).interactive(cmd,dir,log,10000L,c::obj(),link,stop)
+      let result = processes(w,!protection.is_null(),secrets,protection).interactive(cmd,dir,log,timeout,c::obj(),link,stop)
       let _ = done.send(match result { Ok(v) => c::encode(v); Err(e) => "!"+e })
     })
     if drive(link,stop) is Err(e) {
@@ -179,8 +183,8 @@ fn exit_race_case(w : World,dir : String) -> Result[Unit,String] {
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let _ = await_output(w,link,log,"READY","")?
     sleep_ms(w,200)
-    for i in 0..3 { if !link.input.send(PtyInput::Write("late\n")) { return Err("link closed early") } }
-    let _ = link.input.send(PtyInput::Eof)
+    for i in 0..3 { if link.offer(PtyInput::{data:"late\n",eof:false}) != Ok(true) { return Err("link closed early") } }
+    let _ = link.offer(PtyInput::{data:"",eof:true})
     Ok(())
   })?
   check(c::text(result,"outcome")=="Succeeded" && c::count(result,"exit_code",-1L)==0L,"input racing exit "+c::encode(result))
@@ -211,18 +215,161 @@ test "pty_large_input_does_not_block_on_echo" (w : World) {
   finish(w,dir,large_input_case(w,dir))
 }
 
-test "pty_feed_refused_terminal_is_not_an_error" (w : World) {
+test "pty_refused_write_is_not_an_error" (w : World) {
   let dir = temp(w)
   let result = (fn() -> Result[Unit,String] {
     let pty = proc::pty_spawn(w,["/bin/sh","-c","exit 0"],80,24,proc::spawn_options())?
     let _ = proc::pty_wait(w,pty)?
     proc::pty_close(w,pty)
-    let file = fs::create_new(w,dir+"/sink.log")?
-    let sink = Sink::{file:file,secrets:[],pending:""}
-    // A terminal that refuses input ends feeding, never the run.
-    let fed = feed(w,pty,"late\n".to_bytes(),sink)
-    fs::close(w,file)?
-    check(fed is Ok(false),"refused write must stop feeding without an error")
+    // A terminal that refuses input ends writing, never the run, and drops
+    // what was left.
+    let outbox = Outbox::{blocks:["late\n".to_bytes()],idx:0,off:0}
+    let step = outbox.write(w,pty)
+    check(step is Refused && !outbox.pending(),"refused write must stop writing without an error")
   })()
   finish(w,dir,result)
+}
+
+/// A raw-mode program that never reads its terminal: 40 KiB of input fills
+/// the terminal's buffer, and the run still times out or cancels on time.
+fn unread_input_case(w : World,dir : String,cancel : Bool) -> Result[Unit,String] {
+  let log = dir+"/unread.log"
+  let cmd = "stty raw -echo; printf 'READY\\n'; sleep 30"
+  let built = StringBuilder::new()
+  for i in 0..640 { built.write_string("0123456789012345678901234567890123456789012345678901234567890123") }
+  let data = built.to_string()
+  let started = clock_monotonic_us()
+  let result = session_for(w,cmd,dir,log,"",if cancel { 10000L } else { 1500L },fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY","")?
+    let reply = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str(data)),("settle_ms",c::num(200L))]),""),link,stop)?
+    check(c::count(reply,"written_bytes")==40960L,"unread input queued "+c::encode(reply))?
+    if cancel {
+      sleep_ms(w,300)
+      stop.cancel(w)
+    }
+    Ok(())
+  })?
+  let ms = (clock_monotonic_us()-started)/1000L
+  let want = if cancel { "Cancelled" } else { "TimedOut" }
+  check(c::text(result,"outcome")==want,"unread outcome "+c::encode(result))?
+  check(ms<6000L,"unread input held the run for "+ms.to_string()+" ms")
+}
+
+test "pty_unread_input_times_out" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,unread_input_case(w,dir,false))
+}
+
+test "pty_unread_input_cancels" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,unread_input_case(w,dir,true))
+}
+
+/// The leader exits while a descendant that ignores SIGHUP floods the
+/// terminal: the run still ends promptly with the leader's status.
+fn flood_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/flood.log"
+  let cmd = "(trap '' HUP; while :; do echo flood-flood-flood-flood-flood-flood; done) & sleep 0.3; exit 0"
+  let started = clock_monotonic_us()
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] { Ok(()) })?
+  let ms = (clock_monotonic_us()-started)/1000L
+  check(c::text(result,"outcome")=="Succeeded" && c::count(result,"exit_code",-1L)==0L,"flood outcome "+c::encode(result))?
+  check(c::text(result,"tail").contains("flood"),"flood output reached the log")?
+  check(ms<3000L,"flooding descendant held the run for "+ms.to_string()+" ms")
+}
+
+test "pty_flooding_descendant_does_not_starve_exit" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,flood_case(w,dir))
+}
+
+/// The leader dies of SIGTERM at once; a descendant in its group that
+/// ignores SIGTERM and SIGHUP is killed when the leader is reaped.
+fn stubborn_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/stubborn.log"
+  let pidfile = dir+"/stubborn.pid"
+  let cmd = "sh -c 'trap \"\" TERM HUP; echo $$ > \""+pidfile+"\"; while :; do sleep 1; done' & while [ ! -s '"+pidfile+"' ]; do sleep 0.05; done; printf 'READY\\n'; wait"
+  let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
+    let _ = await_output(w,link,log,"READY","")?
+    stop.cancel(w)
+    Ok(())
+  })?
+  check(c::text(result,"outcome")=="Cancelled","stubborn outcome "+c::encode(result))?
+  let pid = c::decode(fs::read_to_string(w,pidfile)?.trim())?.as_i64().unwrap_or(0L).to_int()
+  check(pid>0,"stubborn pid")?
+  for i in 0..100 {
+    if !proc::pid_alive(w,pid) { return Ok(()) }
+    sleep_ms(w,10)
+  }
+  Err("descendant ignoring SIGTERM survived the run")
+}
+
+test "pty_reap_kills_descendant_ignoring_term" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,stubborn_case(w,dir))
+}
+
+/// Concurrent `shell.input` calls: each one's data and end of input arrive
+/// as one message, never split by the other call.
+fn atomic_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/atomic.log"
+  let link = pty_link()
+  let errors : Channel[String] = Channel::new(2)
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let r = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("first-part\n")),("eof",c::flag(true)),("settle_ms",c::num(0L))]),""),link,m::cancellation())
+      let _ = errors.send(match r { Ok(_) => ""; Err(e) => e })
+    })
+    spawn(s,fn() -> Unit {
+      let r = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("other\n")),("settle_ms",c::num(0L))]),""),link,m::cancellation())
+      let _ = errors.send(match r { Ok(_) => ""; Err(e) => e })
+    })
+  })
+  for i in 0..2 { check(errors.recv().unwrap_or("missing")=="","concurrent input failed")? }
+  let msgs : Array[PtyInput] = []
+  while link.take() is Some(msg) { msgs.push(msg) }
+  check(msgs.length()==2 && link.queued.load()==0,"two messages queued")?
+  for msg in msgs {
+    if msg.eof { check(msg.data=="first-part\n","eof travels with its data")? } else { check(msg.data=="other\n","plain input")? }
+  }
+  check(msgs[0].eof!=msgs[1].eof,"exactly one end of input")
+}
+
+test "pty_input_data_and_eof_are_one_message" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,atomic_case(w,dir))
+}
+
+/// A full input queue with nobody reading it: `shell.input` waits outside
+/// the channel and ends on cancellation or on the target's exit.
+fn full_queue_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/full.log"
+  let link = pty_link()
+  for i in 0..PTY_QUEUE { check(link.offer(PtyInput::{data:"x",eof:false})==Ok(true),"fill queue")? }
+  check(link.offer(PtyInput::{data:"x",eof:false})==Ok(false),"full queue refuses without waiting")?
+  let stop = m::cancellation()
+  let started = clock_monotonic_us()
+  let outcome : Array[String] = []
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      sleep_ms(w,200)
+      stop.cancel(w)
+    })
+    outcome.push(match send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("y\n"))]),""),link,stop) { Ok(_) => "ok"; Err(e) => e })
+  })
+  let ms = (clock_monotonic_us()-started)/1000L
+  check(outcome.length()==1 && outcome[0]=="cancelled","full queue cancel "+outcome.join(","))?
+  check(ms<2000L,"full queue held cancellation for "+ms.to_string()+" ms")?
+  let ended = pty_link()
+  for i in 0..PTY_QUEUE { let _ = ended.offer(PtyInput::{data:"x",eof:false}) }
+  ended.finish()
+  let late = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("y\n"))]),""),ended,m::cancellation())
+  check(late is Err(e) && e==PTY_NOT_RUNNING,"full queue of a finished target")?
+  let _ = link.take()
+  check(link.offer(PtyInput::{data:"z",eof:false})==Ok(true),"a taken message frees its slot")
+}
+
+test "pty_full_input_queue_cancels" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,full_queue_case(w,dir))
 }

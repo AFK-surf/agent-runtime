@@ -18,8 +18,8 @@ subdir = "packages/base64"
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/base64"
 
 [[package]]
@@ -32,8 +32,8 @@ subdir = "packages/cellbuf"
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/crypto"
 
 [[package]]
@@ -67,8 +67,8 @@ subdir = "packages/highlight"
 [[package]]
 name = "http1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:71e9943c8b2c302c1984694d38f6b3c10de142bb"
-rev = "71e9943c8b2c302c1984694d38f6b3c10de142bb"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/http1"
 
 [[package]]
@@ -88,8 +88,8 @@ subdir = "packages/json"
 [[package]]
 name = "json"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
-rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/json"
 
 [[package]]
@@ -102,8 +102,8 @@ subdir = "packages/markdown"
 [[package]]
 name = "pion_auth"
 git = "https://github.com/AFK-surf/pion-auth.git"
-ref = "rev:ef7557d435004f1706a2a6429678b9716d902394"
-rev = "ef7557d435004f1706a2a6429678b9716d902394"
+ref = "rev:a84969cb928adfb76825542fc3dd42eba19cbf15"
+rev = "a84969cb928adfb76825542fc3dd42eba19cbf15"
 subdir = "packages/pion_auth"
 
 [[package]]
@@ -126,6 +126,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:6fe1eb27576853867a4d6df69895f783c20ee766"
 rev = "6fe1eb27576853867a4d6df69895f783c20ee766"
 subdir = "packages/sse"
+
+[[package]]
+name = "tls13"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+subdir = "packages/tls13"
 
 [[package]]
 name = "toml"
@@ -165,8 +172,8 @@ subdir = "packages/unicode_width"
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:71e9943c8b2c302c1984694d38f6b3c10de142bb"
-rev = "71e9943c8b2c302c1984694d38f6b3c10de142bb"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
 subdir = "packages/url"
 
 [[package]]
@@ -182,6 +189,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:26eb28af4370a72f8cd065d2e42409527c8dd447"
 rev = "26eb28af4370a72f8cd065d2e42409527c8dd447"
 subdir = "packages/vt100"
+
+[[package]]
+name = "webpki_roots"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:77d16ba90b91edf8956bf55b70144f8c2a028aca"
+rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+subdir = "packages/webpki_roots"
 
 [[package]]
 name = "websocket"

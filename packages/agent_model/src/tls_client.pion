@@ -1,0 +1,324 @@
+import "base64"
+import "fs"
+import "net"
+import "rand"
+import "tls13"
+import "webpki_roots"
+
+/// Pure Pion TLS 1.3 client (`tls13` + Mozilla `webpki_roots`) over a non-blocking
+/// `Plain` socket. The socket, clock, randomness and cancellation stay here; the
+/// `tls13::TlsClient` core is sans-IO. Every wait goes through the `Plain` poller, so the
+/// same `net::WakeHandle` cancels plain and TLS reads and writes.
+
+/// Upper bound for the best-effort `close_notify` / fatal alert write.
+let TLS_ALERT_GRACE_MS : Int64 = 200L
+
+/// Decrypted bytes may wait for the reader up to one response head plus one body.
+let TLS_PENDING_LIMIT : Int = 33554432+131072
+
+let PEM_BEGIN_CERT : String = "-----BEGIN CERTIFICATE-----"
+let PEM_END_CERT : String = "-----END CERTIFICATE-----"
+
+/// A client session; decrypted bytes not yet handed out wait in `pending`.
+struct TlsSession {
+  client : tls13::TlsClient
+  verify : Bool
+  mut pending : Bytes
+  mut peer_closed : Bool
+}
+
+/// The trust store built for one `SSL_CERT_FILE` path (Mozilla roots plus that file).
+struct CertFileStore {
+  mut path : String
+  mut store : Option[tls13::RootStore]
+}
+
+/// Mozilla WebPKI roots with their name constraints, built on a thread's first HTTPS
+/// request (a `#thread_local` initializer runs on first read, never at startup).
+#thread_local
+let WEBPKI_STORE : tls13::RootStore = new_webpki_store()
+
+#thread_local
+let CERT_FILE_STORE : CertFileStore = CertFileStore::{path:"",store:None}
+
+fn new_webpki_store() -> tls13::RootStore {
+  let store = tls13::RootStore::empty()
+  for r in webpki_roots::roots() {
+    // A root this verifier cannot parse could never anchor a chain, so it is skipped.
+    let _ = store.add_constrained(r.der,r.permitted_dns)
+  }
+  store
+}
+
+/// The cached Mozilla root store of the calling thread.
+fn webpki_store() -> tls13::RootStore { WEBPKI_STORE }
+
+fn is_pem_space(b : Int) -> Bool { b==32 || b==9 || b==10 || b==11 || b==12 || b==13 }
+
+/// Whether `data[start, end)` is `marker` once surrounding blanks are dropped.
+fn line_equals(data : Bytes,start : Int,end : Int,marker : Bytes) -> Bool {
+  let mut s = start
+  let mut e = end
+  while s<e && is_pem_space(data[s].to_int()) { s+=1 }
+  while e>s && is_pem_space(data[e-1].to_int()) { e-=1 }
+  if e-s!=marker.length() { return false }
+  let mut i = 0
+  while i<marker.length() {
+    if data[s+i]!=marker[i] { return false }
+    i+=1
+  }
+  true
+}
+
+/// DER bodies of every `CERTIFICATE` block of a PEM bundle, in order. Text outside the
+/// blocks (comments, other PEM types) is ignored; an unterminated, nested, undecodable or
+/// empty block, or a bundle without any certificate, is an error.
+fn pem_certificates(data : Bytes) -> Result[Array[Bytes],String] {
+  let begin = PEM_BEGIN_CERT.to_bytes()
+  let end = PEM_END_CERT.to_bytes()
+  let out : Array[Bytes] = []
+  let body = StringBuilder::new()
+  let mut inside = false
+  let mut line_start = 0
+  let mut line_no = 0
+  while line_start<data.length() {
+    let mut line_end = line_start
+    while line_end<data.length() && data[line_end].to_int()!=10 { line_end+=1 }
+    line_no+=1
+    if !inside {
+      if line_equals(data,line_start,line_end,begin) { inside=true }
+    } else if line_equals(data,line_start,line_end,end) {
+      let n = (out.length()+1).to_string()
+      let der = match base64::decode_bytes(body.take_bytes()) {
+        Ok(v) => v
+        Err(e) => return Err("certificate "+n+": invalid base64: "+base64::error_message(e))
+      }
+      if der.length()==0 { return Err("certificate "+n+" is empty") }
+      out.push(der)
+      inside=false
+    } else if line_equals(data,line_start,line_end,begin) {
+      return Err("line "+line_no.to_string()+": certificate block opened before the previous one ended")
+    } else {
+      let mut i = line_start
+      while i<line_end {
+        let b = data[i]
+        if !is_pem_space(b.to_int()) {
+          if b.to_int()==45 { return Err("line "+line_no.to_string()+": unexpected PEM marker inside a certificate block") }
+          body.write_byte(b)
+        }
+        i+=1
+      }
+    }
+    line_start=line_end+1
+  }
+  if inside { return Err("unterminated certificate block (missing "+PEM_END_CERT+")") }
+  if out.length()==0 { return Err("no "+PEM_BEGIN_CERT+" block found") }
+  Ok(out)
+}
+
+/// Mozilla roots plus every CA certificate of the PEM bundle at `path`.
+fn load_cert_file_store(w : World,path : String) -> Result[tls13::RootStore,String] {
+  let data = match fs::read_file(w,path) {
+    Ok(v) => v
+    Err(e) => return Err("SSL_CERT_FILE "+path+": "+e.to_string())
+  }
+  let ders = match pem_certificates(data) {
+    Ok(v) => v
+    Err(e) => return Err("SSL_CERT_FILE "+path+": "+e)
+  }
+  let store = new_webpki_store()
+  let mut i = 0
+  while i<ders.length() {
+    if store.add(ders[i]) is Err(e) { return Err("SSL_CERT_FILE "+path+": certificate "+(i+1).to_string()+": "+e) }
+    i+=1
+  }
+  Ok(store)
+}
+
+/// The trust store for HTTPS: the cached Mozilla roots, or, when `SSL_CERT_FILE` names a
+/// PEM bundle, those roots plus the bundle (cached per path for the thread, leaving the
+/// shared Mozilla store untouched).
+fn active_root_store(w : World) -> Result[tls13::RootStore,String] {
+  let path = env_get(w,"SSL_CERT_FILE").unwrap_or("")
+  if path=="" { return Ok(webpki_store()) }
+  let cache = CERT_FILE_STORE
+  if cache.path==path && cache.store is Some(s) { return Ok(s) }
+  let store = load_cert_file_store(w,path)?
+  cache.path=path
+  cache.store=Some(store)
+  Ok(store)
+}
+
+fn client_entropy(w : World) -> Result[tls13::ClientEntropy,String] {
+  let raw = match rand::random_bytes(w,192) {
+    Ok(v) => v
+    Err(e) => return Err("TLS entropy unavailable: "+e.to_string())
+  }
+  let p256 = raw.slice(96,128)
+  // A P-256 scalar must satisfy 1 <= d < n; a top byte in 1..=128 guarantees it.
+  p256[0]=(p256[0].to_int()%128+1).to_byte()
+  Ok(tls13::ClientEntropy::{random:raw.slice(0,32),session_id:raw.slice(32,64),x25519_secret:raw.slice(64,96),
+    p256_secret:p256,mlkem_seed:raw.slice(128,192)})
+}
+
+/// The server name for SNI and certificate checks: IPv6 literals lose their brackets.
+fn tls_server_name(host : String) -> String {
+  if host.length()>=2 && host.starts_with("[") && host.ends_with("]") { host.slice(1,host.length()-1) } else { host }
+}
+
+fn remaining_ms(deadline : Int64) -> Int {
+  let left = deadline-clock_monotonic_us()/1000L
+  if left<=0L { 0 } else if left>2147483647L { 2147483647 } else { left.to_int() }
+}
+
+/// Next bytes from the socket (empty at EOF). Waits until `deadline` and returns
+/// `Err("cancelled")` as soon as the wake handle fires.
+fn plain_read_some(w : World,p : Plain,stop : Cancellation,deadline : Int64,timeout : String) -> Result[Bytes,String] {
+  let out = StringBuilder::new()
+  while true {
+    if stop.cancelled() { return Err("cancelled") }
+    if remaining_ms(deadline)<=0 { return Err(timeout) }
+    match net::tcp_read_nb_result(w,p.fd,out,65536) {
+      Bytes(_) => return Ok(out.take_bytes())
+      Eof => return Ok(Bytes::new(0))
+      Error => return Err("socket read failed")
+      WouldBlock => {
+        let left = remaining_ms(deadline)
+        if left<=0 || net::poller_wait(w,p.poller,left)<=0 {
+          if stop.cancelled() { return Err("cancelled") }
+          return Err(timeout)
+        }
+      }
+    }
+  }
+  Err("cancelled")
+}
+
+/// Write all of `data` before `deadline`. Cancellation stops it only where it would wait,
+/// so an alert is still attempted after a cancel but never waited for.
+fn plain_write_all(w : World,p : Plain,data : Bytes,stop : Cancellation,deadline : Int64) -> Result[Unit,String] {
+  let mut offset = 0
+  while offset<data.length() {
+    if offset>0 && stop.cancelled() { return Err("cancelled") }
+    if remaining_ms(deadline)<=0 { return Err("write timeout") }
+    match net::tcp_write_bytes_nb_result(w,p.fd,data,offset) {
+      Bytes(n) => offset+=n
+      WouldBlock => {
+        if stop.cancelled() { return Err("cancelled") }
+        let left = remaining_ms(deadline)
+        if left<=0 { return Err("write timeout") }
+        let _ = net::poller_mod(w,p.poller,p.fd,net::EV_WRITE)
+        let n = net::poller_wait(w,p.poller,left)
+        let _ = net::poller_mod(w,p.poller,p.fd,net::EV_READ)
+        if stop.cancelled() { return Err("cancelled") }
+        if n<=0 { return Err("write timeout") }
+      }
+      _ => return Err("socket write failed")
+    }
+  }
+  Ok(())
+}
+
+/// Write the records of a fatal failure (or `close_notify`) without waiting long for them.
+fn send_alert_best_effort(w : World,p : Plain,records : Bytes,stop : Cancellation) -> Unit {
+  if records.length()>0 { let _ = plain_write_all(w,p,records,stop,clock_monotonic_us()/1000L+TLS_ALERT_GRACE_MS) }
+}
+
+fn tls_failure(w : World,p : Plain,f : tls13::TlsFailure,what : String,stop : Cancellation) -> String {
+  send_alert_best_effort(w,p,f.alert,stop)
+  what+": "+tls13::tls_error_message(f.error)
+}
+
+fn apply_outputs(w : World,p : Plain,sess : TlsSession,outs : Array[tls13::Output],stop : Cancellation,deadline : Int64) -> Result[Unit,String] {
+  for o in outs {
+    match o {
+      tls13::Output::Send(b) => plain_write_all(w,p,b,stop,deadline)?
+      tls13::Output::AppData(b) => {
+        if sess.pending.length()+b.length()>TLS_PENDING_LIMIT { return Err("TLS receive buffer exceeds limit") }
+        sess.pending=if sess.pending.length()==0 { b } else { sess.pending.concat(b) }
+      }
+      tls13::Output::PeerClosed => sess.peer_closed=true
+      tls13::Output::Connected(_) => ()
+      // Only `verify = false` (`TrustAnchor::System`) asks the host; `Roots` verifies in Pion.
+      tls13::Output::VerifyChain(_) => {
+        if sess.verify { return Err("TLS: unexpected host certificate verification request") }
+        match sess.client.resume_verify(Ok(())) {
+          Ok(more) => apply_outputs(w,p,sess,more,stop,deadline)?
+          Err(f) => return Err(tls_failure(w,p,f,"TLS handshake failed",stop))
+        }
+      }
+      tls13::Output::SignClientVerify(_) => return Err("TLS: unexpected client certificate request")
+    }
+  }
+  Ok(())
+}
+
+/// Run a TLS 1.3 handshake on a connected `Plain` socket. With `verify` the server must
+/// chain to the Mozilla roots (plus `SSL_CERT_FILE`); without it any certificate is
+/// accepted (loopback test servers). The whole handshake shares one `timeout_ms` budget.
+fn tls_connect(w : World,p : Plain,host : String,alpn : Array[String],verify : Bool,timeout_ms : Int,stop : Cancellation) -> Result[TlsSession,String] {
+  if stop.cancelled() { return Err("cancelled") }
+  let deadline = clock_monotonic_us()/1000L+timeout_ms.to_int64()
+  let anchor = if verify { tls13::TrustAnchor::Roots(active_root_store(w)?) } else { tls13::TrustAnchor::System }
+  let cfg = tls13::ClientConfig::{..tls13::ClientConfig::new(tls_server_name(host)),alpn:alpn,
+    verify:tls13::VerifyPolicy::{anchor:anchor,pin_sha256:[]},now_unix:clock_now_ms(w)/1000L}
+  let client = match tls13::TlsClient::new(cfg,client_entropy(w)?) {
+    Ok(c) => c
+    Err(e) => return Err("TLS setup failed: "+tls13::tls_error_message(e))
+  }
+  let sess = TlsSession::{client:client,verify:verify,pending:Bytes::new(0),peer_closed:false}
+  match client.start() {
+    Ok(outs) => apply_outputs(w,p,sess,outs,stop,deadline)?
+    Err(f) => return Err(tls_failure(w,p,f,"TLS handshake failed",stop))
+  }
+  while !client.is_connected() {
+    let data = plain_read_some(w,p,stop,deadline,"TLS handshake timeout")?
+    if data.length()==0 { return Err("TLS handshake failed: connection closed by peer") }
+    match client.feed(data) {
+      Ok(outs) => apply_outputs(w,p,sess,outs,stop,deadline)?
+      Err(f) => return Err(tls_failure(w,p,f,"TLS handshake failed",stop))
+    }
+  }
+  if stop.cancelled() { return Err("cancelled") }
+  if remaining_ms(deadline)<=0 { return Err("TLS handshake timeout") }
+  Ok(sess)
+}
+
+/// Next decrypted bytes; empty after the peer's authenticated `close_notify`. A stream that
+/// ends without it is reported as truncated. `read_timeout_ms` bounds this one read.
+fn tls_read(w : World,p : Plain,sess : TlsSession,read_timeout_ms : Int,stop : Cancellation) -> Result[Bytes,String] {
+  if stop.cancelled() { return Err("cancelled") }
+  let deadline = clock_monotonic_us()/1000L+read_timeout_ms.to_int64()
+  while sess.pending.length()==0 {
+    if sess.peer_closed { return Ok(Bytes::new(0)) }
+    let data = plain_read_some(w,p,stop,deadline,"read timeout")?
+    if data.length()==0 {
+      match sess.client.transport_closed() {
+        Ok(_) => return Ok(Bytes::new(0))
+        Err(f) => return Err(tls_failure(w,p,f,"TLS stream truncated",stop))
+      }
+    }
+    match sess.client.feed(data) {
+      Ok(outs) => apply_outputs(w,p,sess,outs,stop,deadline)?
+      Err(f) => return Err(tls_failure(w,p,f,"TLS read failed",stop))
+    }
+  }
+  let out = sess.pending
+  sess.pending=Bytes::new(0)
+  Ok(out)
+}
+
+fn tls_write(w : World,p : Plain,sess : TlsSession,data : Bytes,timeout_ms : Int,stop : Cancellation) -> Result[Unit,String] {
+  if stop.cancelled() { return Err("cancelled") }
+  let deadline = clock_monotonic_us()/1000L+timeout_ms.to_int64()
+  match sess.client.write(data) {
+    Ok(records) => plain_write_all(w,p,records,stop,deadline)
+    Err(f) => Err(tls_failure(w,p,f,"TLS write failed",stop))
+  }
+}
+
+/// Send `close_notify` (best effort, at most `TLS_ALERT_GRACE_MS`). The caller releases
+/// the `Plain` socket.
+fn tls_close(w : World,p : Plain,sess : TlsSession,stop : Cancellation) -> Unit {
+  send_alert_best_effort(w,p,sess.client.close(),stop)
+}

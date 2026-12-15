@@ -369,7 +369,7 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
 
 test "default_prompt_names_call_contract" {
   let prompt = default_prompt()
-  require(prompt.length()<=1350,"default prompt stays within 1350 bytes")
+  require(prompt.length()<=1600,"default prompt stays within 1600 bytes")
   require(prompt.contains("don't clone upstream repos") && prompt.contains("plan first, then merge same-file edits"),"default prompt keeps work local and edits batched")
   require(prompt.contains("`idle`") && prompt.contains("`tool.cancel` stuck runs") && prompt.contains("don't wait blindly"),"default prompt steers stuck background runs")
   require(prompt.starts_with("# Workflow\n") && prompt.contains("\n# Tools\n") && prompt.contains("\n# Verification\n"),"default prompt has three sections")
@@ -384,6 +384,9 @@ test "default_prompt_names_call_contract" {
   require(prompt.contains("diagnose the latest output") && prompt.contains("without new evidence"),"default prompt diagnoses failures before retrying")
   require(prompt.contains("focused direct checks") && prompt.contains("stop once target checks pass") && prompt.contains("do not build extra throwaway test suites"),"default prompt names the stop condition")
   require(!prompt.contains("broaden verification when changing shared logic"),"default prompt drops open-ended verification")
+  require(prompt.contains("ship runnable code early") && prompt.contains("don't dig into library internals"),"default prompt bounds exploration")
+  require(prompt.contains("Batch shell checks into one command") && prompt.contains("sample frames or edits to different files"),"default prompt batches checks and samples")
+  require(prompt.contains("on the requirements once") && prompt.contains("no repeated probes"),"default prompt verifies once and stops")
   require(prompt.contains("\"tool\"") && prompt.contains("\"action\"") && prompt.contains("\"arguments\""),"default prompt shows the JSON skeleton keys")
 }
 

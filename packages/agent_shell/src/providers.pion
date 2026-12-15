@@ -290,7 +290,11 @@ fn provider_in_with(
   // A preset output budget is capped at half the window, so the input budget never shrinks as the window grows.
   let explicit_out = config.get("max_output_tokens").is_some() || overrides.get("max_output_tokens").is_some()
   if !explicit_out && c::count(defaults,"max_output_tokens") > 0L && window > 1L && max_out > window / 2L { max_out = window / 2L }
-  let limits = c::obj([("context_window",c::num(window)),("max_output_tokens",c::num(max_out))])
+  let mut limits = c::obj([("context_window",c::num(window)),("max_output_tokens",c::num(max_out))])
+  for key in ["read_timeout_ms","stream_idle_timeout_ms"] {
+    if config.get(key) is Some(value) { limits=c::put(limits,key,value) }
+    else if p.get(key) is Some(value) { limits=c::put(limits,key,value) }
+  }
   let selected = if model!="" { model } else { c::text(p,"default_model") }
   let mut exec = c::obj([("profile_id",c::str(name)),("protocol",c::str(protocol)),("model",c::str(selected)),
     ("base_url",c::field(p,"base_url")),("capabilities",caps),("limits",limits),("execution_revision",c::str("1")),("headers",headers)])

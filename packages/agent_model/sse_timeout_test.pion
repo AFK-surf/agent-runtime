@@ -1,0 +1,107 @@
+import "agent_core" as c
+import "json"
+
+fn sse_peer(w : World,initial : String,delay : Int,heartbeats : Int,finish : String,client : (String) -> Unit) -> Unit {
+  let listener = tcp_listen(w,"127.0.0.1",0)
+  let base = "http://127.0.0.1:"+tcp_local_port(w,listener).to_string()
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let fd = tcp_accept(w,listener)
+      let _ = read_header(w,fd)
+      let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"+initial)
+      for i in 0..heartbeats {
+        sleep_ms(w,delay)
+        let _ = tcp_write(w,fd,": keep-alive\n\n")
+      }
+      sleep_ms(w,delay)
+      if finish!="" { let _ = tcp_write(w,fd,finish) }
+      tcp_close(w,fd)
+    })
+    client(base)
+  })
+  tcp_close(w,listener)
+}
+
+fn sse_read(w : World,base : String,read_ms : Int,idle_ms : Int,expected : String) -> Result[Reply,String] {
+  let stop = Cancellation::{..cancellation(),read_timeout_ms:read_ms,stream_idle_timeout_ms:idle_ms}
+  let seen = StringBuilder::new()
+  let result = request(w,base+"/responses","",c::obj(),"",stop,fn(data : String) -> Bool {
+    seen.write_string(data)
+    data=="done"
+  })
+  require(seen.to_string()==expected,"unexpected SSE events")
+  result
+}
+
+test "sse_timeout_prefill_ignores_comments" (w : World) {
+  sse_peer(w,": keep-alive\n\n",300,0,"data: done\n\n",fn(base : String) -> Unit {
+    require(sse_read(w,base,2000,120,"done").is_ok(),"first event gets full read timeout")
+  })
+}
+
+test "sse_timeout_after_first_event" (w : World) {
+  sse_peer(w,"data: first\n\n",500,0,"",fn(base : String) -> Unit {
+    let start = clock_monotonic_us()
+    let result = sse_read(w,base,2000,120,"first")
+    require(result is Err("read timeout") && clock_monotonic_us()-start<1500000L,"idle SSE read")
+  })
+}
+
+test "sse_timeout_heartbeat_refreshes_read" (w : World) {
+  sse_peer(w,"data: first\n\n",40,6,"data: done\n\n",fn(base : String) -> Unit {
+    require(sse_read(w,base,2000,220,"firstdone").is_ok(),"each heartbeat renews the idle window")
+  })
+}
+
+test "sse_timeout_respects_shorter_read_limit" (w : World) {
+  sse_peer(w,"data: first\n\n",350,0,"",fn(base : String) -> Unit {
+    require(sse_read(w,base,150,800,"first") is Err("read timeout"),"read limit still applies")
+  })
+}
+
+fn timed_execution(protocol : String,base : String) -> json::Json {
+  let exec = c::put(c::put(execution(protocol),"base_url",c::str(base)),"auth",c::obj([("kind",c::str("none"))]))
+  let limits = c::put(c::put(c::field(exec,"limits"),"read_timeout_ms",c::num(2000L)),"stream_idle_timeout_ms",c::num(120L))
+  c::put(exec,"limits",limits)
+}
+
+test "sse_timeout_retryable_after_live_delta" (w : World) {
+  let frame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+  sse_peer(w,frame,500,0,"",fn(base : String) -> Unit {
+    let exec = timed_execution("openai_responses",base)
+    let seen = StringBuilder::new()
+    let result = run_request(w,no_files(),exec,c::obj(),cancellation(),fn(e : c::ModelEvent) -> Unit {
+      if e is c::ModelEvent::TextDelta(text) { seen.write_string(text) }
+    })
+    require(seen.to_string()=="partial","delta was delivered live")
+    require(result is Err(e) && c::enabled(e,"retryable") && c::text(e,"failure_reason")=="network" &&
+      c::text(e,"message")=="provider connection failed","retry the whole request after timeout")
+  })
+}
+
+fn slow_prefill(w : World,protocol : String,initial : String,output : String) -> Unit {
+  sse_peer(w,initial,350,0,output,fn(base : String) -> Unit {
+    let result = run_request(w,no_files(),timed_execution(protocol,base),c::obj(),cancellation(),fn(_ : c::ModelEvent) -> Unit { () })
+    require(result is Ok(reply) && c::text(reply,"assistant_text")=="ok","slow prefill for "+protocol)
+  })
+}
+
+test "sse_timeout_provider_envelopes_allow_slow_prefill" (w : World) {
+  slow_prefill(w,"anthropic_messages","event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"a\"}}\n\n"+
+    "data: {\"type\":\"ping\"}\n\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+  slow_prefill(w,"openai_chat_completions","data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n")
+  for protocol in ["openai_responses","openai_codex_responses"] {
+    slow_prefill(w,protocol,"data: {\"type\":\"response.created\"}\n\ndata: {\"type\":\"response.in_progress\"}\n\n",
+      "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+  }
+}
+
+test "sse_timeout_reasoning_and_tools_activate_idle_limit" {
+  let emit = fn(_ : c::ModelEvent) -> Unit { () }
+  let a = stream("anthropic_messages",emit)
+  require(model_step(a,"{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"x\"}}") is StreamStep::Active,"thinking")
+  let r = stream("openai_responses",emit)
+  require(model_step(r,"{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"call\"}}") is StreamStep::Active,"tool")
+}

@@ -42,7 +42,7 @@ fn silence(w : World,secure : Bool,cert : String,key : String) -> Unit {
         match connect(w,u,"",stop,false) {
           Ok(conn) => {
             ready.send(1)
-            let result = receive(w,conn,stop)
+            let result = receive(w,conn,stop,stop.read_timeout_ms)
             release(w,conn,stop,false)
             done.send(clock_monotonic_us())
             require(result is Err("cancelled"),"silent read woken")

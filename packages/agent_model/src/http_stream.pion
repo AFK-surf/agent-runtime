@@ -10,18 +10,21 @@ import "base64"
 import "rand"
 import "flate"
 
+let STREAM_IDLE_TIMEOUT_MS : Int = 90000
+
 /// Only the worker touches the socket. Wake handles, never raw descriptors,
 /// cross threads; one `net::WakeHandle` interrupts plain and TLS waits alike.
 /// A cancellation that precedes registration is sticky.
 pub struct Cancellation {
   read_timeout_ms : Int
+  stream_idle_timeout_ms : Int
   pub stopped : AtomicInt
   plain : Mutex[Option[net::WakeHandle]]
 }
 
 pub fn cancellation() -> Cancellation {
   let none_tcp : Option[net::WakeHandle] = None
-  Cancellation::{read_timeout_ms:300000,stopped:AtomicInt::new(0),plain:Mutex::new(none_tcp)}
+  Cancellation::{read_timeout_ms:300000,stream_idle_timeout_ms:STREAM_IDLE_TIMEOUT_MS,stopped:AtomicInt::new(0),plain:Mutex::new(none_tcp)}
 }
 
 pub fn Cancellation::cancel(self : Cancellation,w : World) -> Unit {
@@ -85,10 +88,10 @@ fn release(w : World,socket : Connection,stop : Cancellation,keep_fd : Bool) -> 
 }
 
 /// The read timeout is an idle bound: it restarts with every read.
-fn receive(w : World,conn : Connection,stop : Cancellation) -> Result[Bytes,String] {
+fn receive(w : World,conn : Connection,stop : Cancellation,timeout_ms : Int) -> Result[Bytes,String] {
   match conn {
-    Tls(t) => tls_read(w,t.p,t.sess,stop.read_timeout_ms,stop)
-    Tcp(p) => plain_read_some(w,p,stop,clock_monotonic_us()/1000L+stop.read_timeout_ms.to_int64(),"read timeout")
+    Tls(t) => tls_read(w,t.p,t.sess,timeout_ms,stop)
+    Tcp(p) => plain_read_some(w,p,stop,clock_monotonic_us()/1000L+timeout_ms.to_int64(),"read timeout")
   }
 }
 
@@ -106,7 +109,7 @@ fn send_bytes(w : World,conn : Connection,data : Bytes,stop : Cancellation) -> R
 fn head(w : World,socket : Connection,stop : Cancellation) -> Result[(h::Response,String,Bytes),String] {
   let buf = StringBuilder::new()
   while buf.length()<=131072 {
-    let data = receive(w,socket,stop)?
+    let data = receive(w,socket,stop,stop.read_timeout_ms)?
     if data.length()==0 { return Err("unexpected EOF before response") }
     buf.write_bytes(data)
     let raw = buf.to_bytes()
@@ -186,7 +189,13 @@ pub struct Reply {
   pub body : String
 }
 
-fn websocket(w : World,conn : Connection,initial : Bytes,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Unit,String] {
+enum StreamStep {
+  Wait
+  Active
+  Stop
+}
+
+fn websocket(w : World,conn : Connection,initial : Bytes,body : String,stop : Cancellation,on_event : (String) -> StreamStep) -> Result[Unit,String] {
   let mask = rand::random_bytes(w,4)?
   let frame = ws::encode_message(ws::Message::Text(body),Some(mask.read_u32_be(0)))
   send_bytes(w,conn,frame,stop)?
@@ -194,7 +203,7 @@ fn websocket(w : World,conn : Connection,initial : Bytes,body : String,stop : Ca
   decoder.feed(initial)
   while !stop.cancelled() {
     match decoder.next_message() {
-      Ok(Some(ws::Message::Text(s))) => if on_event(s) { return Ok(()) }
+      Ok(Some(ws::Message::Text(s))) => if on_event(s) is StreamStep::Stop { return Ok(()) }
       Ok(Some(ws::Message::Ping(b))) => {
         let key = rand::random_bytes(w,4)?
         send_bytes(w,conn,ws::encode_message(ws::Message::Pong(b),Some(key.read_u32_be(0))),stop)?
@@ -202,7 +211,7 @@ fn websocket(w : World,conn : Connection,initial : Bytes,body : String,stop : Ca
       Ok(Some(ws::Message::Close(_))) => return Err("websocket closed")
       Ok(Some(_)) => ()
       Ok(None) => {
-        let next = receive(w,conn,stop)?
+        let next = receive(w,conn,stop,stop.read_timeout_ms)?
         if next.length()==0 { return Err("websocket EOF") }
         decoder.feed(next)
       }
@@ -214,15 +223,24 @@ fn websocket(w : World,conn : Connection,initial : Bytes,body : String,stop : Ca
 
 struct Sink {
   streaming : Bool
+  mut active : Bool
   parser : sse::SseParser
   body : StringBuilder
-  on_event : (String) -> Bool
+  on_event : (String) -> StreamStep
 }
 
 fn consume(s : Sink,b : Bytes) -> Result[Bool,String] {
   if s.streaming {
     match s.parser.feed_bytes(b) {
-      Ok(events) => { for event in events { if s.on_event(event.data) { return Ok(true) } } }
+      Ok(events) => {
+        for event in events {
+          match s.on_event(event.data) {
+            Wait => ()
+            Active => s.active=true
+            Stop => return Ok(true)
+          }
+        }
+      }
       Err(_) => return Err("invalid SSE response")
     }
   } else {
@@ -254,7 +272,10 @@ fn read_body(w : World,conn : Connection,stop : Cancellation,r : h::Response,ini
       }
       if consume(sink,b)? || left==0L || r.status==204 { return Ok(()) }
     }
-    b=receive(w,conn,stop)?
+    let timeout = if sink.streaming && sink.active {
+      stop.read_timeout_ms.min(stop.stream_idle_timeout_ms)
+    } else { stop.read_timeout_ms }
+    b=receive(w,conn,stop,timeout)?
     if b.length()==0 {
       if r.is_chunked() || left>0L { return Err("truncated response") }
       return Ok(())
@@ -263,7 +284,7 @@ fn read_body(w : World,conn : Connection,stop : Cancellation,r : h::Response,ini
   Err("cancelled")
 }
 
-fn exchange(w : World,conn : Connection,u : url::Url,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Reply,String] {
+fn exchange(w : World,conn : Connection,u : url::Url,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> StreamStep) -> Result[Reply,String] {
   let upgrade = u.scheme()=="ws" || u.scheme()=="wss"
   let path = u.path()+match u.query() { Some(q) => "?"+q; None => "" }
   let hs = [h::Header::new("Host",u.host_and_port())]
@@ -297,7 +318,7 @@ fn exchange(w : World,conn : Connection,u : url::Url,headers : json::Json,body :
   }
   let streamed = r.status<300 && r.header("content-type").unwrap_or("").starts_with("text/event-stream")
   let gzip = r.header("content-encoding").unwrap_or("")=="gzip"
-  let sink = Sink::{streaming:streamed && !gzip,parser:sse::SseParser::new(),body:StringBuilder::new(),on_event:on_event}
+  let sink = Sink::{streaming:streamed && !gzip,active:false,parser:sse::SseParser::new(),body:StringBuilder::new(),on_event:on_event}
   // Once a status has arrived, damage to the error body must not turn an
   // HTTP rejection into a retryable network failure.
   if read_body(w,conn,stop,r,rest,sink) is Err(e) {
@@ -314,11 +335,17 @@ fn exchange(w : World,conn : Connection,u : url::Url,headers : json::Json,body :
   Ok(Reply::{..reply,body:sink.body.to_string()})
 }
 
-pub fn request(w : World,address : String,unix_sock : String,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Reply,String] {
+fn stream_request(w : World,address : String,unix_sock : String,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> StreamStep) -> Result[Reply,String] {
   let socket = if address.starts_with("unix://") { address } else { unix_sock }
   let u = url::Url::parse(if address.starts_with("unix://") { "http://localhost/mcp" } else { address })?
   let conn = connect(w,u,socket,stop,true)?
   let reply = exchange(w,conn,u,headers,body,stop,on_event)
   release(w,conn,stop,false)
   reply
+}
+
+pub fn request(w : World,address : String,unix_sock : String,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Reply,String] {
+  stream_request(w,address,unix_sock,headers,body,stop,fn(data : String) -> StreamStep {
+    if on_event(data) { StreamStep::Stop } else { StreamStep::Active }
+  })
 }

@@ -133,10 +133,22 @@ fn ping(w : World,fd : Int,token : String) -> Result[(DaemonClient,json::Json),S
   Err("daemon handshake failed")
 }
 
+fn handshake_error(w : World,root : String,token : String) -> String {
+  if token=="" { return "daemon handshake failed" }
+  let fallback = "daemon handshake failed: live daemon rejected authentication (if upgrading from <=0.1.9 on Windows, stop the previous mar process or pass --no-daemon)"
+  let pid = match read_text(w,root+"/daemon.pid") { Ok(value) => value.trim(); Err(_) => return fallback }
+  if pid=="" { return fallback }
+  for i in 0..pid.length() {
+    let ch = pid.code_unit_at(i)
+    if ch<48 || ch>57 { return fallback }
+  }
+  "daemon handshake failed: live daemon PID "+pid+" rejected authentication (if upgrading from <=0.1.9 on Windows, stop it with Stop-Process -Id "+pid+" or the previous mar binary's `daemon stop`, or pass --no-daemon)"
+}
+
 pub fn DaemonClient::connect_control(w : World,root : String) -> Result[DaemonClient,String] {
   if dial_daemon(w,root) is Ok((fd,token)) {
-    let (cli,_) = ping(w,fd,token)?
-    return Ok(cli)
+    if ping(w,fd,token) is Ok((cli,_)) { return Ok(cli) }
+    return Err(handshake_error(w,root,token))
   }
   Err("daemon is not running")
 }
@@ -185,7 +197,12 @@ fn clear_stale_address(w : World,root : String) -> Result[Bool,String] {
   let locked = fs::try_lock(w,file)
   if locked is Ok(true) {
     let path = root+"/daemon.addr"
-    if fs::lstat(w,path) is Ok(meta) && meta.kind is fs::FileKind::File {
+    let meta = match fs::lstat(w,path) {
+      Ok(value) => value
+      // Another client may have cleared the address before we acquired the lock.
+      Err(_) => { fs::close(w,file)?; return Ok(true) }
+    }
+    if meta.kind is fs::FileKind::File {
       let removed = fs::remove_file(w,path)
       if removed.is_ok() { let _ = fs::remove_file(w,root+"/daemon.pid") }
       fs::close(w,file)?
@@ -215,7 +232,7 @@ pub fn DaemonClient::connect(w : World,root : String,start : Bool,executable : S
       stopped?
       wait_released(w,root)?
     } else if !start || token=="" || !clear_stale_address(w,root)? {
-      return Err("daemon handshake failed")
+      return Err(handshake_error(w,root,token))
     }
   } else if !start { return Err("daemon is not running") }
   let bin = if executable=="" { os::current_exe(w)? } else { executable }

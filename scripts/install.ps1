@@ -46,11 +46,31 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($package.Entries[0], $exe)
     } finally { $package.Dispose() }
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-    $destination = Join-Path (Get-Item -LiteralPath $Dir).FullName 'mar.exe'
+    $dirFull = (Get-Item -LiteralPath $Dir).FullName
+    $destination = Join-Path $dirFull 'mar.exe'
     $old = "$destination.old"
-    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $dirFull -File -Filter 'mar.exe.old*' -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $oldDaemonActive = $false
     $replacing = Test-Path -LiteralPath $destination -PathType Leaf
     if ($replacing) {
+        # Use the installed client while it still speaks the running daemon's protocol.
+        try {
+            $statusOut = & $destination daemon status 2>$null
+            if ($LASTEXITCODE -eq 0 -and $statusOut) {
+                $info = ($statusOut -join "`n") | ConvertFrom-Json
+                $isIdle = if ($null -eq $info.active_turns) {
+                    $info.active_sessions -eq 0
+                } else {
+                    $info.active_turns -eq 0 -and $info.attached_peers -eq 0
+                }
+                if ($isIdle) {
+                    & $destination daemon stop 2>$null | Out-Null
+                } else {
+                    $oldDaemonActive = $true
+                }
+            }
+        } catch {}
         # A previous daemon may still have the old image mapped.
         if (Test-Path -LiteralPath $old) { $old = "$old.$([guid]::NewGuid())" }
         [IO.File]::Move($destination, $old)
@@ -64,7 +84,11 @@ try {
         }
         throw
     }
-    if ($replacing) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+    if ($oldDaemonActive) {
+        Write-Warning "Active sessions were left running. If upgrading from <=0.1.9, wait for work to finish, then run & `"$old`" daemon stop or Stop-Process -Id <PID> for the old daemon."
+    } elseif ($replacing) {
+        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    }
     Write-Host "Installed mar $Version to $destination"
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force

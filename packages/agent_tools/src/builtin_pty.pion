@@ -311,15 +311,18 @@ pub fn send_input(w : World,job : json::Json,link : PtyLink,stop : m::Cancellati
     if secret.as_str() is Some(value) && value!="" { secrets.push(value) }
   }
   let size = fn() -> Int64 { match fs::stat(w,log) { Ok(meta) => meta.size; Err(_) => 0L } }
+  if stop.cancelled() { return Err("cancelled") }
   if !link.running() { return Err(PTY_NOT_RUNNING) }
   let before = size()
   if data!="" || eof {
     let msg = PtyInput::{data:data,eof:eof}
     // A full queue waits here, never inside the channel, so cancellation
-    // and the target's exit still end the call.
-    while !link.offer(msg)? {
+    // and the target's exit still end the call. Both are checked before
+    // every offer: a cancelled input never reaches the terminal.
+    while true {
       if stop.cancelled() { return Err("cancelled") }
       if !link.running() { return Err(PTY_NOT_RUNNING) }
+      if link.offer(msg)? { break }
       sleep_ms(w,10)
     }
   }

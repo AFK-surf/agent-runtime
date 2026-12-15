@@ -84,9 +84,14 @@ fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -
   let notices = s.pending_notices.copy()
   if confirm { notices.push(c::str("Call end to finish. Acknowledge any outstanding tools explicitly.")) }
   let cont = purpose=="Conversation" && !confirm && s.pending_continuation && input_ids.length()==0
+  let limits = c::field(s.selection,"limits")
+  let max_out = c::count(limits,"max_output_tokens")
+  let step_max_out = if purpose=="Conversation" {
+    c::step_max_output_tokens(c::effective_window(s),max_out,w.estimated_input_tokens)
+  } else { max_out }
   let step = c::obj([("step_id",c::str(step_id)),("purpose",c::str(purpose)),("input_ids",c::arr(input_ids)),
     ("tool_changes",c::arr(w.tool_changes)),("notices",c::arr(notices)),("outstanding",c::arr(w.outstanding)),
-    ("max_output_tokens",c::field(c::field(s.selection,"limits"),"max_output_tokens")),("input_budget",c::num(w.input_budget)),
+    ("max_output_tokens",c::num(step_max_out)),("input_budget",c::num(w.input_budget)),
     ("started_at_ms",c::num(w.now_ms)),("confirmation",c::flag(confirm)),("continuation",c::flag(cont))])
   r.log.commit([c::SessionEvent::StepStarted(step)])?
   let entries = if purpose=="Compaction" {
@@ -99,9 +104,12 @@ fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -
   } else if purpose=="Handoff" { c::handoff_request(s,step_id) }
   else { c::project(r.log.state,c::enabled(c::field(s.selection,"capabilities"),"image")) }
   phase(r,"requesting")
-  r.step_execution=r.execution
-  let body = m::wire(r.execution,entries,purpose,c::enabled(r.registry.policy,"text_only"))
-  r.ports.model.start(c::obj([("id",c::str(step_id)),("execution",r.execution),("body",body),("purpose",c::str(purpose))]))
+  let wire_exec = if step_max_out!=max_out {
+    c::put(r.execution,"limits",c::put(limits,"max_output_tokens",c::num(step_max_out)))
+  } else { r.execution }
+  r.step_execution=wire_exec
+  let body = m::wire(wire_exec,entries,purpose,c::enabled(r.registry.policy,"text_only"))
+  r.ports.model.start(c::obj([("id",c::str(step_id)),("execution",wire_exec),("body",body),("purpose",c::str(purpose))]))
   Ok(())
 }
 

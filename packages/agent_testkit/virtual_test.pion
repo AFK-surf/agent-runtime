@@ -739,3 +739,38 @@ fn explicit_wait_case() -> Result[Unit,String] {
 test "runner_reports_running_tools_on_wait_timeout" {
   if explicit_wait_case() is Err(e) { panic(e) }
 }
+
+fn output_budget_case() -> Result[Unit,String] {
+  let v = virtual()
+  let limits = c::obj([("context_window",c::num(262144L)),("max_output_tokens",c::num(65536L))])
+  let exec = c::put(c::put(c::field(config(),"execution"),"limits",limits),"protocol",c::str("openai_chat_completions"))
+  let r = runtime::open_session(v.ports(),c::put(config(),"execution",exec),tools::registry(c::obj()))?
+  let _ = r.rpc(input("prompt",1L))?
+  // Calibrate the prior usage anchor to include the pending prompt exactly.
+  let s = r.log.state
+  let anchor = c::obj([("tokens",c::num(200000L-c::entry_tokens(s.unconsumed_inputs[0]))),("offset",c::num(s.entries.length().to_int64()))])
+  r.log.state=c::SessionState::{..s,token_anchor:anchor}
+  require(c::estimate(r.log.state)==200000L,"calibrated input")
+  r.drive()?
+  require(v.models.length()==1 && c::text(v.models[0],"purpose")=="Conversation","no early compaction")
+  require(c::count(c::field(v.models[0],"body"),"max_tokens")==58048L,"chat wire limit")
+  require(c::count(c::field(c::field(v.models[0],"execution"),"limits"),"max_output_tokens")==58048L,"model port limit")
+  require(c::field(r.execution,"limits").eq(limits) && c::field(r.log.state.selection,"limits").eq(limits),"configuration intact")
+  let usage = c::obj([("input_tokens",c::num(210000L))])
+  reply(r,Ok(c::put(truncated("length"),"usage",usage)))?
+  require(v.models.length()==2 && c::text(v.models[1],"purpose")=="Compaction","maintenance after threshold")
+  require(c::count(c::field(v.models[1],"body"),"max_tokens")==65536L,"summary ignores conversation estimate")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  require(v.models.length()==3 && c::text(v.models[2],"purpose")=="Conversation","conversation resumes")
+  require(c::count(c::field(v.models[2],"body"),"max_tokens")==65536L,"full output restored")
+  let steps = logged(r,"StepStarted")
+  require(steps.length()==3 && c::count(steps[0],"input_budget")==245760L,"recorded budget")
+  require(c::count(steps[0],"max_output_tokens")==58048L && c::count(steps[1],"max_output_tokens")==65536L &&
+    c::count(steps[2],"max_output_tokens")==65536L,"recorded limits match requests")
+  r.log.close()
+  Ok(())
+}
+
+test "runtime_conversation_output_budget" {
+  if output_budget_case() is Err(e) { panic(e) }
+}

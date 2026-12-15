@@ -344,8 +344,8 @@ fn stream_request(w : World,address : String,unix_sock : String,headers : json::
   reply
 }
 
-pub fn request(w : World,address : String,unix_sock : String,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool) -> Result[Reply,String] {
+pub fn request(w : World,address : String,unix_sock : String,headers : json::Json,body : String,stop : Cancellation,on_event : (String) -> Bool,use_idle_timeout : Bool = true) -> Result[Reply,String] {
   stream_request(w,address,unix_sock,headers,body,stop,fn(data : String) -> StreamStep {
-    if on_event(data) { StreamStep::Stop } else { StreamStep::Active }
+    if on_event(data) { StreamStep::Stop } else if use_idle_timeout { StreamStep::Active } else { StreamStep::Wait }
   })
 }

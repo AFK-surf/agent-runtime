@@ -3,6 +3,7 @@ import "json"
 import "websocket" as ws
 import "url"
 import "dial"
+import "http1"
 
 fn execution(protocol : String) -> json::Json {
   c::obj([("protocol",c::str(protocol)),("model",c::str("test")),("base_url",c::str("https://example.com")),
@@ -58,6 +59,24 @@ fn read_header(w : World,fd : Int) -> String {
   raw
 }
 
+// Count body bytes already buffered with the headers, including decrypted TLS data.
+fn http_request_remaining(raw : String) -> Int {
+  if http1::parse_request(raw.to_bytes()) is Ok(http1::ParseStatus::Complete(req,n)) {
+    return n+req.content_length().unwrap_or(0L).to_int()-raw.length()
+  }
+  panic("invalid HTTP request header")
+}
+
+// Drain the POST before replying so Winsock does not reset the connection on close.
+fn read_http_request(w : World,fd : Int) -> Unit {
+  let mut remaining = http_request_remaining(read_header(w,fd))
+  while remaining>0 {
+    let chunk = tcp_read(w,fd,remaining.min(65536))
+    if chunk=="" { panic("incomplete HTTP request body") }
+    remaining-=chunk.length()
+  }
+}
+
 test "provider_websocket_and_http_connect" (w : World) {
   let listener = tcp_listen(w,"127.0.0.1",0)
   let port = tcp_local_port(w,listener)
@@ -99,11 +118,14 @@ test "provider_truncated_http_400" (w : World) {
   scope(w,fn(s : Scope) -> Unit {
     spawn(s,fn() -> Unit {
       let fd = tcp_accept(w,listener)
-      let _ = read_header(w,fd)
+      read_http_request(w,fd)
       let _ = tcp_write(w,fd,"HTTP/1.1 400 Bad Request\r\nX-Request-Id: req\r\nContent-Length: 44\r\n\r\n{")
       tcp_close(w,fd)
     })
-    let result = request(w,address,"",c::obj(),"",cancellation(),fn(_ : String) -> Bool { false })
+    // Force a second read even when the headers arrive together with body bytes.
+    let body = StringBuilder::new()
+    for i in 0..1024 { body.write_string("abcdefgh") }
+    let result = request(w,address,"",c::obj(),body.to_string(),cancellation(),fn(_ : String) -> Bool { false })
     require(result is Ok(reply) && reply.status==400 && reply.request_id=="req","lost 400 on truncated response")
   })
   tcp_close(w,listener)
@@ -536,7 +558,7 @@ fn incomplete_request(w : World,reason : String) -> Result[json::Json,json::Json
   scope(w,fn(s : Scope) -> Unit {
     spawn(s,fn() -> Unit {
       let fd = tcp_accept(w,listener)
-      let _ = read_header(w,fd)
+      read_http_request(w,fd)
       let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "+payload.length().to_string()+"\r\n\r\n"+payload)
       tcp_close(w,fd)
     })

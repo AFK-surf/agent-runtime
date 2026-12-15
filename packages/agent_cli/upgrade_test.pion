@@ -6,12 +6,12 @@ import "agent_shell" as shell
 // Keep the old lock after EOF to exercise the writer teardown interval.
 fn upgrade_case(w : World) -> Result[Unit,String] {
   let script =
-  #|import secrets, json, os, socket, subprocess, sys, tempfile, time
+  #|import hashlib, hmac, secrets, json, os, socket, subprocess, sys, tempfile, time
   #|win = os.name == 'nt'
   #|if win: import msvcrt
   #|else: import fcntl
   #|binary, version, protocol = sys.argv[1:]
-  #|def check(action, info, stop=False, upgrade=False, wrong_id=False):
+  #|def check(action, info, stop=False, upgrade=False, wrong_id=False, stale=False):
   #|    with tempfile.TemporaryDirectory(prefix="mar-upgrade-") as root:
   #|        env = dict(os.environ, MAR_HOME=root)
   #|        path = os.path.join(root, "daemon.addr" if win else "daemon.sock")
@@ -21,7 +21,11 @@ fn upgrade_case(w : World) -> Result[Unit,String] {
   #|            return subprocess.run(command(name), env=env, capture_output=True, timeout=6, check=True).stdout
   #|        with open(root + "/daemon.lock", "a") as lock, socket.socket(socket.AF_INET if win else socket.AF_UNIX) as server:
   #|            if win:
-  #|                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+  #|                if stale:
+  #|                    with open(root + "/daemon.pid", "w") as f:
+  #|                        f.write("0")
+  #|                else:
+  #|                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
   #|                server.bind(('127.0.0.1', 0))
   #|                token = secrets.token_hex(32)
   #|                with open(path, 'w') as f:
@@ -41,18 +45,26 @@ fn upgrade_case(w : World) -> Result[Unit,String] {
   #|                        req = json.loads(line)
   #|                        method = req["method"]
   #|                        if win and not methods:
-  #|                            assert req["params"]["token"] == token
+  #|                            nonce = req["params"]["nonce"]
+  #|                            assert len(nonce)==64 and len(bytes.fromhex(nonce))==32
+  #|                            def proof(role):
+  #|                                return hmac.new(token.encode(), (role+":"+nonce).encode(), hashlib.sha256).hexdigest()
+  #|                            assert hmac.compare_digest(req["params"]["token"], proof("client"))
   #|                        methods.append(method)
   #|                        assert method in ("daemon_ping", "daemon_stop")
   #|                        reply = dict(id=99 if wrong_id else req["id"], result=info if method=="daemon_ping" else {})
+  #|                        if win and len(methods)==1:
+  #|                            reply["result"] = dict(info, proof=proof("client" if stale else "server"))
   #|                        conn.sendall(json.dumps(reply).encode() + b"\n")
   #|                        if method=="daemon_stop":
   #|                            break
   #|                server.close()
-  #|                os.unlink(path)
+  #|                if not stale:
+  #|                    os.unlink(path)
   #|                if upgrade:
-  #|                    time.sleep(0.15)
-  #|                lock.close()
+  #|                    if not stale:
+  #|                        time.sleep(0.15)
+  #|                    lock.close()
   #|                out, err = child.communicate(timeout=8)
   #|                assert methods[0]=="daemon_ping" and methods.count("daemon_stop")==int(stop), methods
   #|                if upgrade:
@@ -77,6 +89,8 @@ fn upgrade_case(w : World) -> Result[Unit,String] {
   #|                    control("stop")
   #|legacy = dict(version="0.0.1", protocol=protocol, active_sessions=1)
   #|modern = dict(legacy, active_turns=0, attached_peers=0)
+  #|if win:
+  #|    check("start", dict(modern, version=version), upgrade=True, stale=True)
   #|check("status", legacy)
   #|check("stop", dict(legacy, protocol="old"), stop=True)
   #|for busy in (legacy, dict(modern, active_turns=1), dict(modern, attached_peers=1),

@@ -9,6 +9,7 @@ agent_model = { path = "../agent_model" }
 agent_runtime = { path = "../agent_runtime" }
 agent_store = { path = "../agent_store" }
 agent_tools = { path = "../agent_tools" }
+crypto = { workspace = true }
 diff = { workspace = true }
 json = { workspace = true }
 pion_auth = { workspace = true }

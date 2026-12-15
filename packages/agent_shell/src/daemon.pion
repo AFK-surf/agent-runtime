@@ -141,9 +141,14 @@ fn route(w : World,s : Scope,h : Hub,p : Peer,req : c::Request) -> Result[Unit,S
   let session = c::text(params,"session_id")
   if method=="daemon_ping" {
     let (turns,attached) = activity(h)
-    respond(w,h,p,req.id,Ok(c::obj([("version",c::str(VERSION)),("protocol",c::str(PROTOCOL)),("pid",c::num(os::pid(w).to_int64())),
+    let info = c::obj([("version",c::str(VERSION)),("protocol",c::str(PROTOCOL)),("pid",c::num(os::pid(w).to_int64())),
       ("uptime",c::num((clock_monotonic_us()-h.start)/1000000L)),("active_sessions",c::num(h.slots.length().to_int64())),
-      ("active_turns",c::num(turns)),("attached_peers",c::num(attached))])))
+      ("active_turns",c::num(turns)),("attached_peers",c::num(attached))])
+    let nonce = c::text(params,"nonce")
+    let result = if h.token!="" && valid_nonce(nonce) {
+      c::put(info,"proof",c::str(mac(h.token,"server:"+nonce)))
+    } else { info }
+    respond(w,h,p,req.id,Ok(result))
     return Ok(())
   }
   if method=="daemon_stop" {
@@ -232,7 +237,9 @@ fn read_peer(w : World,s : Scope,h : Hub,p : Peer) -> Unit {
     p.pending=p.pending.slice(n+1,p.pending.length())
     let parsed = c::parse_request(line,true)
     if !p.authenticated {
-      if parsed is Ok(first) && first.method=="daemon_ping" && c::text(first.params,"token")==h.token {
+      if parsed is Ok(first) && first.method=="daemon_ping" && clock_monotonic_us()<p.auth_deadline &&
+      valid_nonce(c::text(first.params,"nonce")) &&
+      verify_mac(h.token,"client:"+c::text(first.params,"nonce"),c::text(first.params,"token")) {
         p.authenticated=true
       } else { p.dead=true; return }
     }

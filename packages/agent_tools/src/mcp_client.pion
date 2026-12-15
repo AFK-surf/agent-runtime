@@ -53,7 +53,7 @@ fn mcp_rpc(w : World,server : json::Json,method : String,params : json::Json,sto
       return true
     }
     false
-  })
+  },false) // Progress notifications do not shorten the MCP read timeout.
   let reply = match response_status {
     Ok(reply) => reply
     Err(e) => {

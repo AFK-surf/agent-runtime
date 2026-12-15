@@ -86,7 +86,7 @@ fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -
   let cont = purpose=="Conversation" && !confirm && s.pending_continuation && input_ids.length()==0
   let limits = c::field(s.selection,"limits")
   let max_out = c::count(limits,"max_output_tokens")
-  let step_max_out = if purpose=="Conversation" {
+  let step_max_out = if purpose=="Conversation" || purpose=="Handoff" {
     c::step_max_output_tokens(c::effective_window(s),max_out,w.estimated_input_tokens)
   } else { max_out }
   let step = c::obj([("step_id",c::str(step_id)),("purpose",c::str(purpose)),("input_ids",c::arr(input_ids)),

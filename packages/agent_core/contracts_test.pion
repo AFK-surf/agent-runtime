@@ -176,3 +176,30 @@ test "handoff_request_appends_user_prompt" {
     require(!enabled(last,"runtime_generated") && !encode(arr(handoff)).contains("handoff-h1"),"no fabricated runtime.notice")
   }
 }
+
+fn budget_state(window : Int64,max_out : Int64) -> SessionState {
+  let limits = obj([("context_window",num(window)),("max_output_tokens",num(max_out))])
+  SessionState::{..active(),selection:obj([("limits",limits)])}
+}
+
+test "contracts_compaction_reserve_and_step_output" {
+  for pair in [(16000L,2000L),(128000L,8192L),(200000L,8192L),(128000L,16384L)] {
+    let (window,max_out) = pair
+    require(facts(budget_state(window,max_out),0L,[]).input_budget==window-max_out,"small output reserve")
+    require(step_max_output_tokens(window,max_out,window)==max_out,"small output unchanged")
+  }
+  let s = budget_state(262144L,65536L)
+  let w = facts(s,0L,[])
+  require(w.input_budget==245760L,"bounded reserve")
+  for pair in [(165000L,65536L),(192512L,65536L),(192513L,65535L),(195000L,63048L),(208000L,50048L),(208895L,49153L)] {
+    let (est,out) = pair
+    require(decide(s,DecisionWorld::{..w,estimated_input_tokens:est}) is Decision::StartStep("Conversation"),"below threshold")
+    require(step_max_output_tokens(262144L,65536L,est)==out,"step output")
+  }
+  require(decide(s,DecisionWorld::{..w,estimated_input_tokens:208896L}) is Decision::StartStep("Compaction"),"inclusive threshold")
+  require(step_max_output_tokens(262144L,65536L,250000L)==16384L,"reserve floor")
+  let capped = SessionState::{..s,context_config:obj([("context_cap",num(200000L))])}
+  require(effective_window(capped)==200000L && facts(capped,0L,[]).input_budget==183616L,"context cap")
+  require(step_max_output_tokens(effective_window(capped),65536L,150000L)==45904L,"capped wire")
+  require(step_max_output_tokens(66000L,65536L,0L)==65536L,"unknown input")
+}

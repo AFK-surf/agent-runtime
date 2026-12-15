@@ -34,13 +34,32 @@ pub fn outstanding(s : SessionState) -> Array[json::Json] {
   out
 }
 
-pub fn facts(s : SessionState,now : Int64,live : Array[String]) -> DecisionWorld {
-  let limits = field(s.selection,"limits")
-  let context = count(limits,"context_window")
+pub let COMPACTION_OUTPUT_RESERVE_CAP : Int64 = 16384L
+pub let WIRE_OUTPUT_SAFETY_MARGIN : Int64 = 4096L
+
+pub fn effective_window(s : SessionState) -> Int64 {
+  let context = count(field(s.selection,"limits"),"context_window")
   let cap = count(s.context_config,"context_cap",context)
-  let window = if context>cap { cap } else { context }
+  if context>cap { cap } else { context }
+}
+
+pub fn output_reserve(max_out : Int64) -> Int64 {
+  if max_out>COMPACTION_OUTPUT_RESERVE_CAP { COMPACTION_OUTPUT_RESERVE_CAP } else { max_out }
+}
+
+pub fn step_max_output_tokens(window : Int64,max_out : Int64,estimated_input : Int64) -> Int64 {
+  if max_out<=COMPACTION_OUTPUT_RESERVE_CAP || estimated_input<=0L { return max_out }
+  let safe_room = window-estimated_input-WIRE_OUTPUT_SAFETY_MARGIN
+  if safe_room>=max_out { return max_out }
+  let floor = output_reserve(max_out)
+  if safe_room>floor { safe_room } else { floor }
+}
+
+pub fn facts(s : SessionState,now : Int64,live : Array[String]) -> DecisionWorld {
+  let window = effective_window(s)
+  let max_out = count(field(s.selection,"limits"),"max_output_tokens")
   DecisionWorld::{now_ms:now,live_tools:live,tool_changes:[],outstanding:outstanding(s),
-    estimated_input_tokens:estimate(s),input_budget:window-count(limits,"max_output_tokens"),
+    estimated_input_tokens:estimate(s),input_budget:window-output_reserve(max_out),
     provider_retry_limit:count(s.context_config,"provider_retry_limit",10L),
     context_attempt_limit:count(s.context_config,"context_attempt_limit",3L),
     compact:"",background:false}

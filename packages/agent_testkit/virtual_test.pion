@@ -564,6 +564,24 @@ test "runner_dispatches_native_core_tools" {
   if native_inbound_case() is Err(e) { panic(e) }
 }
 
+fn native_envelope_case() -> Result[Unit,String] {
+  let shell = "{\"tool\":\"shell_run\",\"arguments\":{\"command\":\"echo hi\"}}"
+  let file = "{\"tool\":\"file_read\",\"arguments\":{\"path\":\"note.txt\"}}"
+  let direct = "{\"tool\":\"file_read\",\"action\":\"Read note\",\"arguments\":{\"path\":\"note.txt\"}}"
+  for row in [("call",shell,"shell.run","echo hi"),("call",file,"file.read","file.read note.txt"),("file_read",direct,"file.read","Read note")] {
+    let (name,raw,tool,label) = row
+    let (jobs,_) = run_raw(c::obj(),name,raw,false)?
+    require(jobs.length()==1 && c::text(jobs[0],"tool")==tool && c::text(jobs[0],"action")==label,"native envelope "+raw)
+  }
+  let (unknown,log) = run_raw(c::obj(),"call",direct.replace("file_read","unregistered_tool"),false)?
+  require(unknown.length()==0 && log.contains("Unknown tool"),"unknown name rejected")
+  Ok(())
+}
+
+test "runner_normalizes_native_names_in_envelopes" {
+  if native_envelope_case() is Err(e) { panic(e) }
+}
+
 fn native_wait_case() -> Result[Unit,String] {
   let (invs,_) = run_raw(c::obj(),"shell_run","{\"command\":\"make -j8\",\"wait\":180}",false)?
   require(invs.length()==1 && c::text(invs[0],"tool")=="shell.run","waited shell_run dispatched")

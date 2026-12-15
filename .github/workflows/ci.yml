@@ -225,7 +225,7 @@ jobs:
 
   check-windows:
     runs-on: windows-2025
-    timeout-minutes: 8
+    timeout-minutes: 6
     defaults:
       run:
         shell: bash

@@ -1,6 +1,5 @@
 import "agent_core" as c
 import "json"
-import "http1"
 
 fn sse_peer(w : World,initial : String,delay : Int,heartbeats : Int,finish : String,client : (String) -> Unit) -> Unit {
   let listener = tcp_listen(w,"127.0.0.1",0)
@@ -8,16 +7,7 @@ fn sse_peer(w : World,initial : String,delay : Int,heartbeats : Int,finish : Str
   scope(w,fn(s : Scope) -> Unit {
     spawn(s,fn() -> Unit {
       let fd = tcp_accept(w,listener)
-      // Drain the POST before replying so Winsock does not reset the connection on close.
-      let raw = read_header(w,fd)
-      if http1::parse_request(raw.to_bytes()) is Ok(http1::ParseStatus::Complete(req,n)) {
-        let mut remaining = n+req.content_length().unwrap_or(0L).to_int()-raw.length()
-        while remaining>0 {
-          let chunk = tcp_read(w,fd,remaining)
-          if chunk=="" { panic("incomplete SSE request body") }
-          remaining-=chunk.length()
-        }
-      } else { panic("invalid SSE request header") }
+      read_http_request(w,fd)
       let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"+initial)
       for i in 0..heartbeats {
         sleep_ms(w,delay)
@@ -46,6 +36,18 @@ fn sse_read(w : World,base : String,read_ms : Int,idle_ms : Int,expected : Strin
 test "sse_timeout_prefill_ignores_comments" (w : World) {
   sse_peer(w,": keep-alive\n\n",300,0,"data: done\n\n",fn(base : String) -> Unit {
     require(sse_read(w,base,2000,120,"done").is_ok(),"first event gets full read timeout")
+  })
+}
+
+test "mcp_sse_progress_keeps_read_timeout" (w : World) {
+  sse_peer(w,"data: progress\n\n",300,0,"data: done\n\n",fn(base : String) -> Unit {
+    let stop = Cancellation::{..cancellation(),read_timeout_ms:2000,stream_idle_timeout_ms:120}
+    let seen = StringBuilder::new()
+    let result = request(w,base+"/mcp","",c::obj(),"",stop,fn(data : String) -> Bool {
+      seen.write_string(data)
+      data=="done"
+    },false)
+    require(result.is_ok() && seen.to_string()=="progressdone","MCP waits through quiet work")
   })
 }
 

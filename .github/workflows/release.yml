@@ -104,7 +104,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: 6
+    timeout-minutes: ${{ startsWith(matrix.platform, 'windows-') && 5 || 3 }}
     env:
       TAG: ${{ needs.verify-tag.outputs.tag }}
       PLATFORM: ${{ matrix.platform }}
@@ -191,6 +191,12 @@ jobs:
           $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash
           "$hash  $zip" | Set-Content dist/SHA256SUMS -Encoding ascii
           ./scripts/install.ps1 -Version $env:TAG -FromDir dist -Dir "$env:RUNNER_TEMP/mar"
+          # Permit renaming while preventing in-place writes to the installed image.
+          $share = [IO.FileShare]::Read -bor [IO.FileShare]::Delete
+          $image = [IO.File]::Open("$env:RUNNER_TEMP/mar/mar.exe", 'Open', 'Read', $share)
+          try {
+            ./scripts/install.ps1 -Version $env:TAG -FromDir dist -Dir "$env:RUNNER_TEMP/mar"
+          } finally { $image.Dispose() }
           $version = & "$env:RUNNER_TEMP/mar/mar.exe" --version
           if ($LASTEXITCODE -ne 0 -or $version -cne "mar $($env:TAG.Substring(1)) (protocol=monoid-rpc/1)") { throw "Unexpected version $version" }
 

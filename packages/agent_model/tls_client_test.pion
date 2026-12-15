@@ -218,7 +218,9 @@ fn serve_tls_once(w : World,listener : Int) -> Result[Unit,String] {
         _ => ()
       }
     }
-    if request.to_string().ends_with("\r\n\r\nping") {
+    let raw = request.to_string()
+    if raw.contains("\r\n\r\n") && http_request_remaining(raw)==0 {
+      check_tls(raw.ends_with("\r\n\r\nping"),"unexpected HTTPS request body")
       match server.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_bytes()) {
         Ok(rec) => {
           let _ = plain_write_all(w,p,rec.concat(server.close()),stop,deadline)

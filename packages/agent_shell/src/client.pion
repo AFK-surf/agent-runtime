@@ -6,6 +6,7 @@ import "proc"
 import "dial"
 import "net"
 import "rand"
+import "crypto"
 
 fn prepare(w : World,fd : Int) -> Bool {
   fd>=0 && tcp_set_nonblock(w,fd,true)
@@ -98,12 +99,33 @@ fn compatible(reply : json::Json) -> Bool {
   reply.get_i64("id")==Some(0L) && c::text(info,"version")==VERSION && c::text(info,"protocol")==PROTOCOL
 }
 
+fn valid_nonce(nonce : String) -> Bool {
+  nonce.length()==64 && crypto::hex_to_bytes(nonce).is_some()
+}
+
+fn mac(secret : String,message : String) -> String {
+  crypto::hmac_sha256_hex(secret.to_bytes(),message.to_bytes())
+}
+
+fn verify_mac(secret : String,message : String,value : String) -> Bool {
+  value.length()==64 && crypto::constant_time_eq(mac(secret,message).to_bytes(),value.to_bytes())
+}
+
 fn ping(w : World,fd : Int,token : String) -> Result[(DaemonClient,json::Json),String] {
   let cli = client(w,fd)?
-  let auth = if token=="" { c::obj() } else { c::obj([("token",c::str(token))]) }
+  let nonce = if token=="" { "" } else {
+    match rand::random_hex(w,32) {
+      Ok(value) => value
+      Err(e) => { cli.close(w); return Err(e.to_string()) }
+    }
+  }
+  let auth = if token=="" { c::obj() } else {
+    c::obj([("nonce",c::str(nonce)),("token",c::str(mac(token,"client:"+nonce)))])
+  }
   if cli.send(w,c::num(0L),"daemon_ping",auth).is_ok() && cli.receive(w,3000) is Ok(Some(reply)) {
     let info = c::field(reply,"result")
-    if reply.get_i64("id")==Some(0L) && reply.get("error").is_none() && c::text(info,"version")!="" && c::text(info,"protocol")!="" {
+    if reply.get_i64("id")==Some(0L) && reply.get("error").is_none() && c::text(info,"version")!="" && c::text(info,"protocol")!="" &&
+    (token=="" || verify_mac(token,"server:"+nonce,c::text(info,"proof"))) {
       return Ok((cli,reply))
     }
   }
@@ -144,7 +166,8 @@ fn wait_released(w : World,root : String) -> Result[Unit,String] {
   let until = clock_monotonic_us()+5000000L
   let mut delay = 5
   while clock_monotonic_us()<until {
-    if !fs::try_exists(w,endpoint(root))? {
+    // Windows can deny stat while the old address is pending deletion.
+    if fs::try_exists(w,endpoint(root)) is Ok(false) {
       let file = open_lock(w,root+"/daemon.lock")?
       let locked = fs::try_lock(w,file)
       fs::close(w,file)?
@@ -156,21 +179,44 @@ fn wait_released(w : World,root : String) -> Result[Unit,String] {
   Err("timed out waiting for the old daemon to release its socket and lock")
 }
 
+// Hold the same lock as the publisher until both stale files are gone.
+fn clear_stale_address(w : World,root : String) -> Result[Bool,String] {
+  let file = open_lock(w,root+"/daemon.lock")?
+  let locked = fs::try_lock(w,file)
+  if locked is Ok(true) {
+    let path = root+"/daemon.addr"
+    if fs::lstat(w,path) is Ok(meta) && meta.kind is fs::FileKind::File {
+      let removed = fs::remove_file(w,path)
+      if removed.is_ok() { let _ = fs::remove_file(w,root+"/daemon.pid") }
+      fs::close(w,file)?
+      removed?
+      return Ok(true)
+    }
+  }
+  fs::close(w,file)?
+  let _ = locked?
+  Ok(false)
+}
+
 pub fn DaemonClient::connect(w : World,root : String,start : Bool,executable : String = "") -> Result[DaemonClient,String] {
   if dial_daemon(w,root) is Ok((fd,token)) {
-    let (cli,reply) = ping(w,fd,token)?
-    if compatible(reply) { return Ok(cli) }
-    let info = c::field(reply,"result")
-    if !start || !idle(info) {
+    let handshake = ping(w,fd,token)
+    if handshake is Ok((cli,reply)) {
+      if compatible(reply) { return Ok(cli) }
+      let info = c::field(reply,"result")
+      if !start || !idle(info) {
+        cli.close(w)
+        let why = if start { "sessions or turns may be active; wait for them to finish or run mar daemon stop" }
+        else { "run mar daemon start to upgrade" }
+        return Err("daemon "+c::text(info,"version")+" ("+c::text(info,"protocol")+"), expected "+VERSION+" ("+PROTOCOL+"); "+why)
+      }
+      let stopped = stop_idle(w,cli)
       cli.close(w)
-      let why = if start { "sessions or turns may be active; wait for them to finish or run mar daemon stop" }
-      else { "run mar daemon start to upgrade" }
-      return Err("daemon "+c::text(info,"version")+" ("+c::text(info,"protocol")+"), expected "+VERSION+" ("+PROTOCOL+"); "+why)
+      stopped?
+      wait_released(w,root)?
+    } else if !start || token=="" || !clear_stale_address(w,root)? {
+      return Err("daemon handshake failed")
     }
-    let stopped = stop_idle(w,cli)
-    cli.close(w)
-    stopped?
-    wait_released(w,root)?
   } else if !start { return Err("daemon is not running") }
   let bin = if executable=="" { os::current_exe(w)? } else { executable }
   let opts = proc::spawn_options()

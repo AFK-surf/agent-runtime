@@ -46,8 +46,25 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($package.Entries[0], $exe)
     } finally { $package.Dispose() }
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-    $destination = Join-Path $Dir 'mar.exe'
-    Copy-Item -LiteralPath $exe -Destination $destination -Force
+    $destination = Join-Path (Get-Item -LiteralPath $Dir).FullName 'mar.exe'
+    $old = "$destination.old"
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+    $replacing = Test-Path -LiteralPath $destination -PathType Leaf
+    if ($replacing) {
+        # A previous daemon may still have the old image mapped.
+        if (Test-Path -LiteralPath $old) { $old = "$old.$([guid]::NewGuid())" }
+        [IO.File]::Move($destination, $old)
+    }
+    try {
+        Copy-Item -LiteralPath $exe -Destination $destination -Force
+    } catch {
+        if ($replacing) {
+            Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+            [IO.File]::Move($old, $destination)
+        }
+        throw
+    }
+    if ($replacing) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
     Write-Host "Installed mar $Version to $destination"
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force

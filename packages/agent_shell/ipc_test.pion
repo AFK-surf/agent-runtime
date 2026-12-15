@@ -1,4 +1,5 @@
 import "rand"
+import "fs"
 import "agent_core" as c
 
 fn pair_case(w : World,s : Scope,method : String,valid : Bool) -> Result[Unit,String] {
@@ -6,11 +7,13 @@ fn pair_case(w : World,s : Scope,method : String,valid : Bool) -> Result[Unit,St
   let (left,right) = loopback_pair(w)?
   spawn(s,fn() -> Unit { let _ = serve(w,"",-1,right,token) })
   let cli = client(w,left)?
-  let supplied = if valid || method!="daemon_ping" { token } else { "wrong" }
-  cli.send(w,c::num(0L),method,c::obj([("token",c::str(supplied))]))?
+  let nonce = rand::random_hex(w,32)?
+  let supplied = mac(token,if valid || method!="daemon_ping" { "client:"+nonce } else { "server:"+nonce })
+  cli.send(w,c::num(0L),method,c::obj([("nonce",c::str(nonce)),("token",c::str(supplied))]))?
   let reply = cli.receive(w,3000)
   cli.close(w)
-  if valid && reply is Ok(Some(info)) && compatible(info) { return Ok(()) }
+  if valid && reply is Ok(Some(info)) && compatible(info) &&
+  verify_mac(token,"server:"+nonce,c::text(c::field(info,"result"),"proof")) { return Ok(()) }
   if !valid && reply is Err("daemon disconnected") { return Ok(()) }
   Err("unexpected loopback authentication result")
 }
@@ -22,4 +25,81 @@ test "loopback_pair_checks_token_before_dispatch" (w : World) {
       if pair_case(w,s,"daemon_ping",valid) is Err(e) { panic(e) }
     }
   })
+}
+
+fn reflected_proof(w : World,s : Scope) -> Result[Unit,String] {
+  let secret = rand::random_hex(w,32)?
+  let (left,right) = loopback_pair(w)?
+  spawn(s,fn() -> Unit {
+    let peer = match client(w,right) { Ok(value) => value; Err(e) => panic(e) }
+    if peer.receive(w,3000) is Ok(Some(req)) {
+      let params = c::field(req,"params")
+      let nonce = c::text(params,"nonce")
+      let token = c::text(params,"token")
+      require(valid_nonce(nonce) && verify_mac(secret,"client:"+nonce,token),"invalid client MAC")
+      let info = c::obj([("version",c::str(VERSION)),("protocol",c::str(PROTOCOL)),("proof",c::str(token))])
+      let line = c::encode(c::obj([("id",c::num(0L)),("result",info)]))+"\n"
+      let _ = tcp_write(w,right,line)
+      require(peer.wait_closed(w,3000).is_ok(),"client must close on wrong proof")
+    } else { panic("missing client ping") }
+    peer.close(w)
+  })
+  require(ping(w,left,secret) is Err("daemon handshake failed"),"reflected client proof accepted")
+  Ok(())
+}
+
+test "loopback_rejects_wrong_server_proof" (w : World) {
+  scope(w,fn(s : Scope) -> Unit {
+    if reflected_proof(w,s) is Err(e) { panic(e) }
+  })
+}
+
+fn unauthenticated_case(w : World,s : Scope,oversized : Bool) -> Result[Unit,String] {
+  let secret = rand::random_hex(w,32)?
+  let (left,right) = loopback_pair(w)?
+  spawn(s,fn() -> Unit { let _ = serve(w,"",-1,right,secret) })
+  let cli = client(w,left)?
+  let start = clock_monotonic_us()
+  if oversized {
+    let body = StringBuilder::new()
+    for i in 0..4097 { body.write_string("x") }
+    let _ = tcp_write(w,left,body.to_string())
+  }
+  let closed = cli.wait_closed(w,if oversized { 1500 } else { 5000 })
+  cli.close(w)
+  closed?
+  require(oversized || clock_monotonic_us()-start>=3000000L,"premature auth timeout")
+  Ok(())
+}
+
+test "loopback_sweeps_idle_and_rejects_oversized_unterminated_ping" (w : World) {
+  scope(w,fn(s : Scope) -> Unit {
+    for oversized in [true,false] {
+      if unauthenticated_case(w,s,oversized) is Err(e) { panic(e) }
+    }
+  })
+}
+
+fn stale_case(w : World,root : String) -> Result[Unit,String] {
+  let addr = root+"/daemon.addr"
+  let pid = root+"/daemon.pid"
+  fs::write_atomic(w,addr,"{}".to_bytes())?
+  fs::write_atomic(w,pid,"0".to_bytes())?
+  let lock = open_lock(w,root+"/daemon.lock")?
+  require(fs::try_lock(w,lock)?,"fixture lock")
+  require(!clear_stale_address(w,root)? && fs::try_exists(w,addr)? && fs::try_exists(w,pid)?,"live endpoint removed")
+  fs::close(w,lock)?
+  require(clear_stale_address(w,root)? && !fs::try_exists(w,addr)? && !fs::try_exists(w,pid)?,"stale files retained")
+  Ok(())
+}
+
+test "loopback_stale_cleanup_requires_daemon_lock" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-stale-*") {
+    Ok(dir) => {
+      let result = stale_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(_) => panic("temp directory")
+  }
 }

@@ -1,0 +1,26 @@
+import "agent_core" as c
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+
+fn handoff_budget_case() -> Result[Unit,String] {
+  let v = virtual()
+  let limits = c::obj([("context_window",c::num(262144L)),("max_output_tokens",c::num(65536L))])
+  let exec = c::put(c::put(c::field(config(),"execution"),"limits",limits),"protocol",c::str("openai_chat_completions"))
+  let r = runtime::open_session(v.ports(),c::put(config(),"execution",exec),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  let s = r.log.state
+  let anchor = c::obj([("tokens",c::num(208896L)),("offset",c::num(s.entries.length().to_int64()))])
+  r.log.state=c::SessionState::{..s,token_anchor:anchor}
+  r.handle(c::Request::{id:c::num(2L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+  require(v.models.length()==2 && c::text(v.models[1],"purpose")=="Handoff","handoff step")
+  require(c::count(c::field(v.models[1],"body"),"max_tokens")==49152L,"handoff wire limit")
+  require(c::count(logged(r,"StepStarted")[1],"max_output_tokens")==49152L,"handoff recorded limit")
+  require(c::field(r.execution,"limits").eq(limits),"handoff preserves configured limits")
+  r.log.close()
+  Ok(())
+}
+
+test "runtime_handoff_output_budget" {
+  if handoff_budget_case() is Err(e) { panic(e) }
+}

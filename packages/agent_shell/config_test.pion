@@ -375,6 +375,7 @@ test "default_prompt_names_call_contract" {
   require(prompt.starts_with("# Workflow\n") && prompt.contains("\n# Tools\n") && prompt.contains("\n# Verification\n"),"default prompt has three sections")
   require(prompt.contains("`call`") && prompt.contains("tool.help"),"default prompt names the call contract")
   require(prompt.contains("file_read") && prompt.contains("file_edit") && prompt.contains("file_grep") && prompt.contains("file_glob") && prompt.contains("shell_run") && prompt.contains("parallel"),"default prompt names native tools")
+  require(prompt.contains("images") && prompt.contains("PNG/JPEG/GIF/WebP"),"default prompt names file_read image formats")
   require(prompt.contains("numbered lines") && prompt.contains("48 KiB") && prompt.contains("edits[]") && prompt.contains("no line-number prefixes"),"default prompt names numbered reads and batched edits")
   require(prompt.contains("`start_line`/`line_count`, not `sed`/`head`") && prompt.contains("merge same-file edits"),"default prompt steers ranged reads and merged edits")
   require(prompt.contains("in parallel in one turn") && prompt.contains("edits to different files"),"default prompt allows parallel edits")

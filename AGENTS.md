@@ -13,11 +13,11 @@
 
 ## Dependencies & Toolchain
 - Pin the compiler in `TOOLCHAIN` and resolve it via `sh scripts/ensure-pionc.sh --env`.
-- Reuse `AFK-surf/pion` `std/*` (`std/fs`, `std/proc`, `std/tls`, `std/dial`, `std/net`, `std/json`) and `AFK-surf/pion-packages` (`json`, `uuid`, `crypto`, `base64`, `url`, `http1`, `sse`, `websocket`, `zstd`, `glob`, `regex`, `flate`) rather than reimplementing standard protocols or codecs.
+- Reuse `AFK-surf/pion` `std/*` (`std/fs`, `std/proc`, `std/tls` (tests only), `std/dial`, `std/net`, `std/json`) and `AFK-surf/pion-packages` (`tls13`, `webpki_roots`, `json`, `uuid`, `crypto`, `base64`, `url`, `http1`, `sse`, `websocket`, `zstd`, `glob`, `regex`, `flate`) rather than reimplementing standard protocols or codecs.
 - Never commit build artifacts (`.o`, `.a`, `.obj`, `.exe`, binaries) or credentials/real emails.
 
 ## Testing & CI
-- Tests are deterministic: virtual tests use `agent_testkit` ports with zero real disk, network, sleep, or subprocesses; real-adapter tests cover real `fsync`/`flock`, real process groups (`SIGKILL`), real `TlsWaker` cancellation, and real model/MCP end-to-end flows separately.
+- Tests are deterministic: virtual tests use `agent_testkit` ports with zero real disk, network, sleep, or subprocesses; real-adapter tests cover real `fsync`/`flock`, real process groups (`SIGKILL`), real `net::WakeHandle` cancellation, and real model/MCP end-to-end flows separately.
 - Test terminal state with synthetic events. Exercise the built binary with `std/proc` PTYs, `tuitest` cell snapshots and the local daemon/model fixture. Do not use `debug_assert` in `*_test.pion`. Use a `require` helper or propagate errors to `panic` so checks stay active in release builds.
 - Local fast-check loop during iteration: `pionc check --json` and `pionc test --json --package <pkg> --filter <name>`. Run full `pionc fmt --check`, `pionc check --json`, `pionc test --json`, and `pionc build` before pushing.
 - CI enforces a hard 3-minute job timeout and a 60-second duration warning. Do not split jobs or raise timeouts to work around slow checks.

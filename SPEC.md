@@ -37,7 +37,7 @@
 |---|---|---|
 | 原子落盘与文件锁 | `std/fs` (`fs::sync`, `fs::try_lock`, `fs::open_append`, `fs::seek`, `fs::rename`, `fs::create_new`) | POSIX `flock` + Windows `LockFileEx` 已内置 |
 | 子进程与进程组回收 | `std/proc` (`SpawnOptions { new_process_group, kill_group_on_reap, clear_env, env_set }`, `pid_signal`, `pid_terminate`, `pid_wait_exit`) | 天然支持 `shell.run` 独立进程组与取消杀整组 |
-| 可中断 HTTPS/SSE/WS 与 Unix Socket | `std/dial` + `std/tls` (`TlsWaker` + `tls_waker_wake`) + `std/net` + `pion-packages/{http1,sse,websocket,url}` | `std/fetch::send_stream` 尚无跨线程 cancel waker 且不支持 `unix://`；因此在 `agent_model` 中直接基于 `std/tls` (`TlsWaker`) + `http1` + `sse` + `websocket` + `std/fetch/proxy` 逻辑实现**毫秒级可取消流式客户端 + Unix Socket MCP 传输** |
+| 可中断 HTTPS/SSE/WS 与 Unix Socket | `std/dial` + `std/net` + `pion-packages/{tls13,webpki_roots,http1,sse,websocket,url}` | TLS 1.3 在非阻塞 TCP 上运行，默认使用 Mozilla 根证书，按线程惰性加载并缓存。`SSL_CERT_FILE` 可追加 PEM 格式的 CA，按路径缓存。 |
 | 段压缩 | `pion-packages/zstd`（`ZstdCompressor`、`decompress_with_limits`） | 采用 **RFC 8878 多独立帧 `.jsonl.zst`**（每帧最多 1 MiB 未压缩数据，level 3 + xxHash64 校验），标准 `zstd -d` 100% 兼容，同时将压缩/解压峰值内存压在 `< 16 MiB` 内 |
 | 编解码与检索 | `pion-packages/{json,uuid,crypto,base64,glob,regex}` | 含 ULID（`uuid`）、SHA-256（`crypto`）、`.gitignore` 语义（`glob`） |
 
@@ -61,7 +61,7 @@ AFK-surf/agent-runtime/
 │   │   ├── query.pion         # 反向 tail 恢复、snapshot 定位、环形 buffer O(limit) 分页
 │   │   └── recovery.pion      # snapshot migration + 增量 fold + 恢复诊断
 │   ├── agent_model/       # ModelGateway + 4 协议适配器 + 可取消流式传输
-│   │   ├── http_stream.pion   # 基于 std/tls(TlsWaker)+http1+sse+websocket 的流式客户端
+│   │   ├── http_stream.pion   # 基于 tls13+http1+sse+websocket 的流式客户端
 │   │   ├── gateway.pion       # 唯一 ModelGateway 端口与重试/错误分类
 │   │   ├── anthropic.pion     # Anthropic Messages API 适配器
 │   │   ├── responses.pion     # OpenAI Responses API 适配器
@@ -291,7 +291,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
 仅 Anthropic 需要把缓存读和缓存写加进输入总量。OpenAI 系列的 `input_tokens` 或 `prompt_tokens` 已包含缓存，禁止重复累加。
 
 ### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
-- 传输层基于 `std/tls` `TlsWaker` 实现：收到 `cancel` 时立刻调用 `tls_waker_wake` 中断阻塞中的读操作，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
+- TCP 与 TLS 共用 `net::WakeHandle`，收到 `cancel` 时立刻调用 `net::waker_wake` 中断握手或读写等待，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
 - 错误直接输出结构化 `FailureReason`（与宿主逐项对应：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
 - HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 402 或供应商 code/type 为 `insufficient_quota`、`quota_exceeded` 时优先上报不可重试的 `rate_limit`，包括 HTTP 429，由宿主换号。其余 429 均为可重试的 `rate_limit`，即使文案包含 too many tokens 也不触发压缩。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由宿主处理。临时限流、过载、普通 429、529、5xx 和网络中断按上限退避重试。
 
@@ -501,7 +501,7 @@ sequenceDiagram
 - **真实组件综合套件（一次性隔离沙箱）**：
   - 真实 `fs::sync` + `fs::try_lock` 跨进程双会话并发不冲突、同会话双写者被拒；
   - 真实进程组 `SIGKILL` 4 个崩溃窗口验证（附外部副作用计数器严格等于 1）；
-  - 真实 `TlsWaker` 静音挂起流毫秒级取消测试（`< 200 ms` 返回）；
+  - 真实 `net::WakeHandle` 静音挂起流毫秒级取消测试（`< 200 ms` 返回）；
   - 真实模型端到端（至少 2 次相互依赖工具调用 + 真实 MCP 调用 + 重启后接着做）；
   - 宿主双引擎（Node ↔ Pion）进行中 turn 热交接黑盒验收。
 - **性能门槛（Release 独立按需验收，`[PERF-03]`、`[PERF-04]`）**：
@@ -524,7 +524,7 @@ sequenceDiagram
 ## 12. 分期交付路线（按完整产品功能切片）
 
 1. **Milestone 1：独立完整可用的 `AFK-surf/agent-runtime`**
-   - 交付 `agent_core` + `agent_store` + `agent_model`（4 协议适配器 + `TlsWaker` 流式客户端）+ `agent_tools`（全部内置工具 + Unix/HTTP MCP 客户端）+ `agent_runtime` + `agent_cli`（`monoid-rpc` 与 `run`）+ `agent_testkit` 虚拟/真实全套验收。
+   - 交付 `agent_core` + `agent_store` + `agent_model`（4 协议适配器 + `net::WakeHandle` 流式客户端）+ `agent_tools`（全部内置工具 + Unix/HTTP MCP 客户端）+ `agent_runtime` + `agent_cli`（`monoid-rpc` 与 `run`）+ `agent_testkit` 虚拟/真实全套验收。
    - **完成定义（DoD）**：独立 CLI 跑通真实模型多步工具任务 + 真实宿主 MCP 调用 + `SIGKILL` 4 窗口不重放验收 + 异构评审（Opus ↔ Astra）零 P0/P1。
 2. **Milestone 2：宿主一等原生运行时接入**
    - 在同一个功能 PR 中接入 Node 和 Pion 双引擎驱动、进程托管器双向热交接、全部供应商与本地模型路由、OAuth 凭据下发和客户端枚举。

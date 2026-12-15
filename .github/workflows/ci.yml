@@ -80,6 +80,17 @@ jobs:
       - name: Run locked workspace and CLI checks
         run: bash scripts/check.sh
 
+      - name: Build and verify static Linux CLI
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          eval "$(sh scripts/ensure-pionc.sh --env)"
+          mkdir -p dist
+          CC=musl-gcc pionc build --release --strip --locked --target amd64_sysv-musl packages/agent_cli -o dist/mar-musl
+          pionc diag deps dist/mar-musl --static
+          sh scripts/check-cli-links.sh --static dist/mar-musl
+          ./dist/mar-musl --version
+
       - name: Save pinned Pion toolchain
         if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.pion.outputs.toolchain-hit != 'true' && steps.toolchain-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

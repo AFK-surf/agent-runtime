@@ -89,9 +89,11 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-24.04
             cas: linux-x64
+            target: amd64_sysv-musl
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             cas: linux-arm64
+            target: arm64-musl
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 3
     env:
@@ -153,13 +155,27 @@ jobs:
             pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
             pion-cas-${{ matrix.cas }}-v1-${{ hashFiles('TOOLCHAIN') }}-
 
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+
       - name: Build and check mar
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           eval "$(sh scripts/ensure-pionc.sh --env)"
           if [ "$PION_BUILD_SHA" != "$(cat TOOLCHAIN)" ]; then echo "Expected the pinned Pion toolchain" >&2; exit 1; fi
           mkdir -p dist/bin
-          pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar
-          sh scripts/check-cli-links.sh dist/bin/mar
+          if [ "$RUNNER_OS" = Linux ]; then
+            CC=musl-gcc pionc build --release --strip --locked --target "$TARGET" packages/agent_cli -o dist/bin/mar
+            pionc diag deps dist/bin/mar --static
+            sh scripts/check-cli-links.sh --static dist/bin/mar
+          else
+            pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar
+            sh scripts/check-cli-links.sh dist/bin/mar
+          fi
           ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
 
       - name: Package

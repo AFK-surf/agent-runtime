@@ -1,7 +1,6 @@
 import "agent_core" as c
 import "json"
 import "net"
-import "tls"
 import "dial"
 import "http1" as h
 import "sse"
@@ -12,25 +11,21 @@ import "rand"
 import "flate"
 
 /// Only the worker touches the socket. Wake handles, never raw descriptors,
-/// cross threads. A cancellation that precedes registration is sticky.
+/// cross threads; one `net::WakeHandle` interrupts plain and TLS waits alike.
+/// A cancellation that precedes registration is sticky.
 pub struct Cancellation {
   read_timeout_ms : Int
   pub stopped : AtomicInt
-  wake : Mutex[Option[tls::TlsWaker]]
   plain : Mutex[Option[net::WakeHandle]]
 }
 
 pub fn cancellation() -> Cancellation {
-  let none_tls : Option[tls::TlsWaker] = None
   let none_tcp : Option[net::WakeHandle] = None
-  Cancellation::{read_timeout_ms:300000,stopped:AtomicInt::new(0),wake:Mutex::new(none_tls),plain:Mutex::new(none_tcp)}
+  Cancellation::{read_timeout_ms:300000,stopped:AtomicInt::new(0),plain:Mutex::new(none_tcp)}
 }
 
 pub fn Cancellation::cancel(self : Cancellation,w : World) -> Unit {
   self.stopped.store(1)
-  let t = self.wake.lock()
-  if t is Some(handle) { let _ = tls::tls_waker_wake(w,handle) }
-  self.wake.unlock()
   let p = self.plain.lock()
   if p is Some(handle) { let _ = net::waker_wake(w,handle) }
   self.plain.unlock()
@@ -46,10 +41,15 @@ struct Plain {
 
 enum Connection {
   Tcp(Plain)
-  Tls(tls::TlsConn)
+  Tls(Secure)
 }
 
-fn plain(w : World,fd : Int,stop : Cancellation) -> Result[Connection,String] {
+struct Secure {
+  p : Plain
+  sess : TlsSession
+}
+
+fn plain(w : World,fd : Int,stop : Cancellation) -> Result[Plain,String] {
   let p = match net::poller_new(w) {
     Ok(v) => v
     Err(e) => { tcp_close(w,fd); return Err(e) }
@@ -65,7 +65,7 @@ fn plain(w : World,fd : Int,stop : Cancellation) -> Result[Connection,String] {
   }
   let _ = stop.plain.lock()
   stop.plain.unlock(Some(wake))
-  Ok(Connection::Tcp(Plain::{fd:fd,poller:p,wake:wake}))
+  Ok(Plain::{fd:fd,poller:p,wake:wake})
 }
 
 fn release(w : World,socket : Connection,stop : Cancellation,keep_fd : Bool) -> Unit {
@@ -78,61 +78,29 @@ fn release(w : World,socket : Connection,stop : Cancellation,keep_fd : Bool) -> 
       if !keep_fd { tcp_close(w,p.fd) }
     }
     Tls(t) => {
-      let _ = stop.wake.lock()
-      stop.wake.unlock(None)
-      tls::tls_close(w,t)
+      tls_close(w,t.p,t.sess,stop)
+      release(w,Connection::Tcp(t.p),stop,keep_fd)
     }
   }
 }
 
+/// The read timeout is an idle bound: it restarts with every read.
 fn receive(w : World,conn : Connection,stop : Cancellation) -> Result[Bytes,String] {
-  let out = StringBuilder::new()
-  while !stop.cancelled() {
-    match conn {
-      Tls(t) => {
-        match tls::tls_read_bytes_result(w,t,65536,stop.read_timeout_ms) {
-          Data(b) => return Ok(b)
-          Eof => return Ok(Bytes::new(0))
-          Woken => continue
-          Timeout => return Err("read timeout")
-          Error(e) => return Err(e)
-        }
-      }
-      Tcp(p) => {
-        match net::tcp_read_nb_result(w,p.fd,out,65536) {
-          Bytes(_) => return Ok(out.take_bytes())
-          Eof => return Ok(Bytes::new(0))
-          Error => return Err("socket read failed")
-          WouldBlock => if net::poller_wait(w,p.poller,stop.read_timeout_ms)<=0 { return Err("read timeout") }
-        }
-      }
-    }
+  match conn {
+    Tls(t) => tls_read(w,t.p,t.sess,stop.read_timeout_ms,stop)
+    Tcp(p) => plain_read_some(w,p,stop,clock_monotonic_us()/1000L+stop.read_timeout_ms.to_int64(),"read timeout")
   }
-  Err("cancelled")
 }
+
+let CONNECT_TIMEOUT_MS : Int = 10000
+let WRITE_TIMEOUT_MS : Int = 15000
 
 fn send_bytes(w : World,conn : Connection,data : Bytes,stop : Cancellation) -> Result[Unit,String] {
   if stop.cancelled() { return Err("cancelled") }
   match conn {
-    Tls(t) => { let _ = tls::tls_write_bytes(w,t,data)? }
-    Tcp(p) => {
-      let mut offset = 0
-      while offset<data.length() {
-        if stop.cancelled() { return Err("cancelled") }
-        match net::tcp_write_bytes_nb_result(w,p.fd,data,offset) {
-          Bytes(n) => offset+=n
-          WouldBlock => {
-            let _ = net::poller_mod(w,p.poller,p.fd,net::EV_WRITE)
-            let n = net::poller_wait(w,p.poller,15000)
-            let _ = net::poller_mod(w,p.poller,p.fd,net::EV_READ)
-            if n<=0 { return Err("write timeout") }
-          }
-          _ => return Err("socket write failed")
-        }
-      }
-    }
+    Tls(t) => tls_write(w,t.p,t.sess,data,WRITE_TIMEOUT_MS,stop)
+    Tcp(p) => plain_write_all(w,p,data,stop,clock_monotonic_us()/1000L+WRITE_TIMEOUT_MS.to_int64())
   }
-  Ok(())
 }
 
 fn head(w : World,socket : Connection,stop : Cancellation) -> Result[(h::Response,String,Bytes),String] {
@@ -152,7 +120,7 @@ fn head(w : World,socket : Connection,stop : Cancellation) -> Result[(h::Respons
 }
 
 fn tunnel(w : World,fd : Int,target : String,proxy : url::Url,stop : Cancellation) -> Result[Unit,String] {
-  let socket = plain(w,fd,stop)?
+  let socket = Connection::Tcp(plain(w,fd,stop)?)
   let headers = [h::Header::new("Host",target)]
   if proxy.username()!="" {
     let creds = url::percent_decode_str(proxy.username())+":"+url::percent_decode_str(proxy.password_str())
@@ -186,7 +154,7 @@ fn connect(w : World,u : url::Url,unix_sock : String,stop : Cancellation,verify 
     let path = if unix_sock.starts_with("unix://") { unix_sock.slice(7,unix_sock.length()) } else { unix_sock }
     if !path.starts_with("/") { return Err("expected absolute Unix socket path") }
     let fd = dial::unix_connect_timeout(w,path,10000)?
-    return plain(w,fd,stop)
+    return Ok(Connection::Tcp(plain(w,fd,stop)?))
   }
   let host = u.hostname()
   let port = u.port_or_known_default().unwrap_or(0)
@@ -203,16 +171,11 @@ fn connect(w : World,u : url::Url,unix_sock : String,stop : Cancellation,verify 
     tunnel(w,raw,host+":"+port.to_string(),p,stop)?
     raw
   } else { dial::tcp_connect_timeout(w,host.trim("[]"),port,10000)? }
-  if !secure { return plain(w,fd,stop) }
-  let cfg = tls::TlsConfig::{..tls::tls_config_default(),verify_cert:verify,connect_timeout_ms:10000,
-    write_timeout_ms:15000,alpn:["http/1.1"]}
-  match tls::tls_wrap_fd_with(w,fd,host.trim("[]"),port,cfg) {
-    Err(e) => { tcp_close(w,fd); Err(e) }
-    Ok(t) => {
-      let _ = stop.wake.lock()
-      stop.wake.unlock(Some(tls::tls_waker(t)))
-      Ok(Connection::Tls(t))
-    }
+  let p = plain(w,fd,stop)?
+  if !secure { return Ok(Connection::Tcp(p)) }
+  match tls_connect(w,p,host,["http/1.1"],verify,CONNECT_TIMEOUT_MS,stop) {
+    Ok(sess) => Ok(Connection::Tls(Secure::{p:p,sess:sess}))
+    Err(e) => { release(w,Connection::Tcp(p),stop,false); Err(e) }
   }
 }
 

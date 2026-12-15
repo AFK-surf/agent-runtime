@@ -15,11 +15,13 @@ base64 = { workspace = true }
 crypto = { workspace = true }
 flate = { workspace = true }
 dial = { std = true }
-tls = { std = true }
+tls13 = { workspace = true }
+webpki_roots = { workspace = true }
 net = { std = true }
 os = { std = true }
 fs = { std = true }
 rand = { std = true }
 
 [dev-dependencies]
+tls = { std = true }
 proc = { std = true }

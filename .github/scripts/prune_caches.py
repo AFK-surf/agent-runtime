@@ -28,13 +28,18 @@ from datetime import datetime, timedelta, timezone
 MAIN_REF = "refs/heads/main"
 
 # Every cache key prefix written or read by .github/workflows/ci.yml and
-# release.yml. The linux-arm64 families are only restored by release.yml today.
+# release.yml. The linux-arm64 and windows-arm64 families are only restored by
+# release.yml today.
 KNOWN_PREFIXES = (
     "pion-cas-linux-x64-v1-",
     "pion-cas-linux-arm64-v1-",
     "pion-cas-darwin-arm64-v1-",
+    "pion-cas-windows-x64-v1-",
+    "pion-cas-windows-arm64-v1-",
     "pion-git-v1-",
     "pion-git-darwin-v1-",
+    "pion-git-windows-x64-v1-",
+    "pion-git-windows-arm64-v1-",
     "pion-toolchain-linux-x64-v1-",
     "pion-toolchain-linux-arm64-v1-",
     "pion-toolchain-darwin-arm64-v1-",

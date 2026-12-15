@@ -105,8 +105,14 @@ jobs:
           path: ~/.cache/pion/git
           key: pion-git-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
 
-      - name: Save Pion CAS
+      - name: Keep only the CAS entries this job used
+        id: pack-cas
         if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: bash scripts/pack-ci-cas.sh
+
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true' && steps.pack-cas.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/cas
@@ -207,8 +213,14 @@ jobs:
           path: ~/.cache/pion/git
           key: pion-git-darwin-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
 
-      - name: Save Pion CAS
+      - name: Keep only the CAS entries this job used
+        id: pack-cas
         if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: bash scripts/pack-ci-cas.sh
+
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true' && steps.pack-cas.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/pion/cas
@@ -230,33 +242,96 @@ jobs:
       run:
         shell: bash
     steps:
+      # Real-time scanning of every unpacked MSYS2, cache and test file costs a large share of this
+      # job. Runs before checkout so the checkout is not scanned either.
+      - name: Record job start time and disable Defender real-time scan
+        shell: pwsh
+        run: |
+          "JOB_START_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          $t = Get-Date
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA, "C:\msys64")
+          if ($env:RUNNER_TOOL_CACHE) { $paths += $env:RUNNER_TOOL_CACHE }
+          # Each setting is tried on its own. A runner whose Defender service is stopped
+          # refuses both (0x800106ba); it scans nothing then.
+          $rt = "unchanged"
+          try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $rt = "exclusions only" } catch {}
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+            if ((Get-MpPreference).DisableRealtimeMonitoring) { $rt = "disabled" }
+          } catch {}
+          "MAR_DEFENDER_CONFIGURED=1" >> $env:GITHUB_ENV
+          "Defender real-time scan ($rt) configured in $([int]((Get-Date) - $t).TotalMilliseconds) ms"
+
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+
       - uses: ./.github/actions/windows-pion
-      - uses: actions/cache@v4
+
+      - name: Restore Pion git checkouts
+        id: git-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/git
           key: pion-git-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
-          restore-keys: pion-git-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
-      - uses: actions/cache@v4
+          restore-keys: |
+            pion-git-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
+
+      - name: Restore Pion CAS
+        id: cas-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/cas
           key: pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
-          restore-keys: pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
+          restore-keys: |
+            pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
+            pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
+
       - name: Check workspace
         run: |
           pionc fmt --check --json .
           python scripts/check-source.py
           pionc check --locked --include-tests --json .
+
       - name: Run Debug tests with per-test progress
         timeout-minutes: 3
         run: python -u scripts/test-windows.py
+
       - name: Run Release tests with per-test progress
         timeout-minutes: 3
         run: python -u scripts/test-windows.py --release
+
       - name: Build and check mar.exe
         run: |
           mkdir -p dist
           pionc build --release --strip --locked packages/agent_cli -o dist/mar.exe
           ./dist/mar.exe --version | tr -d '\r' | grep -F '(protocol=monoid-rpc/1)'
+
+      - name: Save Pion git checkouts
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.git-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+
+      - name: Keep only the CAS entries this job used
+        id: pack-cas
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: bash scripts/pack-ci-cas.sh
+
+      - name: Save Pion CAS
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cas-cache.outputs.cache-hit != 'true' && steps.pack-cas.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::check-windows took ${elapsed}s (budget 60s)"
+          fi

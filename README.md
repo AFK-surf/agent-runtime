@@ -114,8 +114,16 @@ lock, so a private instance cannot take over a live daemon session.
 After an upgrade the CLI can replace an idle daemon automatically. If a
 turn, background task or attached client is still present, finish the work
 and detach before retrying. Older daemons must have no open sessions.
-`mar daemon status` and `mar daemon stop` work across versions. Explicitly
-stopping the daemon interrupts ongoing work.
+`mar daemon status` and `mar daemon stop` work across versions that share
+the same handshake. Explicitly stopping the daemon interrupts ongoing work.
+
+On Windows, upgrading from 0.1.9 or earlier to 0.1.10 or later switches
+loopback authentication to mutual HMAC. Before replacing `mar.exe`,
+`install.ps1` uses the installed client to try to stop an idle daemon.
+If the old daemon is still running, wait for active work to finish. Then
+run `daemon stop` with the previous binary or use `Stop-Process -Id <PID>`
+with the old daemon PID shown in the handshake error. Use `--no-daemon`
+to work in a separate session in the meantime.
 
 Use `--provider`, `--model`, `--session ID` or `--continue`, `--cwd DIR`,
 `--json` and `--no-agents-md` with a prompt.

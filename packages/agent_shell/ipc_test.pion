@@ -1,4 +1,5 @@
 import "rand"
+import "net"
 import "fs"
 import "agent_core" as c
 
@@ -80,16 +81,58 @@ test "loopback_sweeps_idle_and_rejects_oversized_unterminated_ping" (w : World) 
   })
 }
 
+fn require_recovery(message : String) -> Unit {
+  require(message.contains("PID 4242") && message.contains("Stop-Process -Id 4242") &&
+    message.contains("--no-daemon"),"missing recovery instructions: "+message)
+}
+
+fn rejected_connections(w : World,root : String,token : String) -> Result[Unit,String] {
+  let listener = listen(w,root+"/daemon.addr",token)?
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let poll = match net::poller_new(w) { Ok(value) => value; Err(e) => panic(e) }
+      require(net::poller_add(w,poll,listener,net::EV_READ),"register fixture listener")
+      for _ in 0..2 {
+        require(net::poller_wait(w,poll,5000)>0,"missing client connection")
+        let peer = match client(w,tcp_accept(w,listener)) { Ok(value) => value; Err(e) => panic(e) }
+        require(peer.receive(w,3000) is Ok(Some(_)),"missing handshake")
+        peer.close(w)
+      }
+      net::poller_close(w,poll)
+    })
+    for control in [false,true] {
+      let result = if control { DaemonClient::connect_control(w,root) } else { DaemonClient::connect(w,root,true) }
+      match result {
+        Err(message) => require_recovery(message)
+        Ok(cli) => { cli.close(w); panic("accepted rejected handshake") }
+      }
+    }
+  })
+  tcp_close(w,listener)
+  Ok(())
+}
+
 fn stale_case(w : World,root : String) -> Result[Unit,String] {
   let addr = root+"/daemon.addr"
   let pid = root+"/daemon.pid"
   fs::write_atomic(w,addr,"{}".to_bytes())?
-  fs::write_atomic(w,pid,"0".to_bytes())?
+  let token = rand::random_hex(w,32)?
+  let fallback = handshake_error(w,root,token)
+  require(fallback.contains("--no-daemon") && !fallback.contains("Stop-Process"),"missing PID")
+  for invalid in [" ","42;42","４２"] {
+    fs::write_atomic(w,pid,invalid.to_bytes())?
+    require(handshake_error(w,root,token)==fallback,"invalid PID")
+  }
+  fs::write_atomic(w,pid," 4242\r\n".to_bytes())?
+  require_recovery(handshake_error(w,root,token))
+  require(handshake_error(w,root,"")=="daemon handshake failed","Unix handshake")
   let lock = open_lock(w,root+"/daemon.lock")?
   require(fs::try_lock(w,lock)?,"fixture lock")
+  if fs::is_windows() { rejected_connections(w,root,token)? }
   require(!clear_stale_address(w,root)? && fs::try_exists(w,addr)? && fs::try_exists(w,pid)?,"live endpoint removed")
   fs::close(w,lock)?
   require(clear_stale_address(w,root)? && !fs::try_exists(w,addr)? && !fs::try_exists(w,pid)?,"stale files retained")
+  require(clear_stale_address(w,root)?,"already cleared address prevented restart")
   Ok(())
 }
 

@@ -246,6 +246,8 @@ test "native_core_tools_hybrid_projection" {
     }
   }
   let read = tool_definitions([local_catalog()])[1]
+  let desc = c::text(read,"description")
+  require(desc.contains("PNG/JPEG/GIF/WebP") && desc.length()<=160,"file_read advertises supported images within 160 bytes")
   let props = c::field(c::field(read,"parameters"),"properties")
   require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
   let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
@@ -366,6 +368,43 @@ fn wired_result(protocol : String,body : json::Json) -> String {
     }
   }
   ""
+}
+
+test "file_read_images_follow_model_capability" {
+  let png = "iVBORw0KGgo="
+  let uri = "data:image/png;base64,"+png
+  let image = c::obj([("mime",c::str("image/png")),("base64",c::str(png))])
+  let call = c::obj([("invocation_id",c::str("i1")),("provider_id",c::str("p1")),("tool",c::str("file.read")),
+    ("arguments",c::obj([("path",c::str("sample.png"))]))])
+  let state = c::initial_state()
+  state.entries.push(local_catalog())
+  state.entries.push(c::obj([("role",c::str("assistant")),("invocations",c::arr([call]))]))
+  state.entries.push(c::obj([("role",c::str("tool")),("invocation_id",c::str("i1")),("provider_id",c::str("p1")),
+    ("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("images",c::arr([image])),("data",c::obj([("size",c::num(8L))]))]))
+
+  let entries = c::project(state,true)
+  let chat = c::items(wire(execution("openai_chat_completions"),entries,"Conversation",false),"messages")
+  require(chat.length()==4 && c::text(chat[2],"role")=="tool" && c::text(chat[3],"role")=="user","chat appends images after tool results")
+  let part = c::items(chat[3],"content")[0]
+  require(c::text(part,"type")=="image_url" && c::text(c::field(part,"image_url"),"url")==uri,"chat image data URI")
+
+  let input = c::items(wire(execution("openai_responses"),entries,"Conversation",false),"input")
+  let output = c::items(input[1],"output")
+  require(c::text(input[1],"type")=="function_call_output" && output.length()==2 && c::text(output[1],"type")=="input_image" && c::text(output[1],"image_url")==uri,"responses image in tool output")
+
+  let messages = c::items(wire(execution("anthropic_messages"),entries,"Conversation",false),"messages")
+  let result = c::items(messages[1],"content")[0]
+  let parts = c::items(result,"content")
+  require(c::text(result,"type")=="tool_result" && parts.length()==2 && c::text(parts[1],"type")=="image","anthropic image in tool result")
+  let source = c::field(parts[1],"source")
+  require(c::text(source,"type")=="base64" && c::text(source,"media_type")=="image/png" && c::text(source,"data")==png,"anthropic base64 source")
+
+  for protocol in ["openai_chat_completions","openai_responses","anthropic_messages"] {
+    let body = wire(execution(protocol),c::project(state,false),"Conversation",false)
+    let encoded = c::encode(body)
+    require(!encoded.contains(png) && !encoded.contains("image_url") && !encoded.contains("input_image") && !encoded.contains("\"type\":\"image\""),protocol+" omits image blocks")
+    require(wired_result(protocol,body).contains("Image omitted. This model accepts text only."),protocol+" explains omitted image")
+  }
 }
 
 test "wire_tool_result_projects_text_results" {

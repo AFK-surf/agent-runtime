@@ -21,6 +21,7 @@ run() {
 
 run pionc fmt --check --json .
 run python3 scripts/check-source.py
+run python3 -B .github/scripts/test_pack_ci_cas.py
 run pionc check --locked --include-tests --json .
 run pionc test --locked --json .
 run pionc test --release --locked --json .

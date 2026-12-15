@@ -3,13 +3,33 @@ description: Fetch the pinned native compiler and use the same MinGW targets as 
 runs:
   using: composite
   steps:
+    # Real-time scanning of the unpacked MSYS2 packages and caches costs a large share of a Windows
+    # job. Jobs that already did this before checkout skip it.
+    - name: Disable Defender real-time scan
+      if: env.MAR_DEFENDER_CONFIGURED != '1'
+      shell: pwsh
+      run: |
+        $t = Get-Date
+        $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".cache"), $env:LOCALAPPDATA, "C:\msys64")
+        if ($env:RUNNER_TOOL_CACHE) { $paths += $env:RUNNER_TOOL_CACHE }
+        # Each setting is tried on its own. A runner whose Defender service is stopped
+        # refuses both (0x800106ba); it scans nothing then.
+        $rt = "unchanged"
+        try { Add-MpPreference -ExclusionPath $paths -ErrorAction Stop; $rt = "exclusions only" } catch {}
+        try {
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+          if ((Get-MpPreference).DisableRealtimeMonitoring) { $rt = "disabled" }
+        } catch {}
+        "MAR_DEFENDER_CONFIGURED=1" >> $env:GITHUB_ENV
+        "Defender real-time scan ($rt) configured in $([int]((Get-Date) - $t).TotalMilliseconds) ms"
+
     - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c
       with:
         msystem: ${{ runner.arch == 'ARM64' && 'CLANGARM64' || 'UCRT64' }}
         release: false
         update: false
         cache: false
-        install: ${{ runner.arch == 'ARM64' && 'mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools' || 'mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zstd mingw-w64-ucrt-x86_64-openssl' }}
+        install: ${{ runner.arch == 'ARM64' && 'mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-lld mingw-w64-clang-aarch64-llvm-tools' || 'mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zstd' }}
 
     - shell: msys2 {0}
       run: |

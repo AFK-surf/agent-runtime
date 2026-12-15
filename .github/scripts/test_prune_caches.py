@@ -150,7 +150,39 @@ class UnknownPrefixTest(unittest.TestCase):
     def test_family_of(self):
         self.assertEqual(pc.family_of("pion-git-darwin-v1-x"), "pion-git-darwin-v1-")
         self.assertEqual(pc.family_of("pion-git-v1-x"), "pion-git-v1-")
+        self.assertEqual(pc.family_of("pion-git-windows-x64-v1-x"), "pion-git-windows-x64-v1-")
+        self.assertEqual(pc.family_of("pion-cas-windows-arm64-v1-x"), "pion-cas-windows-arm64-v1-")
         self.assertIsNone(pc.family_of("pion-git-v2-x"))
+
+
+class WindowsFamilyTest(unittest.TestCase):
+    PREFIXES = (
+        "pion-cas-windows-x64-v1-",
+        "pion-cas-windows-arm64-v1-",
+        "pion-git-windows-x64-v1-",
+        "pion-git-windows-arm64-v1-",
+    )
+
+    def test_windows_families_are_known(self):
+        for prefix in self.PREFIXES:
+            self.assertIn(prefix, pc.KNOWN_PREFIXES)
+
+    def test_windows_families_keep_newest_two_each(self):
+        caches = {}
+        for prefix in self.PREFIXES:
+            caches[prefix] = [cache(prefix + str(i), created=300 - 100 * i) for i in range(3)]
+        doomed = pc.plan([c for group in caches.values() for c in group], NOW, always_open)
+        self.assertEqual(ids(doomed), sorted(group[0]["id"] for group in caches.values()))
+        self.assertTrue(all(reason.startswith("rule1") for _, reason in doomed))
+
+    def test_windows_cas_evicted_over_hard_limit_but_newest_kept(self):
+        fam = "pion-cas-windows-x64-v1-"
+        new = cache(fam + "new", created=10, accessed=1, size=3 * GIB)
+        old = cache(fam + "old", created=20, accessed=2, size=3 * GIB)
+        arm = cache("pion-cas-windows-arm64-v1-only", created=30, accessed=3, size=2 * GIB)
+        doomed = pc.plan([new, old, arm], NOW, always_open)
+        self.assertEqual(ids(doomed), [old["id"]])
+        self.assertTrue(doomed[0][1].startswith("rule3"))
 
 
 class RunTest(unittest.TestCase):

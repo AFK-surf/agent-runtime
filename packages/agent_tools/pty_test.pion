@@ -373,3 +373,39 @@ test "pty_full_input_queue_cancels" (w : World) {
   let dir = temp(w)
   finish(w,dir,full_queue_case(w,dir))
 }
+
+/// A cancelled `shell.input` never queues its input: not when cancelled
+/// before the call, and not when a slot frees up after the cancellation.
+fn cancelled_input_case(w : World,dir : String) -> Result[Unit,String] {
+  let log = dir+"/cancelled.log"
+  let job = input_job(log,"pty-1",c::obj([("data",c::str("cancelled-data\n")),("eof",c::flag(true)),("settle_ms",c::num(0L))]),"")
+  let link = pty_link()
+  let stop = m::cancellation()
+  stop.cancel(w)
+  let early = send_input(w,job,link,stop)
+  check(early is Err(e) && e=="cancelled","pre-cancelled input")?
+  check(link.take() is None && link.queued.load()==0,"pre-cancelled input was queued")?
+  let full = pty_link()
+  for i in 0..PTY_QUEUE { check(full.offer(PtyInput::{data:"x",eof:false})==Ok(true),"fill queue")? }
+  let later = m::cancellation()
+  let outcome : Array[String] = []
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      sleep_ms(w,100)
+      later.cancel(w)
+      let _ = full.take()
+    })
+    outcome.push(match send_input(w,job,full,later) { Ok(_) => "ok"; Err(e) => e })
+  })
+  check(outcome.length()==1 && outcome[0]=="cancelled","full queue cancel "+outcome.join(","))?
+  let left : Array[PtyInput] = []
+  while full.take() is Some(msg) { left.push(msg) }
+  check(left.length()==PTY_QUEUE-1,"queue holds "+left.length().to_string()+" messages")?
+  for msg in left { check(msg.data=="x" && !msg.eof,"cancelled input was queued after a slot freed")? }
+  Ok(())
+}
+
+test "pty_cancelled_input_is_never_queued" (w : World) {
+  let dir = temp(w)
+  finish(w,dir,cancelled_input_case(w,dir))
+}

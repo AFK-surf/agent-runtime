@@ -237,7 +237,7 @@ fn https_post(w : World,address : String,verify : Bool) -> Result[Reply,String] 
   let u = url::Url::parse(address)?
   let stop = cancellation()
   let conn = connect(w,u,"",stop,verify)?
-  let reply = exchange(w,conn,u,c::obj(),"ping",stop,fn(_ : String) -> Bool { false })
+  let reply = exchange(w,conn,u,c::obj(),"ping",stop,fn(_ : String) -> StreamStep { StreamStep::Active })
   release(w,conn,stop,false)
   reply
 }

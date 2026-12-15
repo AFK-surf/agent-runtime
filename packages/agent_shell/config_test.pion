@@ -383,3 +383,18 @@ test "default_prompt_names_call_contract" {
   require(!prompt.contains("broaden verification when changing shared logic"),"default prompt drops open-ended verification")
   require(prompt.contains("\"tool\"") && prompt.contains("\"action\"") && prompt.contains("\"arguments\""),"default prompt shows the JSON skeleton keys")
 }
+
+test "provider_read_and_idle_limits" (w : World) {
+  let scoped = c::obj([("read_timeout_ms",c::num(4000L)),("stream_idle_timeout_ms",c::num(250L))])
+  let cfg = c::obj([("read_timeout_ms",c::num(2000L)),("providers",c::obj([("opencode-go",scoped)]))])
+  let exec = provider_in(w,fake_env,cfg,"opencode-go","",c::obj()).unwrap_or(c::obj())
+  let limits = c::field(exec,"limits")
+  require(c::count(limits,"read_timeout_ms")==2000L && c::count(limits,"stream_idle_timeout_ms")==250L,"effective timeouts")
+  for key in ["read_timeout_ms","stream_idle_timeout_ms"] {
+    for bad in [c::str("100"),c::num(0L),c::num(-1L)] {
+      require(validate(c::put(cfg,key,bad)).is_err(),"invalid global timeout")
+      require(validate(c::obj([("providers",c::obj([("opencode-go",c::put(scoped,key,bad))]))])).is_err(),"invalid provider timeout")
+      require(c::selection(c::put(exec,"limits",c::put(limits,key,bad))).is_err(),"invalid execution timeout")
+    }
+  }
+}

@@ -190,6 +190,15 @@ fn ingest(s : Stream,raw : String) -> Bool {
   s.done || !s.error.is_null()
 }
 
+// Protocol envelopes and empty content blocks can precede a long prefill.
+// Check decoded output before redaction, which may buffer live deltas.
+fn model_step(s : Stream,raw : String) -> StreamStep {
+  if ingest(s,raw) { return StreamStep::Stop }
+  if s.answer.length()>0 || s.reasoning.length()>0 || s.signature.length()>0 ||
+  s.calls.length()>0 || s.context.length()>0 { return StreamStep::Active }
+  StreamStep::Wait
+}
+
 pub fn sensitive_header(name : String) -> Bool {
   let key = http::ascii_lower(name)
   key=="cookie" || key.contains("token") || key.contains("secret") || key.contains("key") ||
@@ -253,9 +262,11 @@ pub fn run_request(w : World,fs : FileSystem,execution : json::Json,body : json:
   }
   let filter = Filter::{secrets:secrets,emit:emit,pending:"",thinking:false}
   let s = stream(c::text(execution,"protocol"),fn(e : c::ModelEvent) -> Unit { filtered(filter,e) })
-  let timeout = c::count(c::field(execution,"limits"),"read_timeout_ms",300000L).clamp(1L,2147483647L)
-  let transport = Cancellation::{..stop,read_timeout_ms:timeout.to_int()}
-  let reply = match request(w,endpoint(execution),"",headers,c::encode(body),transport,fn(raw : String) -> Bool { ingest(s,raw) }) {
+  let limits = c::field(execution,"limits")
+  let timeout = c::count(limits,"read_timeout_ms",300000L).clamp(1L,2147483647L)
+  let idle = c::count(limits,"stream_idle_timeout_ms",stop.stream_idle_timeout_ms.to_int64()).clamp(1L,2147483647L)
+  let transport = Cancellation::{..stop,read_timeout_ms:timeout.to_int(),stream_idle_timeout_ms:idle.to_int()}
+  let reply = match stream_request(w,endpoint(execution),"",headers,c::encode(body),transport,fn(raw : String) -> StreamStep { model_step(s,raw) }) {
     Ok(r) => r
     Err(_) => return Err(failure(0,"network","","provider connection failed",s.usage))
   }

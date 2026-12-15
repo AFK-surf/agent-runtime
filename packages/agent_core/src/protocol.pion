@@ -116,6 +116,9 @@ pub fn selection(execution : json::Json) -> Result[json::Json,String] {
   if max_out <= 0L || count(limits,"context_window") <= max_out || text(execution,"model") == "" {
     return Err("Invalid model or token limits")
   }
+  for key in ["read_timeout_ms","stream_idle_timeout_ms"] {
+    if limits.get(key).is_some() && count(limits,key)<=0L { return Err("Invalid "+key) }
+  }
   if !includes(["anthropic_messages","openai_responses","openai_codex_responses","openai_chat_completions"],text(execution,"protocol")) {
     return Err("Unsupported protocol")
   }

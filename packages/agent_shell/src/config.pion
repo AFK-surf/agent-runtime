@@ -136,7 +136,7 @@ fn to_toml(value : json::Json) -> toml::TomlValue {
 }
 
 fn validate(config : json::Json) -> Result[Unit,String] {
-  for name in ["context_window","max_output_tokens"] {
+  for name in ["context_window","max_output_tokens","read_timeout_ms","stream_idle_timeout_ms"] {
     if config.get(name).is_some() && c::count(config,name)<=0L { return Err("invalid "+name) }
   }
   for name in ["default_model","default_provider"] {
@@ -147,6 +147,11 @@ fn validate(config : json::Json) -> Result[Unit,String] {
     for key in c::keys(c::field(config,table)) {
       let entry = c::field(c::field(config,table),key)
       if entry.as_obj().is_none() || !valid_name(key) { return Err("invalid provider or MCP name") }
+      if table=="providers" {
+        for name in ["read_timeout_ms","stream_idle_timeout_ms"] {
+          if entry.get(name).is_some() && c::count(entry,name)<=0L { return Err("invalid "+name) }
+        }
+      }
       if entry.get("auth").is_some() || entry.get("subscription").is_some() || entry.get("api_key").is_some() {
         return Err("use mar auth for API keys or a Codex key file")
       }

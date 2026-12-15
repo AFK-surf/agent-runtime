@@ -65,6 +65,7 @@ fn begin_step(s : SessionState,e : json::Json) -> SessionState {
   if notices.length()>0 { notice(entries,"notice-"+text(e,"step_id"),arr(notices)) }
   let remaining : Array[json::Json] = []
   let mut overview = next.overview
+  let mut truncations = s.consecutive_output_truncations
   for input in s.unconsumed_inputs {
     let mut consumed = false
     for id in items(e,"input_ids") {
@@ -73,11 +74,19 @@ fn begin_step(s : SessionState,e : json::Json) -> SessionState {
     if consumed {
       overview=put(overview,"last_consumed_input_id",str(input_number(field(input,"input_id")).to_string()))
       entries.push(obj([("role",str("user")),("content",field(input,"content"))]))
+      // New user input is new work: the output-limit streak starts over.
+      truncations = 0L
     } else { remaining.push(input) }
+  }
+  // A step that continues a reply cut by the output token limit asks for the
+  // rest with a plain user message, never a `runtime.notice` (see `handoff_request`).
+  if enabled(e,"continuation") {
+    entries.push(obj([("role",str("user")),("content",str(TRUNCATION_CONTINUATION_PROMPT)),("runtime_generated",flag(true))]))
   }
   let attempts = if enabled(e,"confirmation") { s.confirmation_attempts+1L } else { s.confirmation_attempts }
   SessionState::{..next,overview:overview,entries:entries,pending_tools:pending,unconsumed_inputs:remaining,pending_notices:[],
-    confirmation_attempts:attempts,known_tools:versions,announced_tools:announced,answered:false}
+    confirmation_attempts:attempts,known_tools:versions,announced_tools:announced,consecutive_output_truncations:truncations,
+    pending_continuation:false,answered:false}
 }
 
 pub fn project(s : SessionState,images : Bool) -> Array[json::Json] {

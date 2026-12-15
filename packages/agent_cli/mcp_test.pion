@@ -63,7 +63,7 @@ fn chain(w : World,f : Fixture) -> Result[Unit,String] {
   let id = c::text(opened,"session_id")
   rpc_send(w,f,3L,"shutdown",c::obj())?
   let _ = until(w,f,3L,"")?
-  let exited = proc::child_wait(w,f.child)?
+  let exited = wait_fixture_exit(w,f.child)?
   if !exited.success() { return Err("shutdown failed") }
   proc::child_close(w,f.child)
   f.child=start(w,f.bin,"monoid-rpc")?

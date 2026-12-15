@@ -1,0 +1,10 @@
+import "fs"
+
+// cmd.exe cannot quote arbitrary inline Python. Write each fixture beside
+// its log so concurrent runs never share a script.
+fn shell_fixture(w : World,dir : String,name : String,unix : String,script : String) -> String {
+  if !fs::is_windows() { return unix }
+  let path = name+".py"
+  if fs::write_file(w,fs::join(dir,path),("import os,sys,time,subprocess\n"+script).to_bytes()) is Err(e) { panic(e.to_string()) }
+  "python -u "+path
+}

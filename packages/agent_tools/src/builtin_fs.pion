@@ -76,7 +76,7 @@ pub fn parent_dir(path : String) -> String {
 }
 
 pub fn resolve(root : String,path : String) -> String {
-  if path.starts_with("/") || (path.length()>2 && path.code_unit_at(1)==58) { path } else { root+"/"+path }
+  if path.starts_with("/") || (fs::is_windows() && path.starts_with("\\")) || (path.length()>2 && path.code_unit_at(1)==58) { path } else { root+"/"+path }
 }
 
 pub fn image_mime(bytes : Bytes) -> String {
@@ -205,7 +205,7 @@ fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,include : Option
   let text = match chunk { Some(t) => t; None => return Ok(empty) }
   let given = c::text(args,"path").trim()
   let display = if given!="" { given } else { root }
-  let parts = root.split("/")
+  let parts = (if fs::is_windows() { root.replace("\\","/") } else { root }).split("/")
   if !included(include,display,parts[parts.length()-1]) { return Ok(empty) }
   let result : Array[json::Json] = []
   grep_lines(text,display,re,limit,c::enabled(args,"files_only"),result)
@@ -316,8 +316,8 @@ fn read_secret(w : World,f : fs::File) -> Result[String,String] {
     Ok(v) => v
     Err(_) => return Err("cannot inspect credential file")
   }
-  if !(meta.kind is fs::FileKind::File) || meta.mode!=384 || meta.size<=0L || meta.size>65536L {
-    return Err("credential requires a nonempty regular file with mode 0600")
+  if !(meta.kind is fs::FileKind::File) || (!fs::is_windows() && meta.mode!=384) || meta.size<=0L || meta.size>65536L {
+    return Err("credential requires a nonempty private regular file (0600 on Unix)")
   }
   let bytes = match read_range(w,f,0L,65537) {
     Ok(b) => b

@@ -65,7 +65,8 @@ fn finish(w : World,dir : String,result : Result[Unit,String]) -> Unit {
 
 fn interactive_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/live.log"
-  let cmd = "printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\""
+  let cmd = shell_fixture(w,dir,"pty","printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"",
+    "print('READY'); print('ECHO:'+input())")
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let ready = await_output(w,link,log,"READY","")?
     check(c::enabled(ready,"running") && c::count(ready,"written_bytes")==0L && c::text(ready,"path")==log,"peek "+c::encode(ready))?
@@ -83,7 +84,8 @@ test "pty_interactive_input_and_output" (w : World) {
 
 fn rounds_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/rounds.log"
-  let cmd = "printf 'READY\\n'; while IFS= read -r l; do printf 'GOT:%s\\n' \"$l\"; done; printf 'BYE\\n'"
+  let cmd = shell_fixture(w,dir,"pty","printf 'READY\\n'; while IFS= read -r l; do printf 'GOT:%s\\n' \"$l\"; done; printf 'BYE\\n'",
+    "import msvcrt\nprint('READY')\nline=''\nwhile True:\n    ch=msvcrt.getwch()\n    if ch==chr(4): break\n    if ch in ('\\r','\\n'):\n        if line: print('GOT:'+line)\n        line=''\n    else: line+=ch\nprint('BYE')")
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let _ = await_output(w,link,log,"READY","")?
     let one = send_input(w,input_job(log,"pty-1",c::obj([("data",c::str("one\n")),("settle_ms",c::num(2000L))]),""),link,stop)?
@@ -104,7 +106,8 @@ test "pty_multiple_rounds_and_eof" (w : World) {
 fn cancel_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/cancel.log"
   let pidfile = dir+"/child.pid"
-  let cmd = "sleep 30 & echo $! > '"+pidfile+"'; printf 'READY\\n'; wait"
+  let cmd = shell_fixture(w,dir,"pty","sleep 30 & echo $! > '"+pidfile+"'; printf 'READY\\n'; wait",
+    "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])\nwith open('child.pid','w') as f: print(p.pid,file=f)\nprint('READY'); p.wait()")
   let started = clock_monotonic_us()
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let _ = await_output(w,link,log,"READY","")?
@@ -131,7 +134,8 @@ fn redaction_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/private.log"
   let hidden = "pty-hidden-value-42"
   let prot = c::encode(c::obj([("secrets",c::arr([c::str(hidden)]))]))
-  let cmd = "printf 'READY\\n'; IFS= read -r l; printf 'KEY=%s\\n' \"$l\"; printf '%s|%s\\n' \"$AI_AGENT\" \"$TERM\""
+  let cmd = shell_fixture(w,dir,"pty","printf 'READY\\n'; IFS= read -r l; printf 'KEY=%s\\n' \"$l\"; printf '%s|%s\\n' \"$AI_AGENT\" \"$TERM\"",
+    "print('READY'); print('KEY='+input()); print(os.environ['AI_AGENT']+'|'+os.environ['TERM'])")
   let replies : Array[String] = []
   let result = session(w,cmd,dir,log,prot,fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let _ = await_output(w,link,log,"READY",prot)?
@@ -179,7 +183,8 @@ fn exit_race_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/race.log"
   // The program lets go of its terminal and lives on; input written in that
   // window (accepted or refused by the terminal) never changes its status.
-  let cmd = "printf 'READY\\n'; exec 0<&- 1>&- 2>&-; sleep 1; exit 0"
+  let cmd = shell_fixture(w,dir,"pty","printf 'READY\\n'; exec 0<&- 1>&- 2>&-; sleep 1; exit 0",
+    "print('READY'); sys.stdout.close(); time.sleep(1)")
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let _ = await_output(w,link,log,"READY","")?
     sleep_ms(w,200)
@@ -197,7 +202,8 @@ test "pty_input_racing_exit_keeps_exit_status" (w : World) {
 
 fn large_input_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/large.log"
-  let cmd = "printf 'READY\\n'; n=0; while IFS= read -r l; do n=$((n+1)); [ $n -eq 1000 ] && break; done; printf 'LINES:%s\\n' $n"
+  let cmd = shell_fixture(w,dir,"pty","printf 'READY\\n'; n=0; while IFS= read -r l; do n=$((n+1)); [ $n -eq 1000 ] && break; done; printf 'LINES:%s\\n' $n",
+    "print('READY')\nfor i in range(1000): print(input())\nprint('LINES:1000')")
   let built = StringBuilder::new()
   for i in 0..1000 { built.write_string("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890abcdefgh\n") }
   let data = built.to_string()
@@ -218,7 +224,7 @@ test "pty_large_input_does_not_block_on_echo" (w : World) {
 test "pty_refused_write_is_not_an_error" (w : World) {
   let dir = temp(w)
   let result = (fn() -> Result[Unit,String] {
-    let pty = proc::pty_spawn(w,["/bin/sh","-c","exit 0"],80,24,proc::spawn_options())?
+    let pty = proc::pty_spawn(w,if fs::is_windows() { ["cmd.exe","/d","/c","exit 0"] } else { ["/bin/sh","-c","exit 0"] },80,24,proc::spawn_options())?
     let _ = proc::pty_wait(w,pty)?
     proc::pty_close(w,pty)
     // A terminal that refuses input ends writing, never the run, and drops
@@ -234,7 +240,8 @@ test "pty_refused_write_is_not_an_error" (w : World) {
 /// the terminal's buffer, and the run still times out or cancels on time.
 fn unread_input_case(w : World,dir : String,cancel : Bool) -> Result[Unit,String] {
   let log = dir+"/unread.log"
-  let cmd = "stty raw -echo; printf 'READY\\n'; sleep 30"
+  let cmd = shell_fixture(w,dir,"pty","stty raw -echo; printf 'READY\\n'; sleep 30",
+    "print('READY'); time.sleep(30)")
   let built = StringBuilder::new()
   for i in 0..640 { built.write_string("0123456789012345678901234567890123456789012345678901234567890123") }
   let data = built.to_string()
@@ -269,7 +276,8 @@ test "pty_unread_input_cancels" (w : World) {
 /// terminal: the run still ends promptly with the leader's status.
 fn flood_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/flood.log"
-  let cmd = "(trap '' HUP; while :; do echo flood-flood-flood-flood-flood-flood; done) & sleep 0.3; exit 0"
+  let cmd = shell_fixture(w,dir,"pty","(trap '' HUP; while :; do echo flood-flood-flood-flood-flood-flood; done) & sleep 0.3; exit 0",
+    "subprocess.Popen([sys.executable,'-u','-c',\"while True: print('flood-'*10)\"]); time.sleep(.3)")
   let started = clock_monotonic_us()
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] { Ok(()) })?
   let ms = (clock_monotonic_us()-started)/1000L
@@ -288,7 +296,8 @@ test "pty_flooding_descendant_does_not_starve_exit" (w : World) {
 fn stubborn_case(w : World,dir : String) -> Result[Unit,String] {
   let log = dir+"/stubborn.log"
   let pidfile = dir+"/stubborn.pid"
-  let cmd = "sh -c 'trap \"\" TERM HUP; echo $$ > \""+pidfile+"\"; while :; do sleep 1; done' & while [ ! -s '"+pidfile+"' ]; do sleep 0.05; done; printf 'READY\\n'; wait"
+  let cmd = shell_fixture(w,dir,"pty","sh -c 'trap \"\" TERM HUP; echo $$ > \""+pidfile+"\"; while :; do sleep 1; done' & while [ ! -s '"+pidfile+"' ]; do sleep 0.05; done; printf 'READY\\n'; wait",
+    "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])\nwith open('stubborn.pid','w') as f: print(p.pid,file=f)\nprint('READY'); p.wait()")
   let result = session(w,cmd,dir,log,"",fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] {
     let _ = await_output(w,link,log,"READY","")?
     stop.cancel(w)

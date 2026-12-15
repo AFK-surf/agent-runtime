@@ -142,8 +142,8 @@ fn terminal_turns(w : World, f : Fixture, ui : Console, peer : shell::DaemonClie
 
 fn tui_case(w : World, f : Fixture) -> Result[Unit, String] {
   let control = peer(w, f)?
-  let mar = f.dir + "/mar"
-  fs::symlink(w, f.bin, mar)?
+  let mar = fs::join(f.dir, if fs::is_windows() { "mar.exe" } else { "mar" })
+  if fs::is_windows() { let _ = fs::copy_file(w, f.bin, mar)? } else { fs::symlink(w, f.bin, mar)? }
   let opts = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: f.dir }
   opts.env_set.set("MAR_HOME", f.dir)
   opts.env_set.set("TERM", "xterm-256color")
@@ -158,8 +158,8 @@ test "mar_pty_stream_diff_steer_cancel_and_detach" (w : World) { terminal_case(w
 
 fn headless_case(w : World, f : Fixture) -> Result[Unit, String] {
   let control = peer(w, f)?
-  let mar = f.dir + "/mar"
-  fs::symlink(w, f.bin, mar)?
+  let mar = fs::join(f.dir, if fs::is_windows() { "mar.exe" } else { "mar" })
+  if fs::is_windows() { let _ = fs::copy_file(w, f.bin, mar)? } else { fs::symlink(w, f.bin, mar)? }
   let opts = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: 5000 }
   let bare = proc::output(w, [f.bin], local_opts(f.dir), opts)?
   if bare.status.code() != Some(2) { return Err("bare runtime must exit 2") }

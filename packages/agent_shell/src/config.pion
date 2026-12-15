@@ -20,9 +20,10 @@ pub fn open_home(w : World,raw : String) -> Result[String,String] {
   fs::create_dir_all(w,raw)?
   if !(fs::lstat(w,raw)?.kind is fs::FileKind::Dir) { return Err("MAR_HOME must be a private directory") }
   let root = fs::canonicalize(w,raw)?
-  if root=="/" || root==os::home_dir(w)? || root==fs::temp_dir(w) { return Err("use a dedicated MAR_HOME") }
-  if !present { fs::set_permissions(w,root,448)? }
-  if (fs::stat(w,root)?.mode & 63)!=0 { return Err("use a private MAR_HOME directory (chmod 700)") }
+  let path = normalized(root)
+  if parent(path)==path || path==normalized(os::home_dir(w)?) || path==normalized(fs::temp_dir(w)) { return Err("use a dedicated MAR_HOME") }
+  if !fs::is_windows() && !present { fs::set_permissions(w,root,448)? }
+  if !fs::is_windows() && (fs::stat(w,root)?.mode & 63)!=0 { return Err("use a private MAR_HOME directory (chmod 700)") }
   Ok(root)
 }
 
@@ -58,28 +59,39 @@ fn read_text(w : World,path : String) -> Result[String,String] {
   result
 }
 
+fn normalized(path : String) -> String {
+  if fs::is_windows() { path.replace("\\","/") } else { path }
+}
+
 fn parent(path : String) -> String {
-  let mut i = path.length()
-  while i>1 && path.code_unit_at(i-1)!=47 { i-=1 }
-  if i<=1 { "/" } else { path.slice(0,i-1) }
+  let value = normalized(path)
+  if fs::is_windows() && value.starts_with("//") && value.slice(2,value.length()).split("/").length()<=2 { return value }
+  let root = if fs::is_windows() && value.length()>=3 && value.slice(1,3)==":/" { 3 } else { 1 }
+  let mut i = value.length()
+  while i>root && value.code_unit_at(i-1)!=47 { i-=1 }
+  if i<=root { value.slice(0,i) } else { value.slice(0,i-1) }
 }
 
 pub fn instructions(w : World,cwd : String) -> Result[String,String] {
   instruction_files(w,fs::canonicalize(w,cwd)?,os::home_dir(w).unwrap_or(""))
 }
 
-fn instruction_files(w : World,cwd : String,home_dir : String) -> Result[String,String] {
+fn instruction_files(w : World,raw : String,home_dir : String) -> Result[String,String] {
+  let cwd = normalized(raw)
   let mut dir = cwd
   let dirs = [cwd]
-  while dir!="/" && !fs::lstat(w,dir+"/.git").is_ok() {
-    dir=parent(dir)
+  while true {
+    let up = parent(dir)
+    if up==dir || up=="" {
+      let home = if home_dir=="" { "" } else { normalized(fs::canonicalize(w,home_dir).unwrap_or("")) }
+      dir=if home!="" && (cwd==home || cwd.starts_with(home+"/")) { home } else { cwd }
+      break
+    }
+    if fs::lstat(w,fs::join(dir,".git")).is_ok() { break }
+    dir=up
     dirs.push(dir)
   }
-  if dir=="/" && cwd!="/" {
-    let home = if home_dir=="" { "" } else { fs::canonicalize(w,home_dir).unwrap_or("") }
-    dir=if home!="" && (cwd==home || cwd.starts_with(home+"/")) { home } else { cwd }
-  }
-  let boundary = if dir=="/" { "/" } else { dir+"/" }
+  let boundary = if dir.ends_with("/") { dir } else { dir+"/" }
   dirs.reverse()
   let sections : Array[String] = []
   let seen : Array[String] = []
@@ -87,7 +99,7 @@ fn instruction_files(w : World,cwd : String,home_dir : String) -> Result[String,
   for base in dirs {
     if base!=dir && !base.starts_with(boundary) { continue }
     for name in ["AGENTS.md","CLAUDE.md"] {
-      let target = match fs::canonicalize(w,fs::join(base,name)) { Ok(path) => path; Err(_) => continue }
+      let target = match fs::canonicalize(w,fs::join(base,name)) { Ok(path) => normalized(path); Err(_) => continue }
       if !target.starts_with(boundary) || c::includes(seen,target) { continue }
       if !(fs::lstat(w,target) is Ok(info) && info.kind is fs::FileKind::File) { continue }
       let content = match read_text(w,target) { Ok(v) => v; Err(_) => continue }
@@ -191,7 +203,7 @@ pub fn credentials(w : World,root : String) -> Result[json::Json,String] {
   if !exists(w,file)? { return Ok(c::obj()) }
   let raw = match tools::files(w).open_read_nofollow(file) {
     Ok(v) => v
-    Err(_) => return Err("credentials.json must be a regular 0600 file (chmod 600 credentials.json)")
+    Err(_) => return Err(if fs::is_windows() { "credentials.json must be a private regular file" } else { "credentials.json must be a regular 0600 file (chmod 600 credentials.json)" })
   }
   if c::decode(raw) is Ok(v) && v.as_obj().is_some() { return Ok(v) }
   Err("invalid credentials.json")
@@ -217,7 +229,7 @@ fn write_private_file(w : World,path : String,raw : String) -> Result[Unit,Strin
   // For a missing target atomic_create uses 0666 under the umask.
   // Restrict the empty temporary before the first credential byte.
   let temp = fs::atomic_create(w,path)?
-  if fs::set_permissions(w,temp.temp_path,384).is_err() || fs::write_str(w,temp.file,raw).is_err() {
+  if (!fs::is_windows() && fs::set_permissions(w,temp.temp_path,384).is_err()) || fs::write_str(w,temp.file,raw).is_err() {
     let _ = fs::atomic_abort(w,temp)
     return Err("cannot write private credentials")
   }
@@ -225,12 +237,17 @@ fn write_private_file(w : World,path : String,raw : String) -> Result[Unit,Strin
   Ok(())
 }
 
+// Open without truncation. An append-only handle cannot take a Windows byte-range lock.
+fn open_lock(w : World,path : String) -> Result[fs::File,ioerr::IoError] {
+  fs::open(w,path,fs::OpenOptions::{..fs::open_options(),read:true,write:true,create:true})
+}
+
 pub fn store_oauth(w : World,root : String,name : String,oauth : json::Json) -> Result[Unit,String] {
   if !valid_name(name) { return Err("invalid provider name") }
   if oauth.as_obj().is_none() || c::text(oauth,"access_token")=="" {
     return Err("invalid oauth credential record")
   }
-  let lock = fs::open_append(w,root+"/auth.lock")?
+  let lock = open_lock(w,root+"/auth.lock")?
   let result = edit_oauth(w,root,name,oauth,lock)
   fs::close(w,lock)?
   result
@@ -248,7 +265,7 @@ pub fn with_oauth_lock[T](
     return Ok(out)
   }
   if !valid_name(name) { return Err("invalid provider name") }
-  let lock = fs::open_append(w, root + "/auth.lock")?
+  let lock = open_lock(w, root + "/auth.lock")?
   let result = run_oauth_locked(w, root, name, fallback_oauth, lock, action)
   let closed = fs::close(w, lock)
   match result {
@@ -298,7 +315,7 @@ fn edit_oauth(w : World,root : String,name : String,oauth : json::Json,lock : fs
 
 pub fn store_auth(w : World,root : String,name : String,kind : String,value : String) -> Result[Unit,String] {
   if !valid_name(name) { return Err("invalid provider name") }
-  let lock = fs::open_append(w,root+"/auth.lock")?
+  let lock = open_lock(w,root+"/auth.lock")?
   let result = edit_auth(w,root,name,kind,value,lock)
   fs::close(w,lock)?
   result
@@ -312,8 +329,10 @@ fn edit_auth(w : World,root : String,name : String,kind : String,value : String,
     if !c::includes(["key_file","api_key"],kind) || value=="" || value.contains("\n") || value.contains("\r") ||
     value.starts_with("sk-ant-oat") || value.starts_with("Bearer ") { return Err("expected an API key or Codex key file") }
     if kind=="key_file" {
-      if !value.starts_with("/") || (tools::files(w).open_read_nofollow(value)).is_err() {
-        return Err("Codex key_file requires an absolute path to a 0600 file")
+      let path = normalized(value)
+      let absolute = if fs::is_windows() { path.starts_with("//") || (path.length()>2 && path.slice(1,3)==":/") } else { path.starts_with("/") }
+      if !absolute || (tools::files(w).open_read_nofollow(value)).is_err() {
+        return Err("Codex key_file requires an absolute path to a private file (0600 on Unix)")
       }
     }
     next=c::put(next,name,c::obj([(kind,c::str(value))]))

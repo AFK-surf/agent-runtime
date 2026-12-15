@@ -314,7 +314,7 @@ fn provider_in_with(
       }
       exec = c::put(exec, "auth", c::obj([("kind", c::str("key_file")), ("path", c::str(token_path))]))
     } else {
-      if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires OAuth login (mar auth login codex) or a 0600 key_file") }
+      if file=="" || (tools::files(w).open_read_nofollow(file)).is_err() { return Err("Codex requires OAuth login (mar auth login codex) or a private key_file (0600 on Unix)") }
       exec=c::put(exec,"auth",c::obj([("kind",c::str("key_file")),("path",c::str(file))]))
     }
   } else {
@@ -431,7 +431,9 @@ pub fn default_prompt() -> String {
   "# Tools\n" +
   "- Prefer native tools: `file_read` (numbered lines, 48 KiB pages; `start_line`/`line_count`, not `sed`/`head`), `file_edit` (`old`/`new` or `edits[]`, no line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
   "- Issue independent tool calls in parallel in one turn (reads or edits to different files); plan first, then merge same-file edits into one `edits[]` call.\n" +
-  "- `shell_run` runs in `cwd`, waits 45s; pass `wait` (seconds) for longer runs, `pty:true` + `call` `shell.input` for interactive ones. Detach daemons: `setsid <cmd> >log 2>&1 </dev/null &`. If running, check `idle`/log tail; `tool.cancel` stuck runs, don't wait blindly.\n" +
+  "- `shell_run` runs in `cwd`, waits 45s; pass `wait` (seconds) for longer runs, `pty:true` + `call` `shell.input` for interactive ones. " +
+  (if fs::is_windows() { "Use cmd.exe commands." } else { "Detach daemons: `setsid <cmd> >log 2>&1 </dev/null &`." }) +
+  " If running, check `idle`/log tail; `tool.cancel` stuck runs, don't wait blindly.\n" +
   "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP tools (`wait`, `tool.cancel`, `end`, `history.list`); `tool.help` only for MCP.\n" +
   "\n" +
   "# Verification\n" +
@@ -452,6 +454,11 @@ pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json
   let headers = c::field(execution,"headers")
   if model_api::forbidden_auth(value,headers) { return Err("unsupported authentication") }
   let secrets : Array[json::Json] = []
+  if fs::is_windows() {
+    let path = endpoint(root)
+    files.push(c::str(path))
+    if read_text(w,path) is Ok(raw) && c::decode(raw) is Ok(addr) { secrets.push(c::field(addr,"token")) }
+  }
   for v in model_api::auth_secrets(headers,auth) { secrets.push(c::str(v)) }
   let saved = credentials(w,root)?
   for name in c::keys(saved) {

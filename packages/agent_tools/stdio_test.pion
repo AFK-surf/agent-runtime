@@ -1,3 +1,4 @@
+import "fs"
 import "agent_core" as c
 import "agent_model" as m
 
@@ -25,7 +26,7 @@ test "stdio_mcp_initialized_discovery_and_call" (w : World) {
   #|    else:
   #|        raise ValueError()
   #|    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
-  let server = c::obj([("standalone",c::flag(true)),("env",c::obj([("MCP_SETTING",c::str("present"))])),("name",c::str("test")),("command",c::str("python3")),("args",c::arr([c::str("-c"),c::str(script)]))])
+  let server = c::obj([("standalone",c::flag(true)),("env",c::obj([("MCP_SETTING",c::str("present"))])),("name",c::str("test")),("command",c::str(if fs::is_windows() { "python" } else { "python3" })),("args",c::arr([c::str("-c"),c::str(script)]))])
   let unknown = script.replace("2025-03-26","2099-01-01")
   let invalid = c::put(server,"args",c::arr([c::str("-c"),c::str(unknown)]))
   require(discover(w,invalid,m::cancellation()) is Err("incompatible MCP version"),"unknown version")

@@ -5,39 +5,73 @@ import "fs"
 import "proc"
 import "dial"
 import "net"
-
-// std/dial exposes connect but no Unix listener. Keep the POSIX ABI here,
-// and let std/net own readiness, partial writes and peer shutdown.
-extern "C" fn socket(domain : Int,kind : Int,protocol : Int) -> Int = "socket"
-extern "C" fn bind_fd(fd : Int,address : Ptr,len : Int) -> Int = "bind"
-extern "C" fn listen_fd(fd : Int,backlog : Int) -> Int = "listen"
-extern "C" fn socket_pair(domain : Int,kind : Int,protocol : Int,pair : Ptr) -> Int = "socketpair"
-extern "C" fn fd_flags(fd : Int,op : Int,arg : Int) -> Int = "fcntl"
+import "rand"
 
 fn prepare(w : World,fd : Int) -> Bool {
-  fd>=0 && fd_flags(fd,2,1)==0 && tcp_set_nonblock(w,fd,true)
+  fd>=0 && tcp_set_nonblock(w,fd,true)
 }
 
-fn listen(w : World,path : String) -> Result[Int,String] {
-  let apple = os::os_name()=="macos"
-  let n = 3+path.length()
-  if n>(if apple { 106 } else { 110 }) || path.contains("\x00") { return Err("invalid or too long daemon socket path") }
-  let fd = socket(1,1,0)
-  if fd<0 { return Err("Unix socket unavailable") }
-  let address = ptr_alloc(n.to_int64())
-  ptr_write_u8(address,0L,if apple { n } else { 1 })
-  ptr_write_u8(address,1L,if apple { 1 } else { 0 })
-  for i in 0..path.length() { ptr_write_u8(address,i.to_int64()+2L,path.code_unit_at(i)) }
-  ptr_write_u8(address,n.to_int64()-1L,0)
-  let ok = prepare(w,fd) && bind_fd(fd,address,n)==0
-  ptr_free(address)
-  if !ok { tcp_close(w,fd); return Err("cannot bind daemon.sock") }
-  if fs::set_permissions(w,path,384).is_err() || listen_fd(fd,64)!=0 {
+fn endpoint(root : String) -> String {
+  fs::join(root,if fs::is_windows() { "daemon.addr" } else { "daemon.sock" })
+}
+
+fn loopback(w : World) -> Result[Int,String] {
+  let fd = tcp_listen(w,"127.0.0.1",0)
+  if fd<0 { return Err("cannot listen on loopback") }
+  if tcp_local_port(w,fd)<=0 || !prepare(w,fd) {
     tcp_close(w,fd)
-    let _ = fs::remove_file(w,path)
-    return Err("cannot listen on daemon.sock")
+    return Err("cannot prepare loopback listener")
   }
   Ok(fd)
+}
+
+fn loopback_pair(w : World) -> Result[(Int,Int),String] {
+  let listener = loopback(w)?
+  let connected = dial::tcp_connect_timeout(w,"127.0.0.1",tcp_local_port(w,listener),500)
+  let left = match connected { Ok(fd) => fd; Err(e) => { tcp_close(w,listener); return Err(e.to_string()) } }
+  let poll = match net::poller_new(w) {
+    Ok(p) => p
+    Err(e) => { tcp_close(w,left); tcp_close(w,listener); return Err(e) }
+  }
+  let ready = net::poller_add(w,poll,listener,net::EV_READ) && net::poller_wait(w,poll,500)>0
+  net::poller_close(w,poll)
+  let right = if ready { tcp_accept(w,listener) } else { -1 }
+  tcp_close(w,listener)
+  if !prepare(w,left) || !prepare(w,right) {
+    tcp_close(w,left)
+    if right>=0 { tcp_close(w,right) }
+    return Err("cannot create private TCP pair")
+  }
+  Ok((left,right))
+}
+
+fn listen(w : World,path : String,token : String) -> Result[Int,String] {
+  if token!="" {
+    let fd = loopback(w)?
+    let addr = c::obj([("port",c::num(tcp_local_port(w,fd).to_int64())),("token",c::str(token))])
+    if fs::write_atomic(w,path,c::encode(addr).to_bytes()).is_err() {
+      tcp_close(w,fd)
+      return Err("cannot publish daemon address")
+    }
+    return Ok(fd)
+  }
+  let fd = dial::unix_listen(w,path,64)?
+  if !prepare(w,fd) || fs::set_permissions(w,path,384).is_err() {
+    tcp_close(w,fd)
+    let _ = fs::remove_file(w,path)
+    return Err("cannot prepare daemon.sock")
+  }
+  Ok(fd)
+}
+
+fn dial_daemon(w : World,root : String) -> Result[(Int,String),String] {
+  let path = endpoint(root)
+  if !fs::is_windows() { return Ok((dial::unix_connect_timeout(w,path,500)?,"")) }
+  let addr = c::decode(read_text(w,path)?)?
+  let port = c::count(addr,"port")
+  let token = c::text(addr,"token")
+  if port<1L || port>65535L || token.length()!=64 { return Err("invalid daemon address") }
+  Ok((dial::tcp_connect_timeout(w,"127.0.0.1",port.to_int(),500)?,token))
 }
 
 pub struct DaemonClient {
@@ -64,9 +98,10 @@ fn compatible(reply : json::Json) -> Bool {
   reply.get_i64("id")==Some(0L) && c::text(info,"version")==VERSION && c::text(info,"protocol")==PROTOCOL
 }
 
-fn ping(w : World,fd : Int) -> Result[(DaemonClient,json::Json),String] {
+fn ping(w : World,fd : Int,token : String) -> Result[(DaemonClient,json::Json),String] {
   let cli = client(w,fd)?
-  if cli.send(w,c::num(0L),"daemon_ping",c::obj()).is_ok() && cli.receive(w,3000) is Ok(Some(reply)) {
+  let auth = if token=="" { c::obj() } else { c::obj([("token",c::str(token))]) }
+  if cli.send(w,c::num(0L),"daemon_ping",auth).is_ok() && cli.receive(w,3000) is Ok(Some(reply)) {
     let info = c::field(reply,"result")
     if reply.get_i64("id")==Some(0L) && reply.get("error").is_none() && c::text(info,"version")!="" && c::text(info,"protocol")!="" {
       return Ok((cli,reply))
@@ -77,8 +112,8 @@ fn ping(w : World,fd : Int) -> Result[(DaemonClient,json::Json),String] {
 }
 
 pub fn DaemonClient::connect_control(w : World,root : String) -> Result[DaemonClient,String] {
-  if dial::unix_connect_timeout(w,root+"/daemon.sock",500) is Ok(fd) {
-    let (cli,_) = ping(w,fd)?
+  if dial_daemon(w,root) is Ok((fd,token)) {
+    let (cli,_) = ping(w,fd,token)?
     return Ok(cli)
   }
   Err("daemon is not running")
@@ -109,8 +144,8 @@ fn wait_released(w : World,root : String) -> Result[Unit,String] {
   let until = clock_monotonic_us()+5000000L
   let mut delay = 5
   while clock_monotonic_us()<until {
-    if !fs::try_exists(w,root+"/daemon.sock")? {
-      let file = fs::open_append(w,root+"/daemon.lock")?
+    if !fs::try_exists(w,endpoint(root))? {
+      let file = open_lock(w,root+"/daemon.lock")?
       let locked = fs::try_lock(w,file)
       fs::close(w,file)?
       if locked? { return Ok(()) }
@@ -122,9 +157,8 @@ fn wait_released(w : World,root : String) -> Result[Unit,String] {
 }
 
 pub fn DaemonClient::connect(w : World,root : String,start : Bool,executable : String = "") -> Result[DaemonClient,String] {
-  let path = root+"/daemon.sock"
-  if dial::unix_connect_timeout(w,path,500) is Ok(fd) {
-    let (cli,reply) = ping(w,fd)?
+  if dial_daemon(w,root) is Ok((fd,token)) {
+    let (cli,reply) = ping(w,fd,token)?
     if compatible(reply) { return Ok(cli) }
     let info = c::field(reply,"result")
     if !start || !idle(info) {
@@ -145,8 +179,8 @@ pub fn DaemonClient::connect(w : World,root : String,start : Bool,executable : S
   let until = clock_monotonic_us()+5000000L
   let mut delay = 5
   while clock_monotonic_us()<until {
-    if dial::unix_connect_timeout(w,path,500) is Ok(fd) {
-      let (cli,reply) = ping(w,fd)?
+    if dial_daemon(w,root) is Ok((fd,token)) {
+      let (cli,reply) = ping(w,fd,token)?
       if compatible(reply) { return Ok(cli) }
       cli.close(w)
       return Err("started daemon has an incompatible version or protocol")
@@ -158,13 +192,11 @@ pub fn DaemonClient::connect(w : World,root : String,start : Bool,executable : S
 }
 
 pub fn DaemonClient::local(w : World,root : String,s : Scope) -> Result[DaemonClient,String] {
-  let pair = ptr_alloc(8L)
-  if socket_pair(1,1,0,pair)!=0 { ptr_free(pair); return Err("cannot create private socket pair") }
-  let left = ptr_read_i32(pair,0L)
-  let right = ptr_read_i32(pair,4L)
-  ptr_free(pair)
-  let cli = match client(w,left) { Ok(v) => v; Err(e) => { tcp_close(w,right); return Err(e) } }
-  spawn(s,fn() -> Unit { let _ = serve(w,root,-1,right) })
+  let token = if fs::is_windows() { rand::random_hex(w,32)? } else { "" }
+  let (left,right) = if token=="" { dial::unix_socketpair(w)? } else { loopback_pair(w)? }
+  spawn(s,fn() -> Unit { let _ = serve(w,root,-1,right,token) })
+  if token=="" { return client(w,left) }
+  let (cli,_) = ping(w,left,token)?
   Ok(cli)
 }
 

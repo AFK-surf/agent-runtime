@@ -80,7 +80,7 @@ fn standalone(w : World,argv : Array[String],cmd : String) -> Result[Unit,String
     if argv[2]=="serve" { os::install_terminate_handler(w)?; return shell::daemon(w,root) }
     c::obj([("action",c::str(argv[2]))])
   } else { parse(argv,name)? }
-  let implicit = (cmd=="" || cmd.starts_with("-")) && (argv[0]=="mar" || argv[0].ends_with("/mar"))
+  let implicit = (cmd=="" || cmd.starts_with("-")) && is_mar(argv[0])
   let headless = args.get("prompt").is_some() || c::enabled(args,"json")
   if name=="tui" && headless { return Err("use mar chat for -p or --json") }
   if name=="tui" || (implicit && tty && !headless) { return mar_tui::run(w,root,args) }

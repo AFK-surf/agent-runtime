@@ -37,13 +37,15 @@ fn config_case(w : World,dir : String) -> Result[Unit,String] {
   if models[0]!=("fixture","local","Configured") ||
   services.length()!=1 || services[0]!=("editor","stdio","1 tool") { return Err("invalid settings summary") }
   let path = dir+"/credentials.json"
-  if fs::stat(w,path)?.mode!=384 { return Err("expected mode 0600") }
+  if !fs::is_windows() && fs::stat(w,path)?.mode!=384 { return Err("expected mode 0600") }
   let exec = provider(w,again,"fixture","",credentials(w,dir)?)?
   if c::text(exec,"protocol")!="openai_chat_completions" || c::text(c::field(exec,"auth"),"value")!="fixture-value" ||
   c::text(c::field(exec,"headers"),"X")!="test" || c::encode(c::selection(exec)?).contains("fixture-value") { return Err("invalid provider") }
-  fs::set_permissions(w,path,420)?
-  if credentials(w,dir).is_ok() || store_auth(w,dir,"new","api_key","x").is_ok() { return Err("accepted overbroad file") }
-  fs::set_permissions(w,path,384)?
+  if !fs::is_windows() {
+    fs::set_permissions(w,path,420)?
+    if credentials(w,dir).is_ok() || store_auth(w,dir,"new","api_key","x").is_ok() { return Err("accepted overbroad file") }
+    fs::set_permissions(w,path,384)?
+  }
   store_auth(w,dir,"fixture","remove","")?
   if c::keys(credentials(w,dir)?).length()!=0 { return Err("remove failed") }
   fs::remove_file(w,path)?
@@ -376,7 +378,7 @@ test "default_prompt_names_call_contract" {
   require(prompt.contains("numbered lines") && prompt.contains("48 KiB") && prompt.contains("edits[]") && prompt.contains("no line-number prefixes"),"default prompt names numbered reads and batched edits")
   require(prompt.contains("`start_line`/`line_count`, not `sed`/`head`") && prompt.contains("merge same-file edits"),"default prompt steers ranged reads and merged edits")
   require(prompt.contains("in parallel in one turn") && prompt.contains("edits to different files"),"default prompt allows parallel edits")
-  require(prompt.contains("waits 45s") && prompt.contains("`wait` (seconds)") && prompt.contains("`pty:true`") && prompt.contains("`shell.input`") && prompt.contains("setsid"),"default prompt names foreground waits and daemons")
+  require(prompt.contains("waits 45s") && prompt.contains("`wait` (seconds)") && prompt.contains("`pty:true`") && prompt.contains("`shell.input`") && prompt.contains(if fs::is_windows() { "cmd.exe" } else { "setsid" }),"default prompt names foreground waits and daemons")
   require(prompt.contains("Before the first tool call") && prompt.contains("phase changes") && prompt.contains("do not narrate routine calls"),"default prompt anchors phases")
   require(prompt.contains("diagnose the latest output") && prompt.contains("without new evidence"),"default prompt diagnoses failures before retrying")
   require(prompt.contains("focused direct checks") && prompt.contains("stop once target checks pass") && prompt.contains("do not build extra throwaway test suites"),"default prompt names the stop condition")

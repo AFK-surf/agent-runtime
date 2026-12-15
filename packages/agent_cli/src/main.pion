@@ -3,8 +3,15 @@ import "agent_core" as c
 import "agent_store" as store
 import "json"
 import "os"
+import "fs"
 
 let VERSION : String = pkg_version()
+
+fn is_mar(path : String) -> Bool {
+  if !fs::is_windows() { return path=="mar" || path.ends_with("/mar") }
+  let name = path.replace("\\","/").split("/").pop().unwrap_or("")
+  name=="mar" || name=="mar.exe"
+}
 
 fn output(w : World,data : json::Json) -> Unit {
   let _ = os::stdout_write_str(w,c::encode(data)+"\n")
@@ -66,13 +73,13 @@ fn inspect(w : World,argv : Array[String]) -> Result[Unit,String] {
 pub fn main(w : World) -> Int {
   let argv = world_args(w)
   let cmd = if argv.length()>1 { argv[1] } else { "" }
-  if cmd=="" && !(argv[0]=="mar" || argv[0].ends_with("/mar")) {
+  if cmd=="" && !is_mar(argv[0]) {
     note(w,"usage: agent-runtime monoid-rpc | run | inspect DATA_DIR SESSION_ID | --version")
     return 2
   }
   if cmd=="run" && argv.length()==2 { return rpc(w,true) }
   match cmd {
-    "--version" => { io_println(w,(if argv[0]=="mar" || argv[0].ends_with("/mar") { "mar " } else { "agent-runtime " })+VERSION+" (protocol=monoid-rpc/1)"); 0 }
+    "--version" => { io_println(w,(if is_mar(argv[0]) { "mar " } else { "agent-runtime " })+VERSION+" (protocol=monoid-rpc/1)"); 0 }
     "monoid-rpc" => rpc(w,false)
     "inspect" => match inspect(w,argv) {
       Ok(_) => 0

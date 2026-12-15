@@ -20,6 +20,21 @@ curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts
 `--from-dir DIR` installs from downloaded release files. `MAR_VERSION`
 selects the release when `--version` is absent.
 
+On Windows x64 or ARM64, run these commands in PowerShell. The installer
+verifies the ZIP against `SHA256SUMS` and installs `mar.exe` in
+`%LOCALAPPDATA%\Programs\mar\bin`. Add that folder to your user PATH
+to use `mar` in new terminals.
+
+```powershell
+Invoke-WebRequest -UseBasicParsing https://github.com/AFK-surf/agent-runtime/releases/latest/download/install.ps1 -OutFile install.ps1
+.\install.ps1
+& "$env:LOCALAPPDATA\Programs\mar\bin\mar.exe" --version
+```
+
+Use `-Version vX.Y.Z` to pin a release and `-Dir PATH` to change the
+destination. For offline installation, add `-FromDir PATH` pointing to the
+folder containing the matching Windows ZIP and `SHA256SUMS`.
+
 Use OpenCode Go or OpenCode Zen with a key from opencode.ai:
 
 ```sh
@@ -29,7 +44,7 @@ mar                                     # opencode-zen uses OPENCODE_API_KEY
 ```
 
 Tags `vX.Y.Z` matching `packages/agent_cli/pion.toml` publish the archives,
-`install.sh` and `SHA256SUMS` through `.github/workflows/release.yml`.
+`install.sh`, `install.ps1` and `SHA256SUMS` through `.github/workflows/release.yml`.
 
 ## Build and test
 
@@ -50,9 +65,11 @@ out/agent-runtime --version
 
 Build the same entry point as `out/mar` or link it to `out/agent-runtime`.
 Both names support the existing host protocol and version probe. The standalone
-shell targets Linux and macOS. It uses a dedicated private directory
-`$MAR_HOME` (default `~/.mar`, mode 0700) for configuration, credentials,
-the Unix socket and sessions.
+shell targets Linux, macOS and Windows. It uses a dedicated private directory
+`$MAR_HOME` (default `~/.mar`, mode 0700 on Unix) for configuration, credentials,
+daemon discovery and sessions. Windows uses an ephemeral loopback port
+and a fresh authentication token in `daemon.addr`. Keep this directory and
+key files private with Windows ACLs. Unix uses `daemon.sock` (0600).
 
 ```sh
 ln -s agent-runtime out/mar
@@ -154,13 +171,13 @@ Protocols are `openai_responses`, `openai_chat`, `anthropic_messages` and
 to import `~/.codex/auth.json`, or `/login` inside the TUI). Importing shares the
 refresh token chain with Codex CLI; run `mar auth login codex` for an independent
 session. OAuth tokens are
-stored in `credentials.json` (mode 0600) and refreshed automatically by the
+stored in `credentials.json` (mode 0600 on Unix) and refreshed automatically by the
 standalone shell while `agent_core` and `agent_runtime` stay OAuth-stateless.
 Use `mar auth set NAME --key-env VAR` or pipe an API key to
 `mar auth set NAME --stdin`. `mar auth list` shows the saved names and
 credential types (`oauth`, `api_key`, `key_file`). `mar auth remove NAME`
 removes an entry. Codex also accepts `mar auth set codex --key-file PATH`
-with an absolute path to a 0600 regular file. Claude.ai subscription
+with an absolute path to a private regular file (0600 on Unix). Claude.ai subscription
 authentication is unsupported. Keep secrets out of prompts, headers,
 command arguments and workspace instructions.
 

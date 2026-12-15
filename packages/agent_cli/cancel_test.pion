@@ -8,7 +8,7 @@ fn cancellation_case(w : World,f : Fixture) -> Result[Unit,String] {
   let status = until(w,f,1L,"")?
   rpc_send(w,f,2L,"prompt",input(1L))?
   let (socket,_,_) = take_request(w,f)?
-  let args = c::obj([("command",c::str("printf running; exec sleep 5")),("timeout_ms",c::num(6000L))])
+  let args = c::obj([("command",c::str(shell_fixture(w,f,"printf running; exec sleep 5","print('running'); time.sleep(5)"))),("timeout_ms",c::num(6000L))])
   respond(w,socket,"text/event-stream",invoke("shell.run",args,60L))
   let started = live_kind(w,f,"start")?
   if c::text(started,"step")!="tool" || c::text(started,"tool")!="shell.run" { return Err("tool step") }

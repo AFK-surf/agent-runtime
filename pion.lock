@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "app"
 git = "https://github.com/AFK-surf/pion-tui.git"
-ref = "rev:6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
-rev = "6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
+ref = "rev:96940c6efc3d7910c5b013e9718db31cc48ea519"
+rev = "96940c6efc3d7910c5b013e9718db31cc48ea519"
 subdir = "packages/app"
 
 [[package]]
@@ -74,8 +74,8 @@ subdir = "packages/http1"
 [[package]]
 name = "input"
 git = "https://github.com/AFK-surf/pion-tui.git"
-ref = "rev:6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
-rev = "6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
+ref = "rev:96940c6efc3d7910c5b013e9718db31cc48ea519"
+rev = "96940c6efc3d7910c5b013e9718db31cc48ea519"
 subdir = "packages/input"
 
 [[package]]
@@ -144,8 +144,8 @@ subdir = "packages/toml"
 [[package]]
 name = "tuitest"
 git = "https://github.com/AFK-surf/pion-tui.git"
-ref = "rev:6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
-rev = "6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
+ref = "rev:96940c6efc3d7910c5b013e9718db31cc48ea519"
+rev = "96940c6efc3d7910c5b013e9718db31cc48ea519"
 subdir = "packages/tuitest"
 
 [[package]]
@@ -207,8 +207,8 @@ subdir = "packages/websocket"
 [[package]]
 name = "widgets"
 git = "https://github.com/AFK-surf/pion-tui.git"
-ref = "rev:6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
-rev = "6f11dfa3a842a6a46b27ac9d9bec95868e78fec3"
+ref = "rev:96940c6efc3d7910c5b013e9718db31cc48ea519"
+rev = "96940c6efc3d7910c5b013e9718db31cc48ea519"
 subdir = "packages/widgets"
 
 [[package]]

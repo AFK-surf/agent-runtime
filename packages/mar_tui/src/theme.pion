@@ -202,7 +202,9 @@ fn spinner_glyph(frame : Int) -> String {
   frames[((frame % 8) + 8) % 8]
 }
 
-fn abbreviate_path(path : String, home : String, max_cols : Int) -> String {
+fn abbreviate_path(raw : String, base : String, max_cols : Int) -> String {
+  let path = if fs::is_windows() { raw.replace("\\", "/") } else { raw }
+  let home = if fs::is_windows() { base.replace("\\", "/") } else { base }
   if path == "" || max_cols <= 0 { return "" }
   let mut display = path
   if home != "" {
@@ -244,7 +246,7 @@ fn parse_git_head(raw : String) -> String {
 // Read current git branch using pure fs::read_file (called on background worker only).
 fn read_git_branch(w : World, cwd : String) -> String {
   if cwd == "" { return "" }
-  let mut dir = cwd
+  let mut dir = if fs::is_windows() { cwd.replace("\\", "/") } else { cwd }
   for _ in 0..8 {
     let head_path = dir + "/.git/HEAD"
     if fs::read_file(w, head_path) is Ok(bytes) {
@@ -254,7 +256,7 @@ fn read_git_branch(w : World, cwd : String) -> String {
       let text = bytes.to_string().trim()
       if text.starts_with("gitdir:") {
         let gd = text.slice(7, text.length()).trim()
-        let resolved = if gd.starts_with("/") { gd } else { dir + "/" + gd }
+        let resolved = if gd.starts_with("/") || (fs::is_windows() && (gd.starts_with("\\") || (gd.length() > 2 && gd.code_unit_at(1) == 58))) { gd } else { dir + "/" + gd }
         if fs::read_file(w, resolved + "/HEAD") is Ok(hb) {
           return parse_git_head(hb.to_string())
         }

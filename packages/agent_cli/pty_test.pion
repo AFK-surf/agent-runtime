@@ -35,7 +35,7 @@ fn interactive_case(w : World,f : Fixture) -> Result[Unit,String] {
   rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
   let status = until(w,f,1L,"")?
   rpc_send(w,f,2L,"prompt",input(1L))?
-  let (id,first,_) = start_pty(w,f,"printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"")?
+  let (id,first,_) = start_pty(w,f,shell_fixture(w,f,"printf 'READY\\n'; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"","print('READY'); print('ECHO:'+input())"))?
   // Peek without input until the program is waiting for its line.
   let mut held = first
   let mut ready = false
@@ -95,7 +95,7 @@ fn recovery_case(w : World,f : Fixture) -> Result[Unit,String] {
   let opened = until(w,f,1L,"")?
   let session = c::text(opened,"session_id")
   rpc_send(w,f,2L,"prompt",input(1L))?
-  let script = "printf x >> count; printf 'READY\\n'; IFS= read -r l; printf '%s' \"$l\" >> got"
+  let script = shell_fixture(w,f,"printf x >> count; printf 'READY\\n'; IFS= read -r l; printf '%s' \"$l\" >> got","with open('count','a') as f: f.write('x')\nprint('READY')\nwith open('got','a') as f: f.write(input())")
   let (id,held,_) = start_pty(w,f,script)?
   for i in 0..100 {
     if fs::read_to_string(w,f.dir+"/count") is Ok(_) { break }
@@ -104,8 +104,9 @@ fn recovery_case(w : World,f : Fixture) -> Result[Unit,String] {
   let pid = proc::child_pid(f.child)
   if pid<=0 { tcp_close(w,held); return Err("invalid runtime pid") }
   proc::child_signal_tree(w,f.child,proc::SIGKILL)?
-  let _ = proc::child_wait(w,f.child)?
+  let exited = wait_fixture_exit(w,f.child)
   tcp_close(w,held)
+  let _ = exited?
   proc::child_close(w,f.child)
   f.child=start(w,f.bin,"monoid-rpc")?
   f.pending=""

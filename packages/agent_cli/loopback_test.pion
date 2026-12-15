@@ -155,6 +155,7 @@ fn live_kind(w : World,f : Fixture,kind : String) -> Result[json::Json,String] {
 fn protocol_case(w : World,f : Fixture,protocol : String) -> Result[Unit,String] {
   write(w,f,c::put(config(f,protocol),"text",c::str("hi")))?
   let status = until(w,f,1L,"")?
+  if c::text(status,"runtime_version")!=VERSION { return Err("runtime version differs from CLI") }
   if c::count(status,"protocol_version")!=1L { return Err("missing protocol revision") }
   let (fd,head,body) = take_request(w,f)?
   let path = match protocol {

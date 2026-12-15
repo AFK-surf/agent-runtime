@@ -170,6 +170,13 @@ fn repair_tool_key(r : Runner,args : json::Json) -> json::Json {
 /// canonical catalog name. Every other name is returned unchanged.
 pub fn canonical_tool_name(name : String) -> String { m::canonical_name(name) }
 
+fn canonical_envelope(args : json::Json) -> json::Json {
+  if args.as_obj().is_none() { return args }
+  let tool = c::text(args,"tool")
+  let canon = canonical_tool_name(tool)
+  if canon==tool { args } else { c::put(args,"tool",c::str(canon)) }
+}
+
 /// A short activity label (1..=80 bytes) for a call that carried no usable
 /// `action`: the first command line for `shell.run`, the tool and path for
 /// `file.*`, a compact label for the meta tools, else the tool name.
@@ -239,7 +246,7 @@ fn normalize_call_action(r : Runner,args : json::Json) -> json::Json {
 fn direct_envelope(name : String,args : json::Json) -> json::Json {
   if c::field(args,"arguments").as_obj().is_some() && c::text(args,"action").trim()!="" {
     if c::text(args,"tool")=="" { return c::put(args,"tool",c::str(name)) }
-    return args
+    return canonical_envelope(args)
   }
   let inner = c::remove_keys(args,["wait"])
   lift_shell_wait(c::obj([("tool",c::str(name)),("action",c::str(auto_action(name,inner))),("arguments",args)]))
@@ -280,7 +287,7 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
     let mut supported = name=="call"
     if !blocked {
       if supported {
-        args=repair_tool_key(r,args)
+        args=canonical_envelope(repair_tool_key(r,args))
         args=lift_shell_wait(normalize_call_action(r,args))
       }
       else if r.registry.definitions.get(canonical_tool_name(name)).is_some() && decoded is Ok(value) && value.as_obj().is_some() {

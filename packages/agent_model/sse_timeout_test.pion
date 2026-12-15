@@ -1,5 +1,6 @@
 import "agent_core" as c
 import "json"
+import "http1"
 
 fn sse_peer(w : World,initial : String,delay : Int,heartbeats : Int,finish : String,client : (String) -> Unit) -> Unit {
   let listener = tcp_listen(w,"127.0.0.1",0)
@@ -7,7 +8,16 @@ fn sse_peer(w : World,initial : String,delay : Int,heartbeats : Int,finish : Str
   scope(w,fn(s : Scope) -> Unit {
     spawn(s,fn() -> Unit {
       let fd = tcp_accept(w,listener)
-      let _ = read_header(w,fd)
+      // Drain the POST before replying so Winsock does not reset the connection on close.
+      let raw = read_header(w,fd)
+      if http1::parse_request(raw.to_bytes()) is Ok(http1::ParseStatus::Complete(req,n)) {
+        let mut remaining = n+req.content_length().unwrap_or(0L).to_int()-raw.length()
+        while remaining>0 {
+          let chunk = tcp_read(w,fd,remaining)
+          if chunk=="" { panic("incomplete SSE request body") }
+          remaining-=chunk.length()
+        }
+      } else { panic("invalid SSE request header") }
       let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"+initial)
       for i in 0..heartbeats {
         sleep_ms(w,delay)
@@ -82,6 +92,7 @@ test "sse_timeout_retryable_after_live_delta" (w : World) {
 fn slow_prefill(w : World,protocol : String,initial : String,output : String) -> Unit {
   sse_peer(w,initial,350,0,output,fn(base : String) -> Unit {
     let result = run_request(w,no_files(),timed_execution(protocol,base),c::obj(),cancellation(),fn(_ : c::ModelEvent) -> Unit { () })
+    if result is Err(e) { panic("slow prefill for "+protocol+": "+c::encode(e)) }
     require(result is Ok(reply) && c::text(reply,"assistant_text")=="ok","slow prefill for "+protocol)
   })
 }

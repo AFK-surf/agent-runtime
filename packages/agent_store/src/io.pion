@@ -20,7 +20,8 @@ struct Lease { mut file : Option[fs::File] }
 fn acquire(w : World,lease : Lease,dir : String,sync_entry : (String) -> Result[Unit,String]) -> Result[Unit,String] {
   if lease.file.is_some() { return Err("Store already in use") }
   fs::create_dir_all(w,dir)?
-  let f = fs::open_append(w,dir+"/.session.lock")?
+  // LockFileEx requires read or full write access, not append-only access.
+  let f = fs::open(w,dir+"/.session.lock",fs::OpenOptions::{..fs::open_options(),read:true,write:true,create:true})?
   match fs::try_lock(w,f) {
     Ok(true) => lease.file=Some(f)
     other => {
@@ -126,7 +127,7 @@ pub fn disk(w : World) -> StoreIo {
       finish(w,f,write(w,f,data,sync))
     },
     truncate:fn(path : String,n : Int64) -> Result[Unit,String] {
-      let f = fs::open_append(w,path)?
+      let f = fs::open(w,path,fs::OpenOptions::{..fs::open_options(),read:false,write:true,create:true})?
       let result = fs::set_len(w,f,n)
       if result is Err(e) { return finish(w,f,Err(e.to_string())) }
       finish(w,f,write(w,f,Bytes::new(0),true))

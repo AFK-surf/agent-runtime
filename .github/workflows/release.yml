@@ -94,8 +94,17 @@ jobs:
             runner: ubuntu-24.04-arm
             cas: linux-arm64
             target: arm64-musl
+          - platform: windows-x64
+            runner: windows-2025
+            cas: windows-x64
+          - platform: windows-arm64
+            runner: windows-11-arm
+            cas: windows-arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 3
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 6
     env:
       TAG: ${{ needs.verify-tag.outputs.tag }}
       PLATFORM: ${{ matrix.platform }}
@@ -108,13 +117,18 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.verify-tag.outputs.sha }}
 
+      - uses: ./.github/actions/windows-pion
+        if: runner.os == 'Windows'
+
       - name: Read the pinned Pion toolchain
+        if: runner.os != 'Windows'
         id: pin
         run: |
           echo "rev=$(sed -n 's/[[:space:]]*#.*$//; /^[[:space:]]*$/d; p; q' TOOLCHAIN | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
           { echo 'sha256<<PION_SHA256_EOF'; cat TOOLCHAIN.sha256; echo 'PION_SHA256_EOF'; } >> "$GITHUB_OUTPUT"
 
       - name: Fetch the prebuilt Pion toolchain
+        if: runner.os != 'Windows'
         id: pion
         uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
         with:
@@ -132,7 +146,7 @@ jobs:
           echo "PION_TOOLCHAIN_DIR=$PION_FETCHED_DIR" >> "$GITHUB_ENV"
 
       - name: Restore pinned Pion toolchain
-        if: steps.pion.outputs.toolchain-hit != 'true'
+        if: runner.os != 'Windows' && steps.pion.outputs.toolchain-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion-toolchain
@@ -142,9 +156,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/git
-          key: pion-git-${{ runner.os == 'macOS' && 'darwin-' || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+          key: pion-git-${{ runner.os == 'macOS' && 'darwin-' || runner.os == 'Windows' && format('{0}-', matrix.cas) || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
           restore-keys: |
-            pion-git-${{ runner.os == 'macOS' && 'darwin-' || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-
+            pion-git-${{ runner.os == 'macOS' && 'darwin-' || runner.os == 'Windows' && format('{0}-', matrix.cas) || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-
 
       - name: Restore Pion CAS
         uses: actions/cache/restore@v4
@@ -161,7 +175,27 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y musl-tools
 
+      - name: Build and check mar.exe
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p dist/bin
+          pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar.exe
+          test "$(./dist/bin/mar.exe --version | tr -d '\r')" = "mar ${TAG#v} (protocol=monoid-rpc/1)"
+
+      - name: Package and test offline installation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = "mar-$env:TAG-$env:PLATFORM.zip"
+          Compress-Archive -Path dist/bin/mar.exe -DestinationPath "dist/$zip"
+          $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash
+          "$hash  $zip" | Set-Content dist/SHA256SUMS -Encoding ascii
+          ./scripts/install.ps1 -Version $env:TAG -FromDir dist -Dir "$env:RUNNER_TEMP/mar"
+          $version = & "$env:RUNNER_TEMP/mar/mar.exe" --version
+          if ($LASTEXITCODE -ne 0 -or $version -cne "mar $($env:TAG.Substring(1)) (protocol=monoid-rpc/1)") { throw "Unexpected version $version" }
+
       - name: Build and check mar
+        if: runner.os != 'Windows'
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -179,6 +213,7 @@ jobs:
           ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
 
       - name: Package
+        if: runner.os != 'Windows'
         run: |
           tar -czf "dist/mar-$TAG-$PLATFORM.tar.gz" -C dist/bin mar
           ls -l dist
@@ -186,7 +221,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -223,10 +260,15 @@ jobs:
 
       - name: Write SHA256SUMS
         run: |
-          cp scripts/install.sh dist/install.sh
+          cp scripts/install.sh scripts/install.ps1 dist/
           cd dist
           for platform in darwin-arm64 linux-x64 linux-arm64; do
             test -f "mar-$TAG-$platform.tar.gz" || { echo "missing mar-$TAG-$platform.tar.gz" >&2; exit 1; }
+          done
+          for platform in windows-x64 windows-arm64; do
+            zip="mar-$TAG-$platform.zip"
+            unzip -t "$zip"
+            test "$(unzip -Z1 "$zip")" = mar.exe
           done
           find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS

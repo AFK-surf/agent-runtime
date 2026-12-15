@@ -1,9 +1,19 @@
 import "agent_core" as c
 import "pion_auth"
 import "fs"
+import "net"
 
 fn mock_http_reply(status : Int, body : String) -> Result[(Int, String), String] {
   Ok((status, body))
+}
+
+// A failed grant can leave the client without a second request. The
+// scoped peer must still exit so the original client error can surface.
+fn oauth_readable(w : World, fd : Int) -> Bool {
+  let poll = match net::poller_new(w) { Ok(p) => p; Err(_) => return false }
+  let ready = net::poller_add(w, poll, fd, net::EV_READ) && net::poller_wait(w, poll, 5000) > 0
+  net::poller_close(w, poll)
+  ready
 }
 
 fn send_http_response(w : World, fd : Int, body : String) -> Unit {
@@ -232,8 +242,10 @@ fn oauth_import_and_loopback_case(w : World, dir : String) -> Result[Unit, Strin
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit {
       for _ in 0..2 {
+        if !oauth_readable(w, srv_fd) { break }
         let fd = tcp_accept(w, srv_fd)
         if fd < 0 { break }
+        if !oauth_readable(w, fd) { tcp_close(w, fd); break }
         let req = tcp_read(w, fd, 4096)
         if req.contains("/auth/device/code") {
           send_http_response(w, fd, c::encode(c::obj([

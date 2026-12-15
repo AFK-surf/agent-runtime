@@ -43,7 +43,7 @@ fn cold(w : World,f : Fixture) -> Result[Unit,String] {
   let opened = until(w,f,1L,"")?
   rpc_send(w,f,2L,"shutdown",c::obj())?
   let _ = until(w,f,2L,"")?
-  let _ = proc::child_wait(w,f.child)?
+  let _ = wait_fixture_exit(w,f.child)?
   proc::child_close(w,f.child)
   f.child=start(w,f.bin,"monoid-rpc")?
   f.pending=""
@@ -226,7 +226,7 @@ fn cold_catalog(w : World,f : Fixture) -> Result[Unit,String] {
   let _ = until(w,f,0L,"turn_ended")?
   rpc_send(w,f,3L,"shutdown",c::obj())?
   let _ = until(w,f,3L,"")?
-  let _ = proc::child_wait(w,f.child)?
+  let _ = wait_fixture_exit(w,f.child)?
   proc::child_close(w,f.child)
   f.child=start(w,f.bin,"monoid-rpc")?
   f.pending=""

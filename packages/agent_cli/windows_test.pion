@@ -1,0 +1,7 @@
+import "fs"
+
+fn shell_fixture(w : World,f : Fixture,unix : String,script : String) -> String {
+  if !fs::is_windows() { return unix }
+  if fs::write_file(w,fs::join(f.dir,"fixture.py"),("import os,sys,time,socket\n"+script).to_bytes()) is Err(e) { panic(e.to_string()) }
+  "python -u fixture.py"
+}

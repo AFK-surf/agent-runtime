@@ -241,7 +241,9 @@ fn pump(w : World,pty : proc::PtyChild,file : fs::File,secrets : Array[String],t
       let mut taken = if outbox.pending() { PTY_INPUT_BATCH } else { 0 }
       while taken<PTY_INPUT_BATCH && link.take() is Some(msg) {
         taken+=1
-        let block = if msg.eof { msg.data+"\u{4}" } else { msg.data }
+        // ConPTY interprets CR as Enter and a bare LF as Ctrl+J.
+        let data = if fs::is_windows() { msg.data.replace("\r\n","\r").replace("\n","\r") } else { msg.data }
+        let block = if msg.eof { data+"\u{4}" } else { data }
         if block!="" { outbox.blocks.push(block.to_bytes()) }
       }
       // While input is flowing the first read only drains what is there; a

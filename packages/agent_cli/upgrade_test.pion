@@ -1,23 +1,34 @@
+import "fs"
 import "proc"
 import "agent_shell" as shell
 
-// Drive the actual client executable against a one-connection Unix peer.
+// Drive the actual client executable against a one-connection local peer.
 // Keep the old lock after EOF to exercise the writer teardown interval.
 fn upgrade_case(w : World) -> Result[Unit,String] {
   let script =
-  #|import fcntl, json, os, socket, subprocess, sys, tempfile, time
+  #|import secrets, json, os, socket, subprocess, sys, tempfile, time
+  #|win = os.name == 'nt'
+  #|if win: import msvcrt
+  #|else: import fcntl
   #|binary, version, protocol = sys.argv[1:]
   #|def check(action, info, stop=False, upgrade=False, wrong_id=False):
   #|    with tempfile.TemporaryDirectory(prefix="mar-upgrade-") as root:
   #|        env = dict(os.environ, MAR_HOME=root)
-  #|        path = root + "/daemon.sock"
+  #|        path = os.path.join(root, "daemon.addr" if win else "daemon.sock")
   #|        def command(name):
   #|            return [binary, "daemon", name]
   #|        def control(name):
   #|            return subprocess.run(command(name), env=env, capture_output=True, timeout=6, check=True).stdout
-  #|        with open(root + "/daemon.lock", "a") as lock, socket.socket(socket.AF_UNIX) as server:
-  #|            fcntl.flock(lock, fcntl.LOCK_EX)
-  #|            server.bind(path)
+  #|        with open(root + "/daemon.lock", "a") as lock, socket.socket(socket.AF_INET if win else socket.AF_UNIX) as server:
+  #|            if win:
+  #|                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+  #|                server.bind(('127.0.0.1', 0))
+  #|                token = secrets.token_hex(32)
+  #|                with open(path, 'w') as f:
+  #|                    json.dump(dict(port=server.getsockname()[1], token=token), f)
+  #|            else:
+  #|                fcntl.flock(lock, fcntl.LOCK_EX)
+  #|                server.bind(path)
   #|            server.listen()
   #|            server.settimeout(5)
   #|            child = subprocess.Popen(command(action), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -29,6 +40,8 @@ fn upgrade_case(w : World) -> Result[Unit,String] {
   #|                    for line in stream:
   #|                        req = json.loads(line)
   #|                        method = req["method"]
+  #|                        if win and not methods:
+  #|                            assert req["params"]["token"] == token
   #|                        methods.append(method)
   #|                        assert method in ("daemon_ping", "daemon_stop")
   #|                        reply = dict(id=99 if wrong_id else req["id"], result=info if method=="daemon_ping" else {})
@@ -75,7 +88,7 @@ fn upgrade_case(w : World) -> Result[Unit,String] {
   #|check("start", dict(legacy, active_sessions=0), stop=True, upgrade=True)
   #|check("start", dict(modern, version=version, protocol="old"), stop=True, upgrade=True)
   let opts = proc::SpawnOptions::{..proc::spawn_options(),stdin:proc::Stdio::Null,stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Pipe}
-  let child = proc::start(w,["python3","-c",script,env_get(w,"PION_TEST_BIN").unwrap_or(""),shell::VERSION,shell::PROTOCOL],opts)?
+  let child = proc::start(w,[if fs::is_windows() { "python" } else { "python3" },"-c",script,env_get(w,"PION_TEST_BIN").unwrap_or(""),shell::VERSION,shell::PROTOCOL],opts)?
   let output = proc::child_communicate(w,child,Bytes::new(0),30000)
   let status = proc::child_wait_timeout(w,child,1000)
   proc::child_close(w,child)

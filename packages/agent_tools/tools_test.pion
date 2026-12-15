@@ -60,9 +60,9 @@ test "tools_real_files_and_process" (w : World) {
   require(c::field(slashed,"entries").eq(c::arr([hit])),"grep trailing slash relative paths")
   let globbed = file_tool(io,dir,"file.glob",c::obj([("pattern",c::str("*.txt")),("path",c::str(dir+"/"))])).unwrap_or(c::obj())
   require(c::field(globbed,"entries").eq(c::arr([c::str("note.txt")])),"glob trailing slash")
-  let result = processes(w).run("printf hello",dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  let result = processes(w).run(shell_fixture(w,dir,"result","printf hello","sys.stdout.write('hello')"),dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
   require(c::text(result,"tail")=="hello" && c::count(result,"exit_code")==0L,"shell")
-  let timeout = processes(w).run("exec sleep 5",dir,dir+"/timeout.log",25L,m::cancellation()).unwrap_or(c::obj())
+  let timeout = processes(w).run(shell_fixture(w,dir,"timeout","exec sleep 5","time.sleep(5)"),dir,dir+"/timeout.log",25L,m::cancellation()).unwrap_or(c::obj())
   require(c::text(timeout,"outcome")=="TimedOut" && c::count(timeout,"exit_code")!=0L,"timeout")
   let _ = fs::remove_all(w,dir)
 }
@@ -143,7 +143,7 @@ test "review_indirect_speaks" {
 test "review_utf8_shell_tail" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tail-*").unwrap_or("")
   require(dir!="","temp directory")
-  let result = processes(w).run("printf '中文%.0s' $(seq 1 1500)",dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  let result = processes(w).run(shell_fixture(w,dir,"result","printf '中文%.0s' $(seq 1 1500)","sys.stdout.buffer.write(('中文'*1500).encode())"),dir,dir+"/live.log",2000L,m::cancellation()).unwrap_or(c::obj())
   let _ = fs::remove_all(w,dir)
   let tail = c::text(result,"tail")
   require(tail.length()==9000 && tail.ends_with("中文") && !c::enabled(result,"truncated") && c::count(result,"total_bytes")==9000L,"whole log up to 32 KiB")
@@ -154,9 +154,9 @@ test "shell_head_tail_summary" (w : World) {
   require(dir!="","temp directory")
   // 8191 ASCII bytes put a 3-byte character across the 8 KiB head cut; 12000
   // three-byte characters (36000 bytes) put the 24 KiB back cut mid-character.
-  let cmd = "printf 'E%.0s' $(seq 1 8191); printf '中%.0s' $(seq 1 12000); printf 'DONE'"
+  let cmd = shell_fixture(w,dir,"cmd","printf 'E%.0s' $(seq 1 8191); printf '中%.0s' $(seq 1 12000); printf 'DONE'","sys.stdout.buffer.write(('E'*8191+'中'*12000+'DONE').encode())")
   let result = processes(w).run(cmd,dir,dir+"/big.log",5000L,m::cancellation()).unwrap_or(c::obj())
-  let exact = processes(w).run("printf 'x%.0s' $(seq 1 32768)",dir,dir+"/edge.log",5000L,m::cancellation()).unwrap_or(c::obj())
+  let exact = processes(w).run(shell_fixture(w,dir,"exact","printf 'x%.0s' $(seq 1 32768)","sys.stdout.write('x'*32768)"),dir,dir+"/edge.log",5000L,m::cancellation()).unwrap_or(c::obj())
   let _ = fs::remove_all(w,dir)
   let total = 8191L+36000L+4L
   require(c::enabled(result,"truncated") && c::count(result,"total_bytes")==total,"summary flags: "+c::encode(c::remove_keys(result,["tail"])))
@@ -226,9 +226,9 @@ test "shell_injects_ai_agent_and_strips_credentials" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-env-*").unwrap_or("")
   require(dir!="","temp directory")
   let prot = c::obj([("env_unset",c::arr([c::str("OPENAI_API_KEY")]))])
-  let priv = processes(w,true,[],prot).run("printf '%s|%s' \"$AI_AGENT\" \"${OPENAI_API_KEY:-unset}\"",dir,dir+"/priv.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  let priv = processes(w,true,[],prot).run(shell_fixture(w,dir,"priv","printf '%s|%s' \"$AI_AGENT\" \"${OPENAI_API_KEY:-unset}\"","sys.stdout.write(os.environ['AI_AGENT']+'|'+os.getenv('OPENAI_API_KEY','unset'))"),dir,dir+"/priv.log",2000L,m::cancellation()).unwrap_or(c::obj())
   require(c::text(priv,"tail")=="mar|unset","private shell sees AI_AGENT=mar and strips credentials")
-  let pub_res = processes(w,false).run("printf '%s' \"$AI_AGENT\"",dir,dir+"/pub.log",2000L,m::cancellation()).unwrap_or(c::obj())
+  let pub_res = processes(w,false).run(shell_fixture(w,dir,"pub_res","printf '%s' \"$AI_AGENT\"","sys.stdout.write(os.environ['AI_AGENT'])"),dir,dir+"/pub.log",2000L,m::cancellation()).unwrap_or(c::obj())
   require(c::text(pub_res,"tail")=="mar","default shell sees AI_AGENT=mar")
   let _ = fs::remove_all(w,dir)
 }

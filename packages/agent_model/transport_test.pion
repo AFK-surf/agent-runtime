@@ -66,11 +66,14 @@ fn silence(w : World,secure : Bool,cert : String,key : String) -> Unit {
 
 test "transport_silent_tcp_tls_cancel" (w : World) {
   silence(w,false,"","")
-  let tmp = fs::create_temp_dir(w,fs::temp_dir(w),"agent-cert-*").unwrap_or("")
-  require(tmp!="","temp dir")
-  let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:tmp,stderr:proc::Stdio::Null}
-  let generated = proc::exec_inherit(w,["openssl","req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-days","1","-keyout","key.pem","-out","cert.pem"],opts)
-  require(generated is Ok(status) && status.success(),"generate ephemeral test certificate")
-  silence(w,true,tmp+"/cert.pem",tmp+"/key.pem")
-  let _ = fs::remove_all(w,tmp)
+  // std/tls uses Schannel on Windows, which has no test server listener.
+  if !fs::is_windows() {
+    let tmp = fs::create_temp_dir(w,fs::temp_dir(w),"agent-cert-*").unwrap_or("")
+    require(tmp!="","temp dir")
+    let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:tmp,stderr:proc::Stdio::Null}
+    let generated = proc::exec_inherit(w,["openssl","req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-days","1","-keyout","key.pem","-out","cert.pem"],opts)
+    require(generated is Ok(status) && status.success(),"generate ephemeral test certificate")
+    silence(w,true,tmp+"/cert.pem",tmp+"/key.pem")
+    let _ = fs::remove_all(w,tmp)
+  }
 }

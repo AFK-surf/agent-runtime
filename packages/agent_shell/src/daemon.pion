@@ -5,8 +5,11 @@ import "json"
 import "net"
 import "fs"
 import "os"
+import "rand"
 
 struct Peer {
+  auth_deadline : Int64
+  mut authenticated : Bool
   serial : Int
   fd : Int
   writes : net::WriteQueue
@@ -31,6 +34,7 @@ struct Output {
 }
 
 struct Hub {
+  token : String
   root : String
   poll : net::Poller
   wake : net::WakeHandle
@@ -65,7 +69,7 @@ fn add_peer(w : World,h : Hub,fd : Int) -> Unit {
     return
   }
   h.next+=1
-  h.peers.set(fd,Peer::{serial:h.next,fd:fd,writes:net::write_queue_new(),pending:"",slot:"",dead:false})
+  h.peers.set(fd,Peer::{auth_deadline:clock_monotonic_us()+3000000L,authenticated:h.token=="",serial:h.next,fd:fd,writes:net::write_queue_new(),pending:"",slot:"",dead:false})
 }
 
 fn start_slot(w : World,s : Scope,h : Hub,id : String) -> Result[Slot,String] {
@@ -222,10 +226,17 @@ fn read_peer(w : World,s : Scope,h : Hub,p : Peer) -> Unit {
   if p.pending.length()>8388608 { p.dead=true; return }
   while !h.stopping && !p.dead {
     let n = p.pending.index_of("\n")
+    if !p.authenticated && (n>4096 || (n<0 && p.pending.length()>4096)) { p.dead=true; return }
     if n<0 { return }
     let line = p.pending.slice(0,n)
     p.pending=p.pending.slice(n+1,p.pending.length())
-    match c::parse_request(line,true) {
+    let parsed = c::parse_request(line,true)
+    if !p.authenticated {
+      if parsed is Ok(first) && first.method=="daemon_ping" && c::text(first.params,"token")==h.token {
+        p.authenticated=true
+      } else { p.dead=true; return }
+    }
+    match parsed {
       Err(_) => respond(w,h,p,c::field(c::decode(line).unwrap_or(c::obj()),"id"),Err("invalid daemon request"))
       Ok(req) => if route(w,s,h,p,req) is Err(e) { respond(w,h,p,req.id,Err(e)) }
     }
@@ -278,7 +289,7 @@ fn send_reply(w : World,h : Hub,value : json::Json,route : json::Json) -> Unit {
 
 fn sweep(w : World,h : Hub) -> Unit {
   for fd in h.peers.keys() {
-    if h.peers.get(fd) is Some(p) && (p.dead || h.stopping) {
+    if h.peers.get(fd) is Some(p) && (p.dead || h.stopping || (!p.authenticated && clock_monotonic_us()>=p.auth_deadline)) {
       let _ = net::poller_del(w,h.poll,fd)
       tcp_close(w,fd)
       let _ = h.peers.remove(fd)
@@ -323,7 +334,7 @@ fn reactor(w : World,s : Scope,h : Hub,listener : Int) -> Unit {
   if listener>=0 {
     let _ = net::poller_del(w,poll,listener)
     tcp_close(w,listener)
-    let _ = fs::remove_file(w,h.root+"/daemon.sock")
+    let _ = fs::remove_file(w,endpoint(h.root))
   }
   if h.peers.get(h.stopper) is Some(peer) && !peer.dead && !net::wq_is_empty(peer.writes) {
     // Bound shutdown even if the requester stops reading.
@@ -348,7 +359,7 @@ fn reactor(w : World,s : Scope,h : Hub,listener : Int) -> Unit {
   h.out.close()
 }
 
-fn serve(w : World,root : String,listener : Int,local : Int) -> Result[Unit,String] {
+fn serve(w : World,root : String,listener : Int,local : Int,token : String) -> Result[Unit,String] {
   let poll = net::poller_new(w)?
   let wake = net::poller_waker_new(w,poll)?
   if listener>=0 && !net::poller_add(w,poll,listener,net::EV_READ) {
@@ -358,7 +369,7 @@ fn serve(w : World,root : String,listener : Int,local : Int) -> Result[Unit,Stri
   }
   scope(w,fn(s : Scope) -> Unit {
     let supervisor = rt::supervisor(512)
-    let h = Hub::{root:root,supervisor:supervisor,alarms:supervisor.start_clock(w,s),poll:poll,wake:wake,
+    let h = Hub::{token:token,root:root,supervisor:supervisor,alarms:supervisor.start_clock(w,s),poll:poll,wake:wake,
       out:Channel::new(1024),peers:Map::new(),slots:Map::new(),start:clock_monotonic_us(),next:0,listing:0,stopping:false,stopper:-1}
     if local>=0 { add_peer(w,h,local) }
     reactor(w,s,h,listener)
@@ -370,15 +381,17 @@ fn serve(w : World,root : String,listener : Int,local : Int) -> Result[Unit,Stri
 
 fn locked(w : World,root : String,file : fs::File) -> Result[Unit,String] {
   if !fs::try_lock(w,file)? { return Err("daemon already running") }
-  let path = root+"/daemon.sock"
+  let path = endpoint(root)
   if fs::lstat(w,path) is Ok(meta) {
-    if !(meta.kind is fs::FileKind::Other) { return Err("refusing to replace daemon.sock") }
+    let stale = if fs::is_windows() { meta.kind is fs::FileKind::File } else { meta.kind is fs::FileKind::Other }
+    if !stale { return Err("refusing to replace unexpected daemon endpoint") }
     fs::remove_file(w,path)?
   }
-  let fd = listen(w,path)?
+  let token = if fs::is_windows() { rand::random_hex(w,32)? } else { "" }
+  let fd = listen(w,path,token)?
   let pid = root+"/daemon.pid"
   let result = if fs::write_atomic(w,pid,os::pid(w).to_string().to_bytes()).is_err() { Err("cannot publish daemon pid") }
-  else { serve(w,root,fd,-1) }
+  else { serve(w,root,fd,-1,token) }
   if result.is_err() {
     tcp_close(w,fd)
     let _ = fs::remove_file(w,path)
@@ -388,7 +401,7 @@ fn locked(w : World,root : String,file : fs::File) -> Result[Unit,String] {
 }
 
 pub fn daemon(w : World,root : String) -> Result[Unit,String] {
-  let file = fs::open_append(w,root+"/daemon.lock")?
+  let file = open_lock(w,root+"/daemon.lock")?
   let result = locked(w,root,file)
   fs::close(w,file)?
   result

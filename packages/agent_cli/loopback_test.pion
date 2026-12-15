@@ -31,6 +31,12 @@ fn fixture(w : World,mode : String) -> Result[Fixture,String] {
   Ok(Fixture::{dir:dir,listener:fd,origin:origin,bin:bin,child:start(w,bin,mode)?,pending:""})
 }
 
+fn wait_fixture_exit(w : World,child : proc::Child) -> Result[proc::ExitStatus,String] {
+  if proc::child_wait_timeout(w,child,5000)? is Some(status) { return Ok(status) }
+  if proc::child_pid(child)>0 { let _ = proc::child_terminate(w,child,200) }
+  Err("fixture child did not exit within 5 seconds")
+}
+
 fn cleanup(w : World,f : Fixture) -> Unit {
   proc::child_close_stdin(w,f.child)
   if !(proc::child_wait_timeout(w,f.child,1000) is Ok(Some(_))) && proc::child_pid(f.child)>0 {
@@ -241,7 +247,7 @@ test "loopback_busy_status_steer_cancel" (w : World) {
 fn rotated_key(w : World,f : Fixture) -> Result[Unit,String] {
   let path = f.dir+"/access"
   fs::write_atomic(w,path,"original\n".to_bytes())?
-  fs::set_permissions(w,path,384)?
+  if !fs::is_windows() { fs::set_permissions(w,path,384)? }
   let opts = config(f,"openai_responses")
   let auth = c::obj([("kind",c::str("key_file")),("path",c::str(path))])
   let exec = c::put(c::put(c::field(opts,"execution"),"auth",auth),"expires_at_ms",c::num(1L))

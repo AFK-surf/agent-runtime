@@ -1,0 +1,25 @@
+import "rand"
+import "agent_core" as c
+
+fn pair_case(w : World,s : Scope,method : String,valid : Bool) -> Result[Unit,String] {
+  let token = rand::random_hex(w,32)?
+  let (left,right) = loopback_pair(w)?
+  spawn(s,fn() -> Unit { let _ = serve(w,"",-1,right,token) })
+  let cli = client(w,left)?
+  let supplied = if valid || method!="daemon_ping" { token } else { "wrong" }
+  cli.send(w,c::num(0L),method,c::obj([("token",c::str(supplied))]))?
+  let reply = cli.receive(w,3000)
+  cli.close(w)
+  if valid && reply is Ok(Some(info)) && compatible(info) { return Ok(()) }
+  if !valid && reply is Err("daemon disconnected") { return Ok(()) }
+  Err("unexpected loopback authentication result")
+}
+
+test "loopback_pair_checks_token_before_dispatch" (w : World) {
+  scope(w,fn(s : Scope) -> Unit {
+    if pair_case(w,s,"daemon_stop",false) is Err(e) { panic(e) }
+    for valid in [false,true] {
+      if pair_case(w,s,"daemon_ping",valid) is Err(e) { panic(e) }
+    }
+  })
+}

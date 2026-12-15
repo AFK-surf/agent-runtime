@@ -222,3 +222,41 @@ jobs:
           if [ "$elapsed" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::check-macos took ${elapsed}s (budget 60s)"
           fi
+
+  check-windows:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/windows-pion
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pion/git
+          key: pion-git-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+          restore-keys: pion-git-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-${{ hashFiles('**/pion.toml', 'packages/**/*.pion') }}
+          restore-keys: pion-cas-windows-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
+      - name: Check workspace
+        run: |
+          pionc fmt --check --json .
+          python scripts/check-source.py
+          pionc check --locked --include-tests --json .
+      - name: Run Debug tests with per-test progress
+        timeout-minutes: 3
+        run: python -u scripts/test-windows.py
+      - name: Run Release tests with per-test progress
+        timeout-minutes: 3
+        run: python -u scripts/test-windows.py --release
+      - name: Build and check mar.exe
+        run: |
+          mkdir -p dist
+          pionc build --release --strip --locked packages/agent_cli -o dist/mar.exe
+          ./dist/mar.exe --version | tr -d '\r' | grep -F '(protocol=monoid-rpc/1)'

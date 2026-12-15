@@ -20,3 +20,4 @@ proc = { std = true }
 os = { std = true }
 net = { std = true }
 dial = { std = true }
+rand = { std = true }

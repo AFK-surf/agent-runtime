@@ -67,7 +67,7 @@ fn stop_daemon(w : World,f : Fixture,cli : shell::DaemonClient) -> Result[Unit,S
   let _ = peer_request(w,cli,99L,"daemon_stop")?
   cli.close(w)
   if !(proc::child_wait_timeout(w,f.child,5000)? is Some(status) && status.success()) { return Err("daemon shutdown") }
-  if fs::try_exists(w,f.dir+"/daemon.sock")? || fs::try_exists(w,f.dir+"/daemon.pid")? { return Err("stale daemon files") }
+  if fs::try_exists(w,f.dir+"/daemon.addr")? || fs::try_exists(w,f.dir+"/daemon.sock")? || fs::try_exists(w,f.dir+"/daemon.pid")? { return Err("stale daemon files") }
   Ok(())
 }
 
@@ -82,7 +82,7 @@ fn verify_artifacts(w : World,dir : String) -> Result[Unit,String] {
 
 fn hot_attach(w : World,f : Fixture) -> Result[Unit,String] {
   let a = peer(w,f)?
-  if fs::stat(w,f.dir+"/daemon.sock")?.mode!=384 { return Err("socket mode") }
+  if !fs::is_windows() && fs::stat(w,f.dir+"/daemon.sock")?.mode!=384 { return Err("socket mode") }
   let opts = c::obj([("cwd",c::str(f.dir))])
   let opened = peer_request(w,a,1L,"open",opts)?
   let attach = c::obj([("session_id",c::field(opened,"session_id"))])
@@ -196,7 +196,8 @@ fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
   #|        result={"tools":[{"name":"env_ok","description":"environment checked","inputSchema":{}}]}
   #|    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
   fs::write_file(w,f.dir+"/env.py",script.to_bytes())?
-  let server = "[mcp.test]\ntransport='stdio'\ncommand='python3'\nargs=['env.py']\nbearer_env='MAR_CUSTOM_BEARER'\n"+
+  let python = if fs::is_windows() { "python" } else { "python3" }
+  let server = "[mcp.test]\ntransport='stdio'\ncommand='"+python+"'\nargs=['env.py']\nbearer_env='MAR_CUSTOM_BEARER'\n"+
   "env={MAR_FORMAT='text'}\nenv_passthrough=['MAR_BUILD_VAR']\n"
   fs::write_file(w,f.dir+"/config.toml",(cfg+server).to_bytes())?
   let cli = peer(w,f)?
@@ -207,8 +208,12 @@ fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
   respond(w,a,"text/event-stream",invoke("file.read",c::obj([("path",c::str("credentials.json"))]),60L))
   let (b,_,read) = take_request(w,f)?
   if !c::encode(read).contains("protected credential") { return Err("credential file was readable by a tool") }
-  let cmd = "test \"$GH_TOKEN:$SSH_AUTH_SOCK:$HTTPS_PROXY:$MAR_BUILD_VAR\" = fixture-gh:fixture-socket:fixture-proxy:toolchain && "+
+  let unix = "test \"$GH_TOKEN:$SSH_AUTH_SOCK:$HTTPS_PROXY:$MAR_BUILD_VAR\" = fixture-gh:fixture-socket:fixture-proxy:toolchain && "+
   "test -z \"$MAR_FIXTURE_KEY$OPENROUTER_API_KEY$KIMI_API_KEY$OPENAI_API_KEY$MAR_CUSTOM_BEARER\" && echo inherited-\"\"safely; cat credentials.json"
+  let cmd = shell_fixture(w,f,unix,
+    "assert ':'.join(os.environ[k] for k in ['GH_TOKEN','SSH_AUTH_SOCK','HTTPS_PROXY','MAR_BUILD_VAR'])=='fixture-gh:fixture-socket:fixture-proxy:toolchain'\n"+
+    "assert not any(k in os.environ for k in ['MAR_FIXTURE_KEY','OPENROUTER_API_KEY','KIMI_API_KEY','OPENAI_API_KEY','MAR_CUSTOM_BEARER'])\n"+
+    "print('inherited-'+'safely'); print(open('credentials.json').read())")
   respond(w,b,"text/event-stream",invoke("shell.run",c::obj([("command",c::str(cmd))]),60L))
   let (d,_,body) = take_request(w,f)?
   if !c::encode(body).contains("inherited-safely") || c::encode(body).contains(CANARY) || !c::encode(body).contains("[redacted]") { return Err("unsafe log output") }
@@ -308,7 +313,9 @@ test "standalone_unknown_option_reports_flag_name" {
 
 fn boundary_case(w : World,f : Fixture) -> Result[Unit,String] {
   let opts = local_opts(f.dir)
-  let argv = ["/bin/sh","-c","\"$0\" -p \"check\" --no-daemon 2>&1",f.bin]
+  let argv = if fs::is_windows() {
+    ["python","-c","import subprocess,sys; sys.exit(subprocess.call([sys.argv[1],'-p','check','--no-daemon'],stderr=subprocess.STDOUT))",f.bin]
+  } else { ["/bin/sh","-c","\"$0\" -p \"check\" --no-daemon 2>&1",f.bin] }
   let child = proc::start(w,argv,opts)?
   let (first,_,_) = take_request(w,f)?
   let prefix = sse(c::obj([("type",c::str("response.output_text.delta")),("delta",c::str("Checking "))]))
@@ -319,7 +326,7 @@ fn boundary_case(w : World,f : Fixture) -> Result[Unit,String] {
   let status = proc::child_wait_timeout(w,child,5000)?
   proc::child_close(w,child)
   if !(status is Some(code) && code.success()) { return Err("CLI turn failed") }
-  let merged = result.stdout.to_string()
+  let merged = result.stdout.to_string().replace("\r\n","\n")
   let lines = merged.split("\n")
   if lines.length()<4 || !lines[0].starts_with("Session ") || lines[1]!="Checking " || lines[2]!="• file.read" || lines[3]!="hello" {
     return Err("interleaved output: "+merged)
@@ -344,7 +351,8 @@ fn live_progress(w : World,f : Fixture) -> Result[Unit,String] {
   let _ = peer_request(w,cli,2L,"prompt",input(1L))?
   let (a,_,_) = take_request(w,f)?
   // Output arrives, then the command goes quiet with a credential in the log.
-  let cmd = "printf 'phase \\303\\251 one\\n'; cat credentials.json; echo; sleep 30"
+  let cmd = shell_fixture(w,f,"printf 'phase \\303\\251 one\\n'; cat credentials.json; echo; sleep 30",
+    "sys.stdout.buffer.write('phase é one\\n'.encode()); print(open('credentials.json').read()); time.sleep(30)")
   respond(w,a,"text/event-stream",invoke("shell.run",c::obj([("command",c::str(cmd))]),1L))
   let (b,_,timed) = take_request(w,f)?
   let pending = wire_text(timed,"[running invocation_id=")

@@ -633,3 +633,52 @@ test "live_log_probe_reads_a_bounded_utf8_tail" (w : World) {
   require(live_tail("x\ny".to_bytes())=="x\ny" && live_tail(bad.to_bytes())=="Binary output in artifact","binary tail")
   let _ = fs::remove_all(w,dir)
 }
+
+test "private_shell_drains_and_redacts_both_streams" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-streams-*").unwrap_or("")
+  require(dir!="","temp directory")
+  // Fill more than a Windows pipe before writing stdout. End on a partial
+  // secret prefix so the last bytes depend on flushing the redaction tail.
+  let cmd = shell_fixture(w,dir,"streams",
+    "printf '%020000d' 0 >&2; printf 'ERR_MARKER_OK:SECRET_ERR_TOKEN_987654' >&2; printf 'OUT_MARKER_OK:SECRET_OUT_TOKEN_123456:SEC'",
+    "sys.stderr.write('0'*20000); sys.stderr.write('ERR_MARKER_OK:SECRET_ERR_TOKEN_987654'); sys.stdout.write('OUT_MARKER_OK:SECRET_OUT_TOKEN_123456:SEC')")
+  let secrets = ["SECRET_ERR_TOKEN_987654","SECRET_OUT_TOKEN_123456"]
+  let prot = c::obj()
+  let result = processes(w,true,secrets,prot).run(cmd,dir,dir+"/streams.log",5000L,m::cancellation()).unwrap_or(c::obj())
+  let _ = fs::remove_all(w,dir)
+  let tail = c::text(result,"tail")
+  require(c::count(result,"exit_code",-1L)==0L && c::text(result,"outcome")=="Succeeded","private shell finished")
+  require(tail.contains("ERR_MARKER_OK:[redacted]") && tail.contains("OUT_MARKER_OK:[redacted]"),"both streams redacted")
+  require(!tail.contains(secrets[0]) && !tail.contains(secrets[1]),"no raw secrets")
+  require(tail.ends_with("SEC") && tail.length()==20000+"ERR_MARKER_OK:[redacted]OUT_MARKER_OK:[redacted]:SEC".length(),"complete output and pending suffix")
+}
+
+test "file_walk_skips_unreadable_children_but_reports_root_errors" {
+  let io = m::FileSystem::{
+    open_read_nofollow:fn(_path : String) -> Result[String,String] { Err("unused") },
+    size:fn(_path : String) -> Result[Int64,String] { Err("unused") },
+    write:fn(_path : String,_data : Bytes,_exclusive : Bool) -> Result[Unit,String] { Err("unused") },
+    read:fn(path : String,_pos : Int64,_n : Int) -> Result[Bytes,String] {
+      if path=="/root/good/match.txt" { Ok("needle".to_bytes()) } else { Err("cannot read") }
+    },
+    list:fn(path : String) -> Result[Array[json::Json],String] {
+      match path {
+        "/root" => Ok([c::obj([("name",c::str("blocked")),("kind",c::str("dir"))]),
+          c::obj([("name",c::str("good")),("kind",c::str("dir"))])])
+        "/root/good" => Ok([c::obj([("name",c::str("match.txt")),("kind",c::str("file"))])])
+        "/root/blocked" => Err("permission denied")
+        _ => Err("missing")
+      }
+    }
+  }
+  for name in ["file.glob","file.grep"] {
+    let pattern = if name=="file.glob" { "**/*.txt" } else { "needle" }
+    let args = c::obj([("path",c::str("/root")),("pattern",c::str(pattern))])
+    let result = file_tool(io,"/",name,args).unwrap_or(c::obj())
+    let hit = c::str("good/match.txt")
+    let entry = if name=="file.glob" { hit } else { c::obj([("path",hit),("line",c::num(1L)),("text",c::str("needle"))]) }
+    require(c::field(result,"entries").eq(c::arr([entry])),name+" keeps readable matches")
+    let blocked = file_tool(io,"/",name,c::put(args,"path",c::str("/root/blocked")))
+    require(blocked is Err(e) && e=="permission denied",name+" preserves root error")
+  }
+}

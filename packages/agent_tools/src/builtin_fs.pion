@@ -249,7 +249,8 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
     let entries = match io.list(dir) {
       Ok(v) => v
       Err(e) => {
-        if name=="file.grep" && dir==root && scanned==0 { return grep_file(io,root,re,include,limit,args,e) }
+        if dir!=root { continue }
+        if name=="file.grep" && scanned==0 { return grep_file(io,root,re,include,limit,args,e) }
         return Err(e)
       }
     }

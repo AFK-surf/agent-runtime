@@ -62,14 +62,15 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     let file = fs::create_new(w,log)?
     fs::close(w,file)?
     let base = shell_options(private_env,protection)
+    let merge_err = private_env && fs::is_windows()
     let opts = proc::SpawnOptions::{..base,cwd:cwd,new_process_group:true,kill_group_on_reap:true,
       stdout:if private_env { proc::Stdio::Pipe } else { proc::Stdio::Append(log) },
-      stderr:if private_env { proc::Stdio::Null } else { proc::Stdio::Append(log) },stdin:proc::Stdio::Null}
+      stderr:if !private_env { proc::Stdio::Append(log) } else if merge_err { proc::Stdio::Pipe } else { proc::Stdio::Null },stdin:proc::Stdio::Null}
     let script = if private_env { "exec 2>&1\n"+cmd } else { cmd }
     let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { [shell_path(w),"-c",script] }
     let child = proc::start(w,argv,opts)?
     if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid child identity") }
-    let result = if private_env { capture(w,child,log,secrets,timeout,stop) } else { wait_process(w,child,timeout,stop) }
+    let result = if private_env { capture(w,child,log,secrets,timeout,stop,merge_err) } else { wait_process(w,child,timeout,stop) }
     if result.is_err() { let _ = proc::child_terminate(w,child,2000) }
     proc::child_close(w,child)
     let (code,outcome) = result?
@@ -154,37 +155,76 @@ fn utf8_back(raw : Bytes) -> Bytes {
   raw.slice(skip,raw.length())
 }
 
-fn capture(w : World,child : proc::Child,log : String,secrets : Array[String],timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
+fn capture(w : World,child : proc::Child,log : String,secrets : Array[String],timeout : Int64,stop : m::Cancellation,read_err : Bool) -> Result[(Int,String),String] {
   let file = fs::open_append(w,log)?
-  let result = drain_output(w,child,file,secrets,timeout,stop)
+  let result = drain_output(w,child,file,secrets,timeout,stop,read_err)
   fs::close(w,file)?
   result
 }
 
-fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[String],timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
+/// Each pipe has its own redaction tail, even though both write to the same log.
+struct OutputPipe {
+  sink : Sink
+  stderr : Bool
+  mut eof : Bool
+}
+
+fn drain_stream(w : World,child : proc::Child,pipe : OutputPipe,ms : Int) -> Result[Bool,String] {
+  if pipe.eof { return Ok(false) }
+  let chunk = if pipe.stderr {
+    proc::child_read_stderr_timeout(w,child,65536,ms)?
+  } else {
+    proc::child_read_stdout_timeout(w,child,65536,ms)?
+  }
+  match chunk {
+    Data(b) => { pipe.sink.take(w,b)?; Ok(true) }
+    Timeout => Ok(false)
+    Eof => { pipe.eof=true; Ok(false) }
+  }
+}
+
+fn drain_batch(w : World,child : proc::Child,out : OutputPipe,err : OutputPipe,rounds : Int) -> Result[Bool,String] {
+  for i in 0..rounds {
+    // Always service both pipes, even when stdout is continuously readable.
+    let got_out = drain_stream(w,child,out,0)?
+    let got_err = drain_stream(w,child,err,0)?
+    if !got_out && !got_err { return Ok(i>0) }
+  }
+  Ok(true)
+}
+
+fn flush_pending(w : World,out : OutputPipe,err : OutputPipe) -> Result[Unit,String] {
+  out.sink.flush(w)?
+  err.sink.flush(w)
+}
+
+fn drain_after_exit(w : World,child : proc::Child,out : OutputPipe,err : OutputPipe,code : Int) -> Result[(Int,String),String] {
+  // A detached descendant may still own a writer. Never wait for it to close.
+  let _ = drain_batch(w,child,out,err,64)?
+  flush_pending(w,out,err)?
+  Ok((code,"Succeeded"))
+}
+
+fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[String],timeout : Int64,stop : m::Cancellation,read_err : Bool) -> Result[(Int,String),String] {
   let start = clock_monotonic_us()
-  let mut pending = ""
-  let mut eof = false
+  let out = OutputPipe::{sink:Sink::{file:file,secrets:secrets,pending:""},stderr:false,eof:false}
+  let err = OutputPipe::{sink:Sink::{file:file,secrets:secrets,pending:""},stderr:true,eof:!read_err}
   while true {
-    if stop.cancelled() || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
+    let cancelled = stop.cancelled()
+    if cancelled || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
       let status = proc::child_terminate(w,child,2000)?
-      return Ok((status.shell_code(),if stop.cancelled() { "Cancelled" } else { "TimedOut" }))
+      flush_pending(w,out,err)?
+      return Ok((status.shell_code(),if cancelled { "Cancelled" } else { "TimedOut" }))
     }
-    if !eof {
-      match proc::child_read_stdout_timeout(w,child,65536,20)? {
-        Data(b) => {
-          let (safe,rest) = c::redact_chunk(pending+b.to_string(),secrets,false)
-          pending=rest
-          fs::write_str(w,file,safe)?
-          continue
-        }
-        Timeout => ()
-        Eof => eof=true
-      }
+    let progressed = drain_batch(w,child,out,err,16)?
+    if proc::child_wait_timeout(w,child,0)? is Some(status) {
+      return drain_after_exit(w,child,out,err,status.shell_code())
     }
-    if proc::child_wait_timeout(w,child,if eof { 20 } else { 0 })? is Some(status) {
-      fs::write_str(w,file,pending)?
-      return Ok((status.shell_code(),"Succeeded"))
+    if progressed { continue }
+    if out.eof!=err.eof {
+      let _ = drain_stream(w,child,if out.eof { err } else { out },20)?
+    } else if proc::child_wait_timeout(w,child,if out.eof { 20 } else { 10 })? is Some(status) {
+      return drain_after_exit(w,child,out,err,status.shell_code())
     }
   }
   Err("child unavailable")

@@ -653,6 +653,20 @@ test "private_shell_drains_and_redacts_both_streams" (w : World) {
   require(tail.ends_with("SEC") && tail.length()==20000+"ERR_MARKER_OK:[redacted]OUT_MARKER_OK:[redacted]:SEC".length(),"complete output and pending suffix")
 }
 
+test "private_shell_timeout_drains_redacted_termination_output" (w : World) {
+  if fs::is_windows() { return }
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-timeout-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let log = dir+"/timeout.log"
+  // Complete a secret on stderr only when TERM arrives, then leave a partial prefix.
+  let cmd = "trap 'printf TOKEN_123456:SEC >&2; exit 0' TERM; printf before:SECRET_; sleep 5 & wait"
+  let result = processes(w,true,["SECRET_TOKEN_123456"]).run(cmd,dir,log,500L,m::cancellation()).unwrap_or(c::obj())
+  let saved = files(w).read(log,0L,4096).unwrap_or(Bytes::new(0)).to_string()
+  let _ = fs::remove_all(w,dir)
+  require(c::text(result,"outcome")=="TimedOut","shell timed out")
+  require(saved=="before:[redacted]:SEC" && c::text(result,"tail")==saved,"complete redacted timeout log")
+}
+
 test "file_walk_skips_unreadable_children_but_reports_root_errors" {
   let io = m::FileSystem::{
     open_read_nofollow:fn(_path : String) -> Result[String,String] { Err("unused") },
@@ -678,6 +692,9 @@ test "file_walk_skips_unreadable_children_but_reports_root_errors" {
     let hit = c::str("good/match.txt")
     let entry = if name=="file.glob" { hit } else { c::obj([("path",hit),("line",c::num(1L)),("text",c::str("needle"))]) }
     require(c::field(result,"entries").eq(c::arr([entry])),name+" keeps readable matches")
+    require(c::count(result,"skipped_dirs")==1L,name+" counts unreadable directories")
+    let clean = file_tool(io,"/",name,c::put(args,"path",c::str("/root/good"))).unwrap_or(c::obj())
+    require(clean.get("entries").is_some() && clean.get("skipped_dirs").is_none(),name+" omits zero skips")
     let blocked = file_tool(io,"/",name,c::put(args,"path",c::str("/root/blocked")))
     require(blocked is Err(e) && e=="permission denied",name+" preserves root error")
   }

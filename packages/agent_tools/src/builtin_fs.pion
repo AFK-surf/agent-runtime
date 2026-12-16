@@ -237,6 +237,7 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
   let stack = glob::GitignoreStack::new()
   let dirs = [root]
   let result : Array[json::Json] = []
+  let mut skipped_dirs = 0
   let mut scanned = 0
   let mut clipped = false
   while dirs.length()>0 && result.length()<limit && scanned<100000 {
@@ -249,7 +250,7 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
     let entries = match io.list(dir) {
       Ok(v) => v
       Err(e) => {
-        if dir!=root { continue }
+        if dir!=root { skipped_dirs+=1; continue }
         if name=="file.grep" && scanned==0 { return grep_file(io,root,re,include,limit,args,e) }
         return Err(e)
       }
@@ -272,7 +273,9 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
       }
     }
   }
-  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(clipped || scanned>=100000 || result.length()>=limit))]))
+  let fields = [("entries",c::arr(result)),("truncated",c::flag(clipped || scanned>=100000 || result.length()>=limit))]
+  if skipped_dirs>0 { fields.push(("skipped_dirs",c::num(skipped_dirs.to_int64()))) }
+  Ok(c::obj(fields))
 }
 
 pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {

@@ -462,6 +462,20 @@ fn listed(tool : String,entries : Array[json::Json],truncated : Bool) -> json::J
 
 fn named(name : String,kind : String) -> json::Json { c::obj([("name",c::str(name)),("kind",c::str(kind))]) }
 
+test "wire_tool_result_reports_skipped_dirs" {
+  for tool in ["file.glob","file.grep"] {
+    let hit = if tool=="file.glob" { c::str("a") } else { c::obj([("path",c::str("a"))]) }
+    for truncated in [false,true] {
+      let entry = listed(tool,[hit],truncated)
+      let data = c::field(entry,"data")
+      let prefix = if truncated { "[1 matches, truncated" } else { "[1 matches" }
+      require_projection(entry,prefix+"]\na")
+      require_projection(c::put(entry,"data",c::put(data,"skipped_dirs",c::num(0L))),prefix+"]\na")
+      require_projection(c::put(entry,"data",c::put(data,"skipped_dirs",c::num(2L))),prefix+", 2 skipped dirs]\na")
+    }
+  }
+}
+
 test "wire_tool_result_projects_listings_as_lines" {
   let hit = c::obj([("path",c::str("src/a.rs")),("line",c::num(12L)),("text",c::str("let s = \"a\\tb\"; // \\n"))])
   let cases = [

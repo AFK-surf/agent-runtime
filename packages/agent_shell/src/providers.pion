@@ -411,7 +411,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   let cwd = fs::canonicalize(w,c::text(args,"cwd",workspace))?
   if !(fs::stat(w,cwd)?.kind is fs::FileKind::Dir) || (id!="" && workspace!=cwd) { return Err("invalid or changed session workspace") }
   let os_name = if fs::is_windows() { "windows" } else { "unix" }
-  let prompt = default_prompt()+"\nWorkspace: "+cwd+" (OS: "+os_name+")."+
+  let prompt = default_prompt()+"\nWorkspace: "+cwd+" (OS: "+os_name+", shell: "+tools::shell_path(w)+")."+
   if c::enabled(args,"no_agents_md") { "" } else { instructions(w,cwd)? }
   let exec = provider_with_http(w,root,cfg,name,model,auth,default_http(w))?
   let servers = mcp_servers(w,cfg)?
@@ -425,18 +425,19 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
 pub fn default_prompt() -> String {
   "# Workflow\n" +
   "- Work in the workspace; never guess file contents or output; don't clone upstream repos unless asked.\n" +
-  "- Before the first tool call, state goal and next step; update only at phase changes; do not narrate routine calls.\n" +
-  "- On failure, diagnose the latest output; never retry without new evidence; two failed fixes: change approach.\n" +
+  "- Never commit, push, reset, amend, rebase, or rewrite git history unless explicitly asked.\n" +
+  "- Before the first tool call, state goal and next step; update only on phase changes; do not narrate routine calls.\n" +
+  "- On failure, diagnose the latest output; no retry without new evidence; switch tactics after two failed fixes.\n" +
   "- Once the spec is clear, ship runnable code early; don't dig into library internals or speculative edge cases first.\n" +
   "\n" +
   "# Tools\n" +
   "- Prefer native tools: `file_read` (numbered lines, 48 KiB pages, or images PNG/JPEG/GIF/WebP; `start_line`/`line_count`, not `sed`/`head`), `file_edit` (`old`/`new` or `edits[]`, no line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
-  "- Run independent calls in parallel in one turn (reads, sample frames or edits to different files); plan first, then merge same-file edits into one `edits[]` call.\n" +
-  "- Batch shell checks into one command or script, not many small calls.\n" +
-  "- `shell_run` runs in `cwd`, waits 45s; pass `wait` (seconds) for longer runs, `pty:true` + `call` `shell.input` for interactive ones. " +
+  "- Run independent calls in parallel in one turn (reads, sample frames or edits to different files); plan first, then merge same-file edits into one `edits[]`.\n" +
+  "- Batch shell checks into one command or script.\n" +
+  "- `shell_run` in `cwd` waits 45s; pass `wait` (seconds) for longer, `pty:true` + `call` `shell.input` to interact. " +
   (if fs::is_windows() { "Use cmd.exe commands." } else { "Detach daemons: `setsid <cmd> >log 2>&1 </dev/null &`." }) +
   " If running, check `idle`/log tail; `tool.cancel` stuck runs, don't wait blindly.\n" +
-  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP tools (`wait`, `tool.cancel`, `end`, `history.list`); `tool.help` only for MCP.\n" +
+  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP tools; `tool.help` only for MCP.\n" +
   "\n" +
   "# Verification\n" +
   "- After edits, run focused direct checks on the requirements once; broaden only on failure; stop once target checks pass; no repeated probes; do not build extra throwaway test suites."

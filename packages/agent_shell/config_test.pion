@@ -369,6 +369,7 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
 
 test "default_prompt_names_call_contract" {
   let prompt = default_prompt()
+  require(prompt.contains("- Never commit, push, reset, amend, rebase, or rewrite git history unless explicitly asked."),"default prompt requires explicit Git authorization")
   require(prompt.length()<=1600,"default prompt stays within 1600 bytes")
   require(prompt.contains("don't clone upstream repos") && prompt.contains("plan first, then merge same-file edits"),"default prompt keeps work local and edits batched")
   require(prompt.contains("`idle`") && prompt.contains("`tool.cancel` stuck runs") && prompt.contains("don't wait blindly"),"default prompt steers stuck background runs")

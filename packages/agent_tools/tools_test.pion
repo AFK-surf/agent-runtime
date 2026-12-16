@@ -681,8 +681,9 @@ fn windows_timeout_drains_redacted_output(w : World) -> Unit {
   let saved = files(w).read(log,0L,4096).unwrap_or(Bytes::new(0)).to_string()
   let _ = fs::remove_all(w,dir)
   require(c::text(result,"outcome")=="TimedOut","shell timed out: "+c::encode(result))
-  require(saved.contains("ERR:[redacted];") && saved.contains("OUT:[redacted]") && !saved.contains("SECRET_TOKEN_123456"),"both streams redacted: "+saved)
-  require(saved.ends_with(":SEC") && saved.length()=="ERR:[redacted];OUT:[redacted]:SEC".length() && c::text(result,"tail")==saved,"complete redacted timeout log: "+saved)
+  // Stream order varies; the stdout pending prefix SEC is flushed last.
+  require(saved.contains("ERR:[redacted];") && saved.contains("OUT:[redacted]:") && !saved.contains("SECRET_TOKEN_123456"),"both streams redacted: "+saved)
+  require(saved.ends_with("SEC") && saved.length()=="ERR:[redacted];OUT:[redacted]:SEC".length() && c::text(result,"tail")==saved,"complete redacted timeout log: "+saved)
 }
 
 test "file_walk_skips_unreadable_children_but_reports_root_errors" {

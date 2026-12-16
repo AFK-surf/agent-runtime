@@ -213,6 +213,7 @@ fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[St
     let cancelled = stop.cancelled()
     if cancelled || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
       let status = proc::child_terminate(w,child,2000)?
+      let _ = drain_batch(w,child,out,err,64)?
       flush_pending(w,out,err)?
       return Ok((status.shell_code(),if cancelled { "Cancelled" } else { "TimedOut" }))
     }

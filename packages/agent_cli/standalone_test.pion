@@ -265,7 +265,7 @@ fn oauth_case(w : World,f : Fixture) -> Result[Unit,String] {
   let mut path = if fs::is_windows() { "cmd.exe" } else { "/bin/sh" }
   if !fs::is_windows() {
     for candidate in ["/bin/bash","/usr/bin/bash"] {
-      if fs::stat(w,candidate) is Ok(meta) && meta.is_exec { path=candidate; break }
+      if fs::stat(w,candidate) is Ok(meta) && meta.kind is fs::FileKind::File && (meta.mode & 73)!=0 { path=candidate; break }
     }
   }
   if !c::text(opts,"system_prompt").starts_with(shell::default_prompt()+"\nWorkspace: "+cwd+" (OS: "+os_name+", shell: "+path+").") {

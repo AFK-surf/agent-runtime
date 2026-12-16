@@ -423,7 +423,7 @@ fn shell_path_case(w : World,dir : String) -> Result[Unit,String] {
   let path = shell_path(w)
   if fs::is_windows() { return check(path=="cmd.exe","Windows shell "+path) }
   for candidate in ["/bin/bash","/usr/bin/bash"] {
-    if fs::stat(w,candidate) is Ok(meta) && meta.is_exec {
+    if fs::stat(w,candidate) is Ok(meta) && meta.kind is fs::FileKind::File && (meta.mode & 73)!=0 {
       check(path==candidate,"expected "+candidate+", got "+path)?
       let cmd = "echo {1..3}; set -o pipefail; false | true"
       let runner = processes(w,true,[],c::obj())

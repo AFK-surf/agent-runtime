@@ -196,7 +196,7 @@ fn run_pty(w : World,cmd : String,cwd : String,log : String,timeout : Int64,args
   // Reaping the leader kills whatever is left of its process group, so a
   // descendant that ignores SIGTERM/SIGHUP cannot outlive the run.
   let opts = proc::SpawnOptions::{..base,cwd:cwd,kill_group_on_reap:true}
-  let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { ["/bin/sh","-c",cmd] }
+  let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { [shell_path(w),"-c",cmd] }
   let (cols,rows) = pty_size(args)
   let pty = proc::pty_spawn(w,argv,cols,rows,opts)?
   if proc::pty_pid(pty)<=0 { proc::pty_close(w,pty); return Err("invalid child identity") }

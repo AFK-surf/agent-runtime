@@ -22,3 +22,6 @@ os = { std = true }
 net = { std = true }
 dial = { std = true }
 rand = { std = true }
+
+[dev-dependencies]
+http1 = { workspace = true }

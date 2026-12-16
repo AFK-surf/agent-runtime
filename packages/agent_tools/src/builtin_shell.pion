@@ -11,6 +11,14 @@ pub struct ProcessSpawner {
   pub interactive : (String,String,String,Int64,json::Json,PtyLink,m::Cancellation) -> Result[json::Json,String]
 }
 
+pub fn shell_path(w : World) -> String {
+  if fs::is_windows() { return "cmd.exe" }
+  for path in ["/bin/bash","/usr/bin/bash"] {
+    if fs::stat(w,path) is Ok(meta) && meta.kind is fs::FileKind::File && (meta.mode & 73)!=0 { return path }
+  }
+  "/bin/sh"
+}
+
 fn wait_process(w : World,child : proc::Child,timeout : Int64,stop : m::Cancellation) -> Result[(Int,String),String] {
   let start = clock_monotonic_us()
   while true {
@@ -58,7 +66,7 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
       stdout:if private_env { proc::Stdio::Pipe } else { proc::Stdio::Append(log) },
       stderr:if private_env { proc::Stdio::Null } else { proc::Stdio::Append(log) },stdin:proc::Stdio::Null}
     let script = if private_env { "exec 2>&1\n"+cmd } else { cmd }
-    let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { ["/bin/sh","-c",script] }
+    let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { [shell_path(w),"-c",script] }
     let child = proc::start(w,argv,opts)?
     if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid child identity") }
     let result = if private_env { capture(w,child,log,secrets,timeout,stop) } else { wait_process(w,child,timeout,stop) }

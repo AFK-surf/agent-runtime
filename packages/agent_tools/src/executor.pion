@@ -49,7 +49,11 @@ pub fn normalize(io : m::FileSystem,job : json::Json,result : Result[json::Json,
   let inv = c::field(job,"inv")
   let data = match result {
     Err(e) => {
-      if stop.cancelled() { return terminal(inv,"Cancelled",c::obj([("error",c::str("cancelled"))]),now) }
+      // A started `shell.run` reports cancellation as its outcome, so an error
+      // after it started (such as a log write failure) is a real failure.
+      if stop.cancelled() && (c::text(inv,"tool")!="shell.run" || e=="cancelled" || e=="missing command or cancelled") {
+        return terminal(inv,"Cancelled",c::obj([("error",c::str("cancelled"))]),now)
+      }
       return failed(inv,e,now)
     }
     Ok(v) => v

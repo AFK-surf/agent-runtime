@@ -2,6 +2,7 @@ import "agent_core" as c
 import "json"
 import "agent_model" as m
 import "fs"
+import "proc"
 
 fn require(ok : Bool,msg : String) -> Unit {
   if !ok { panic(msg) }
@@ -716,5 +717,144 @@ test "file_walk_skips_unreadable_children_but_reports_root_errors" {
     require(clean.get("entries").is_some() && clean.get("skipped_dirs").is_none(),name+" omits zero skips")
     let blocked = file_tool(io,"/",name,c::put(args,"path",c::str("/root/blocked")))
     require(blocked is Err(e) && e=="permission denied",name+" preserves root error")
+  }
+}
+
+/// Scripted child for the drain loop: each pipe replays its chunks ("~" is a
+/// read timeout), then reports Eof or, with `fail`, a read error; the child
+/// exits after `polls` waits. Read and wait timeouts are recorded.
+struct FakeChild {
+  out : Array[String]
+  err : Array[String]
+  out_fail : Bool
+  err_fail : Bool
+  mut polls : Int
+  code : Int
+  /// Only after the exit or termination do the pipes yield their chunks.
+  late : Bool
+  mut ended : Bool
+  reads : Array[Int]
+  waits : Array[Int]
+}
+
+fn fake_child(out : Array[String],err : Array[String],polls : Int,code : Int,out_fail : Bool = false,err_fail : Bool = false,late : Bool = false) -> FakeChild {
+  FakeChild::{out:out,err:err,out_fail:out_fail,err_fail:err_fail,polls:polls,code:code,late:late,ended:false,reads:[],waits:[]}
+}
+
+fn fake_read(f : FakeChild,stderr : Bool) -> Result[proc::ReadChunk,String] {
+  if f.late && !f.ended { return Ok(proc::ReadChunk::Timeout) }
+  let queue = if stderr { f.err } else { f.out }
+  if queue.length()>0 {
+    let head = queue[0]
+    let _ = queue.remove(0)
+    return Ok(if head=="~" { proc::ReadChunk::Timeout } else { proc::ReadChunk::Data(head.to_bytes()) })
+  }
+  if (stderr && f.err_fail) || (!stderr && f.out_fail) { return Err("pipe read failed") }
+  Ok(proc::ReadChunk::Eof)
+}
+
+fn fake_pipes(f : FakeChild) -> ChildPipes {
+  ChildPipes::{read:fn(stderr : Bool,ms : Int) -> Result[proc::ReadChunk,String] {
+    f.reads.push(ms)
+    fake_read(f,stderr)
+  },wait:fn(ms : Int) -> Result[Option[Int],String] {
+    f.waits.push(ms)
+    if f.polls>0 { f.polls-=1; return Ok(None) }
+    f.ended=true
+    Ok(Some(f.code))
+  },terminate:fn() -> Result[Int,String] {
+    f.ended=true
+    Ok(f.code)
+  }}
+}
+
+fn fake_drain(w : World,f : FakeChild,log : String,writable : Bool,stop : m::Cancellation) -> Result[(Int,String),String] {
+  let made = fs::create_new(w,log)?
+  fs::close(w,made)?
+  let file = if writable { fs::open_append(w,log)? } else { fs::open_read(w,log)? }
+  let result = drain_output(fake_pipes(f),file,w,["SECRET_TOKEN_123456"],0L,stop,true)
+  fs::close(w,file)?
+  result
+}
+
+fn shell_job(dir : String) -> json::Json {
+  c::obj([("inv",c::obj([("invocation_id",c::str("s1")),("tool",c::str("shell.run")),("arguments",c::obj([("command",c::str("true"))]))])),
+    ("workspace",c::str(dir)),("log",c::str(dir+"/s1.log"))])
+}
+
+test "private_shell_pipe_read_error_keeps_other_stream_and_exit_code" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-pipe-error-*").unwrap_or("")
+  require(dir!="","temp directory")
+  // stdout fails on its first read; stderr still drains to the end and the
+  // exit code is the child's, not the read error.
+  let one = fake_child([],["ERR:SECRET_","TOKEN_123456;","tail:SEC"],2,7,out_fail=true)
+  let first = fake_drain(w,one,dir+"/one.log",true,m::cancellation())
+  let one_log = files(w).read(dir+"/one.log",0L,4096).unwrap_or(Bytes::new(0)).to_string()
+  // Both pipes fail while the child runs: wait for its real exit code.
+  let two = fake_child(["OUT;"],[],5,3,out_fail=true,err_fail=true)
+  let second = fake_drain(w,two,dir+"/two.log",true,m::cancellation())
+  let two_log = files(w).read(dir+"/two.log",0L,4096).unwrap_or(Bytes::new(0)).to_string()
+  let _ = fs::remove_all(w,dir)
+  require(first is Ok((7,"Succeeded")),"stdout read error keeps the exit code")
+  require(one_log=="ERR:[redacted];tail:SEC","stderr drained after a stdout read error: "+one_log)
+  require(second is Ok((3,"Succeeded")) && two.polls==0,"both read errors still wait for the exit code")
+  require(two_log=="OUT;","output before the read error is kept: "+two_log)
+}
+
+test "private_shell_idle_pipes_wait_20ms_instead_of_spinning" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-idle-*").unwrap_or("")
+  require(dir!="","temp directory")
+  // stdout ends while stderr is idle: one 20 ms stderr read, then both are at
+  // Eof and each remaining poll is a 20 ms wait.
+  let f = fake_child(["a"],["~","~","~","b"],6,0)
+  let result = fake_drain(w,f,dir+"/idle.log",true,m::cancellation())
+  let saved = files(w).read(dir+"/idle.log",0L,4096).unwrap_or(Bytes::new(0)).to_string()
+  let _ = fs::remove_all(w,dir)
+  require(result is Ok((0,"Succeeded")) && saved=="ab","idle streams drained: "+saved)
+  let mut slow_reads = 0
+  for ms in f.reads { if ms==20 { slow_reads+=1 } else { require(ms==0,"batch reads never wait") } }
+  require(slow_reads==1,"one 20 ms read of the open stream: "+slow_reads.to_string())
+  // Exit polls are 0 ms after each batch; once both pipes are at Eof every
+  // idle round blocks 20 ms on the child.
+  let mut waits = ""
+  for ms in f.waits { waits=waits+ms.to_string()+"," }
+  require(waits=="0,0,0,20,0,20,0,","20 ms waits at Eof: "+waits)
+}
+
+test "private_shell_log_write_errors_are_not_swallowed" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-sink-error-*").unwrap_or("")
+  require(dir!="","temp directory")
+  // Main loop, after exit, and after cancellation each write to a read-only log.
+  let main_loop = fake_drain(w,fake_child(["OUT"],[],3,0),dir+"/running.log",false,m::cancellation())
+  let exited = fake_child(["late OUT"],[],0,0,late=true)
+  let after_exit = fake_drain(w,exited,dir+"/exited.log",false,m::cancellation())
+  // Only the flush writes: the read holds back a secret prefix.
+  let pending = fake_child(["SECRET_"],[],2,0)
+  let flush_only = fake_drain(w,pending,dir+"/pending.log",false,m::cancellation())
+  let stop = m::cancellation()
+  stop.cancel(w)
+  let killed = fake_child([],["late ERR"],9,143,late=true)
+  let after_cancel = fake_drain(w,killed,dir+"/killed.log",false,stop)
+  // Control: the same scripts with a writable log succeed.
+  let ok = fake_drain(w,fake_child(["late OUT"],[],0,0,late=true),dir+"/control.log",true,m::cancellation())
+  let ok_pending = fake_drain(w,fake_child(["SECRET_"],[],2,0),dir+"/control-pending.log",true,m::cancellation())
+  let pending_log = files(w).read(dir+"/control-pending.log",0L,4096).unwrap_or(Bytes::new(0)).to_string()
+  // The executor keeps a log write error after cancellation as a failure.
+  let io = files(w)
+  let job = shell_job(dir)
+  let cancelled_write = normalize(io,job,match after_cancel { Err(e) => Err(e); Ok(_) => Ok(c::obj()) },stop,1L)
+  let before_start = normalize(io,job,Err("missing command or cancelled"),stop,1L)
+  let cancelled_spawn = normalize(io,job,Err("cancelled"),stop,1L)
+  let other_tool = normalize(io,read_job(dir,"r9","x.txt"),Err("read failed"),stop,1L)
+  let _ = fs::remove_all(w,dir)
+  require(main_loop.is_err(),"main loop log write error")
+  require(after_exit.is_err() && exited.ended,"post-exit log write error")
+  require(flush_only.is_err() && pending.out.length()==0,"flush log write error")
+  require(after_cancel.is_err() && killed.ended,"post-cancel log write error")
+  require(ok is Ok((0,"Succeeded")) && ok_pending is Ok((0,"Succeeded")) && pending_log=="SECRET_","writable controls drain")
+  let error = c::text(c::field(cancelled_write,"data"),"error")
+  require(c::text(cancelled_write,"outcome")=="Failed" && error!="" && error!="cancelled","cancelled write error stays a failure: "+c::encode(cancelled_write))
+  for r in [before_start,cancelled_spawn,other_tool] {
+    require(c::text(r,"outcome")=="Cancelled" && c::text(c::field(r,"data"),"error")=="cancelled","plain cancellation unchanged: "+c::encode(r))
   }
 }

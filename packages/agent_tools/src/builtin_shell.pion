@@ -157,9 +157,27 @@ fn utf8_back(raw : Bytes) -> Bytes {
 
 fn capture(w : World,child : proc::Child,log : String,secrets : Array[String],timeout : Int64,stop : m::Cancellation,read_err : Bool) -> Result[(Int,String),String] {
   let file = fs::open_append(w,log)?
-  let result = drain_output(w,child,file,secrets,timeout,stop,read_err)
+  let result = drain_output(child_pipes(w,child),file,w,secrets,timeout,stop,read_err)
   fs::close(w,file)?
   result
+}
+
+/// The child as the drain loop sees it: timed pipe reads, a timed wait for
+/// its shell exit code, and termination. Tests script these directly.
+struct ChildPipes {
+  read : (Bool,Int) -> Result[proc::ReadChunk,String]
+  wait : (Int) -> Result[Option[Int],String]
+  terminate : () -> Result[Int,String]
+}
+
+fn child_pipes(w : World,child : proc::Child) -> ChildPipes {
+  ChildPipes::{read:fn(stderr : Bool,ms : Int) -> Result[proc::ReadChunk,String] {
+    if stderr { Ok(proc::child_read_stderr_timeout(w,child,65536,ms)?) } else { Ok(proc::child_read_stdout_timeout(w,child,65536,ms)?) }
+  },wait:fn(ms : Int) -> Result[Option[Int],String] {
+    match proc::child_wait_timeout(w,child,ms)? { Some(status) => Ok(Some(status.shell_code())); None => Ok(None) }
+  },terminate:fn() -> Result[Int,String] {
+    Ok(proc::child_terminate(w,child,2000)?.shell_code())
+  }}
 }
 
 /// Each pipe has its own redaction tail, even though both write to the same log.
@@ -169,65 +187,55 @@ struct OutputPipe {
   mut eof : Bool
 }
 
-fn drain_stream(w : World,child : proc::Child,pipe : OutputPipe,ms : Int) -> Result[Bool,String] {
+/// Reads one chunk into the log. A read error closes only this pipe, so the
+/// other pipe and the exit status are still collected; a log write error is
+/// returned, since dropping it would silently lose output.
+fn drain_stream(w : World,io : ChildPipes,pipe : OutputPipe,ms : Int) -> Result[Bool,String] {
   if pipe.eof { return Ok(false) }
-  let chunk = if pipe.stderr {
-    proc::child_read_stderr_timeout(w,child,65536,ms)?
-  } else {
-    proc::child_read_stdout_timeout(w,child,65536,ms)?
-  }
-  match chunk {
-    Data(b) => { pipe.sink.take(w,b)?; Ok(true) }
-    Timeout => Ok(false)
-    Eof => { pipe.eof=true; Ok(false) }
+  match (io.read)(pipe.stderr,ms) {
+    Ok(Data(b)) => { pipe.sink.take(w,b)?; Ok(true) }
+    Ok(Timeout) => Ok(false)
+    Ok(Eof) | Err(_) => { pipe.eof=true; Ok(false) }
   }
 }
 
-fn drain_batch(w : World,child : proc::Child,out : OutputPipe,err : OutputPipe,rounds : Int) -> Result[Bool,String] {
+fn drain_batch(w : World,io : ChildPipes,out : OutputPipe,err : OutputPipe,rounds : Int) -> Result[Bool,String] {
   for i in 0..rounds {
     // Always service both pipes, even when stdout is continuously readable.
-    let got_out = drain_stream(w,child,out,0)?
-    let got_err = drain_stream(w,child,err,0)?
+    let got_out = drain_stream(w,io,out,0)?
+    let got_err = drain_stream(w,io,err,0)?
     if !got_out && !got_err { return Ok(i>0) }
   }
   Ok(true)
 }
 
-fn flush_pending(w : World,out : OutputPipe,err : OutputPipe) -> Result[Unit,String] {
+/// Collects what is left once the process has ended and flushes both
+/// redaction tails. A detached descendant may still own a writer, so this
+/// never waits for the pipes to close.
+fn finish_drain(w : World,io : ChildPipes,out : OutputPipe,err : OutputPipe,code : Int,outcome : String) -> Result[(Int,String),String] {
+  let _ = drain_batch(w,io,out,err,64)?
   out.sink.flush(w)?
-  err.sink.flush(w)
+  err.sink.flush(w)?
+  Ok((code,outcome))
 }
 
-fn drain_after_exit(w : World,child : proc::Child,out : OutputPipe,err : OutputPipe,code : Int) -> Result[(Int,String),String] {
-  // A detached descendant may still own a writer. Never wait for it to close.
-  // The exit status is final: a late pipe read error must not discard it.
-  let _ = drain_batch(w,child,out,err,64)
-  flush_pending(w,out,err)?
-  Ok((code,"Succeeded"))
-}
-
-fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[String],timeout : Int64,stop : m::Cancellation,read_err : Bool) -> Result[(Int,String),String] {
+fn drain_output(io : ChildPipes,file : fs::File,w : World,secrets : Array[String],timeout : Int64,stop : m::Cancellation,read_err : Bool) -> Result[(Int,String),String] {
   let start = clock_monotonic_us()
   let out = OutputPipe::{sink:Sink::{file:file,secrets:secrets,pending:""},stderr:false,eof:false}
   let err = OutputPipe::{sink:Sink::{file:file,secrets:secrets,pending:""},stderr:true,eof:!read_err}
   while true {
     let cancelled = stop.cancelled()
     if cancelled || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
-      let status = proc::child_terminate(w,child,2000)?
-      // Terminated pipes may fail to read; keep the outcome and the written tail.
-      let _ = drain_batch(w,child,out,err,64)
-      flush_pending(w,out,err)?
-      return Ok((status.shell_code(),if cancelled { "Cancelled" } else { "TimedOut" }))
+      let code = (io.terminate)()?
+      return finish_drain(w,io,out,err,code,if cancelled { "Cancelled" } else { "TimedOut" })
     }
-    let progressed = drain_batch(w,child,out,err,16)?
-    if proc::child_wait_timeout(w,child,0)? is Some(status) {
-      return drain_after_exit(w,child,out,err,status.shell_code())
-    }
+    let progressed = drain_batch(w,io,out,err,16)?
+    if (io.wait)(0)? is Some(code) { return finish_drain(w,io,out,err,code,"Succeeded") }
     if progressed { continue }
     if out.eof!=err.eof {
-      let _ = drain_stream(w,child,if out.eof { err } else { out },20)?
-    } else if proc::child_wait_timeout(w,child,if out.eof { 20 } else { 10 })? is Some(status) {
-      return drain_after_exit(w,child,out,err,status.shell_code())
+      let _ = drain_stream(w,io,if out.eof { err } else { out },20)?
+    } else if (io.wait)(if out.eof { 20 } else { 10 })? is Some(code) {
+      return finish_drain(w,io,out,err,code,"Succeeded")
     }
   }
   Err("child unavailable")

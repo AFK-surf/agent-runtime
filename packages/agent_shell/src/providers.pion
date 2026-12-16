@@ -424,23 +424,23 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
 // Kept within 1600 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
 pub fn default_prompt() -> String {
   "# Workflow\n" +
-  "- Work in the workspace; never guess file contents or output; don't clone upstream repos unless asked.\n" +
+  "- Trust local files, search and git: never fetch or clone this repo from URLs; clone other repos only if asked; never guess file contents or output.\n" +
   "- Never commit, push, reset, amend, rebase, or rewrite git history unless explicitly asked.\n" +
   "- Before the first tool call, state goal and next step; update only on phase changes; do not narrate routine calls.\n" +
   "- On failure, diagnose the latest output; no retry without new evidence; switch tactics after two failed fixes.\n" +
   "- Once the spec is clear, ship runnable code early; don't dig into library internals or speculative edge cases first.\n" +
   "\n" +
   "# Tools\n" +
-  "- Prefer native tools: `file_read` (numbered lines, 48 KiB pages, or images PNG/JPEG/GIF/WebP; `start_line`/`line_count`, not `sed`/`head`), `file_edit` (`old`/`new` or `edits[]`, no line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
-  "- Run independent calls in parallel in one turn (reads, sample frames or edits to different files); plan first, then merge same-file edits into one `edits[]`.\n" +
+  "- Prefer native tools: `file_read` (numbered lines, 48 KiB pages, images PNG/JPEG/GIF/WebP; `start_line`/`line_count`, not `sed`/`head`), `file_edit` (`old`/`new` or `edits[]`, no line-number prefixes), `file_write`, `file_grep`, `file_glob`, `file_list`.\n" +
+  "- Run independent calls in parallel in one turn (reads, sample frames or edits to different files); plan first, then merge same-file edits in one `edits[]`.\n" +
   "- Batch shell checks into one command or script.\n" +
   "- `shell_run` in `cwd` waits 45s; pass `wait` (seconds) for longer, `pty:true` + `call` `shell.input` to interact. " +
   (if fs::is_windows() { "Use cmd.exe commands." } else { "Detach daemons: `nohup <cmd> >log 2>&1 </dev/null &`." }) +
   " If running, check `idle`/log tail; `tool.cancel` stuck runs, don't wait blindly.\n" +
-  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP tools; `tool.help` only for MCP.\n" +
+  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP; `tool.help` only for MCP.\n" +
   "\n" +
   "# Verification\n" +
-  "- After edits, run focused direct checks on the requirements once; broaden only on failure; stop once target checks pass; no repeated probes; do not build extra throwaway test suites."
+  "- After edits, run focused checks on the requirements once; broaden only on failure; stop once they pass; no repeated probes or throwaway test suites."
 }
 
 pub fn protect(w : World,root : String,params : json::Json) -> Result[json::Json,String] {

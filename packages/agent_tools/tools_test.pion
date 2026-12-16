@@ -654,7 +654,10 @@ test "private_shell_drains_and_redacts_both_streams" (w : World) {
 }
 
 test "private_shell_timeout_drains_redacted_termination_output" (w : World) {
-  if fs::is_windows() { return }
+  if fs::is_windows() {
+    windows_timeout_drains_redacted_output(w)
+    return
+  }
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-timeout-*").unwrap_or("")
   require(dir!="","temp directory")
   let log = dir+"/timeout.log"
@@ -665,6 +668,21 @@ test "private_shell_timeout_drains_redacted_termination_output" (w : World) {
   let _ = fs::remove_all(w,dir)
   require(c::text(result,"outcome")=="TimedOut","shell timed out")
   require(saved=="before:[redacted]:SEC" && c::text(result,"tail")==saved,"complete redacted timeout log")
+}
+
+// A Job kill runs no handler: drain what both streams wrote before it.
+fn windows_timeout_drains_redacted_output(w : World) -> Unit {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-timeout-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let log = dir+"/timeout.log"
+  let cmd = shell_fixture(w,dir,"timeout","",
+    "sys.stderr.write('ERR:SECRET_TOKEN_123456;'); sys.stderr.flush(); sys.stdout.write('OUT:SECRET_TOKEN_123456:SEC'); sys.stdout.flush(); time.sleep(5)")
+  let result = processes(w,true,["SECRET_TOKEN_123456"]).run(cmd,dir,log,1500L,m::cancellation()).unwrap_or(c::obj())
+  let saved = files(w).read(log,0L,4096).unwrap_or(Bytes::new(0)).to_string()
+  let _ = fs::remove_all(w,dir)
+  require(c::text(result,"outcome")=="TimedOut","shell timed out: "+c::encode(result))
+  require(saved.contains("ERR:[redacted];") && saved.contains("OUT:[redacted]") && !saved.contains("SECRET_TOKEN_123456"),"both streams redacted: "+saved)
+  require(saved.ends_with(":SEC") && saved.length()=="ERR:[redacted];OUT:[redacted]:SEC".length() && c::text(result,"tail")==saved,"complete redacted timeout log: "+saved)
 }
 
 test "file_walk_skips_unreadable_children_but_reports_root_errors" {

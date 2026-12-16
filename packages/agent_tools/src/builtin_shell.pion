@@ -200,7 +200,8 @@ fn flush_pending(w : World,out : OutputPipe,err : OutputPipe) -> Result[Unit,Str
 
 fn drain_after_exit(w : World,child : proc::Child,out : OutputPipe,err : OutputPipe,code : Int) -> Result[(Int,String),String] {
   // A detached descendant may still own a writer. Never wait for it to close.
-  let _ = drain_batch(w,child,out,err,64)?
+  // The exit status is final: a late pipe read error must not discard it.
+  let _ = drain_batch(w,child,out,err,64)
   flush_pending(w,out,err)?
   Ok((code,"Succeeded"))
 }
@@ -213,7 +214,8 @@ fn drain_output(w : World,child : proc::Child,file : fs::File,secrets : Array[St
     let cancelled = stop.cancelled()
     if cancelled || (timeout>0L && (clock_monotonic_us()-start)/1000L>=timeout) {
       let status = proc::child_terminate(w,child,2000)?
-      let _ = drain_batch(w,child,out,err,64)?
+      // Terminated pipes may fail to read; keep the outcome and the written tail.
+      let _ = drain_batch(w,child,out,err,64)
       flush_pending(w,out,err)?
       return Ok((status.shell_code(),if cancelled { "Cancelled" } else { "TimedOut" }))
     }

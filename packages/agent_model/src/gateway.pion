@@ -98,7 +98,7 @@ fn tool_definition() -> json::Json {
 /// fixed wire order: (wire name, canonical name, description, schema).
 fn native_specs() -> Array[(String,String,String,String)] {
   [
-    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; detach daemons e.g. setsid; prefer file_*).",
+    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; detach daemons e.g. nohup; prefer file_*).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 2000 lines / 48 KiB per page; offset/limit for raw bytes) or an image (PNG/JPEG/GIF/WebP).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),

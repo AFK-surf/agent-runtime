@@ -3,9 +3,9 @@ import "json"
 import "fs"
 import "proc"
 
-fn invoke(tool : String,args : json::Json,wait : Int64) -> String {
+fn invoke(tool : String,args : json::Json,wait : Int64,call_id : String = "") -> String {
   let value = c::obj([("tool",c::str(tool)),("action",c::str("Run test")),("arguments",args),("wait",c::num(wait))])
-  let item = c::obj([("type",c::str("function_call")),("call_id",c::str("call_"+tool)),("name",c::str("call")),
+  let item = c::obj([("type",c::str("function_call")),("call_id",c::str(if call_id=="" { "call_"+tool } else { call_id })),("name",c::str("call")),
     ("arguments",c::str(c::encode(value)))])
   let response = c::obj([("output",c::arr([item])),("usage",c::obj([("input_tokens",c::num(10L)),("output_tokens",c::num(3L))]))])
   sse(c::obj([("type",c::str("response.completed")),("response",response)]))

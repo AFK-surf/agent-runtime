@@ -120,6 +120,31 @@ fn take_request(w : World,f : Fixture) -> Result[(Int,String,json::Json),String]
   Err("bad HTTP request")
 }
 
+fn find_output(request : json::Json,call_id : String) -> Result[Option[String],String] {
+  let mut result : Option[String] = None
+  for item in c::items(request,"input") {
+    if c::text(item,"type")!="function_call_output" || c::text(item,"call_id")!=call_id { continue }
+    if result.is_some() { return Err("duplicate output for "+call_id) }
+    result=Some(c::text(item,"output"))
+  }
+  Ok(result)
+}
+
+fn call_output(request : json::Json,call_id : String) -> Result[String,String] {
+  match find_output(request,call_id)? {
+    Some(raw) => Ok(raw)
+    None => Err("missing output for "+call_id+" in "+c::encode(request))
+  }
+}
+
+fn json_output(request : json::Json,call_id : String) -> Result[json::Json,String] {
+  let raw = call_output(request,call_id)?
+  match c::decode(raw) {
+    Ok(value) => if value.is_null() { Err("null output for "+call_id) } else { Ok(value) }
+    Err(e) => Err("invalid output for "+call_id+": "+e+" "+raw)
+  }
+}
+
 fn respond(w : World,fd : Int,kind : String,body : String) -> Unit {
   let reply = "HTTP/1.1 200 OK\r\nContent-Type: "+kind+"\r\nContent-Length: "+body.length().to_string()+"\r\nConnection: close\r\n\r\n"+body
   let _ = tcp_write(w,fd,reply)

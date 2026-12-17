@@ -12,10 +12,10 @@ fn pty_run(command : String) -> String {
   invoke("shell.run",c::obj([("command",c::str(command)),("pty",c::flag(true))]),0L)
 }
 
-fn pty_input(id : String,data : String,settle : Int64) -> String {
+fn pty_input(id : String,data : String,settle : Int64,call_id : String) -> String {
   let mut args = c::obj([("invocation_id",c::str(id)),("settle_ms",c::num(settle))])
   if data!="" { args=c::put(args,"data",c::str(data)) }
-  invoke("shell.input",args,60L)
+  invoke("shell.input",args,60L,call_id)
 }
 
 /// Starts a PTY `shell.run` in the background and returns its invocation ID
@@ -31,6 +31,26 @@ fn start_pty(w : World,f : Fixture,command : String) -> Result[(String,Int,json:
   Ok((id,next,body))
 }
 
+// The command in the request history already contains READY. Only the
+// current peek's terminal output can establish that the program printed it.
+fn pty_reply(body : json::Json,call_id : String,id : String,written : Int) -> Result[Bool,String] {
+  let raw = call_output(body,call_id)?
+  let end = raw.index_of("\n")
+  if end<0 { return Err("missing PTY header for "+call_id+": "+raw) }
+  let header = raw.slice(0,end)
+  if !header.starts_with("[pty invocation_id="+id+" written_bytes="+written.to_string()+" ") {
+    return Err("unexpected PTY reply for "+call_id+": "+raw)
+  }
+  for field in header.split(" ") {
+    if field.starts_with("output_bytes=") {
+      let bytes = c::decode(field.slice("output_bytes=".length(),field.length()))?.as_i64().unwrap_or(-1L)
+      if bytes<0L { return Err("invalid PTY byte count "+header) }
+      return Ok(bytes>0L && raw.slice(end+1,raw.length()).contains("READY"))
+    }
+  }
+  Err("missing PTY byte count "+header)
+}
+
 fn interactive_case(w : World,f : Fixture) -> Result[Unit,String] {
   rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
   let status = until(w,f,1L,"")?
@@ -40,26 +60,38 @@ fn interactive_case(w : World,f : Fixture) -> Result[Unit,String] {
   let mut held = first
   let mut ready = false
   for i in 0..20 {
-    respond(w,held,"text/event-stream",pty_input(id,"",300L))
+    let call_id = "call_peek_"+i.to_string()
+    respond(w,held,"text/event-stream",pty_input(id,"",300L,call_id))
     let (fd,_,body) = take(w,f,"step4")?
     held=fd
-    if c::encode(body).contains("READY") { ready=true; break }
+    match pty_reply(body,call_id,id,0) {
+      Err(e) => { tcp_close(w,held); return Err(e) }
+      Ok(seen) => if seen { ready=true; break }
+    }
   }
   if !ready { tcp_close(w,held); return Err("PTY never printed READY") }
-  respond(w,held,"text/event-stream",pty_input(id,"hello-pty\n",3000L))
+  respond(w,held,"text/event-stream",pty_input(id,"hello-pty\n",3000L,"call_send"))
   let (reply,_,body) = take(w,f,"step5")?
-  let text = c::encode(body)
-  if !text.contains("ECHO:hello-pty") || !text.contains("[pty invocation_id="+id) { tcp_close(w,reply); return Err("missing PTY reply "+text) }
-  // The target exits during the settle window; its late result notice
-  // reaches the model in this request or, once committed, wakes a wait.
+  if pty_reply(body,"call_send",id,10) is Err(e) { tcp_close(w,reply); return Err(e) }
+  // The terminal can echo input before the program replies. Check ECHO in
+  // the completed run, whether its notice is here or wakes a subsequent wait.
+  let late = "late-"+id
   let mut last = reply
-  if !text.contains("late-"+id) {
+  let mut request = body
+  let notice = match find_output(body,late) {
+    Ok(value) => value
+    Err(e) => { tcp_close(w,reply); return Err(e) }
+  }
+  if notice.is_none() {
     respond(w,reply,"text/event-stream",invoke("wait",c::obj([("seconds",c::num(30L))]),60L))
     let (fd,_,after) = take(w,f,"result")?
     last=fd
-    if !c::encode(after).contains("late-"+id) { tcp_close(w,fd); return Err("missing PTY result "+c::encode(after)) }
+    request=after
   }
   respond(w,last,"text/event-stream",transcript("openai_responses"))
+  let result = json_output(request,late)?
+  if c::text(result,"invocation_id")!=id || c::text(result,"tool")!="shell.run" || c::text(result,"outcome")!="Succeeded" ||
+  !c::text(c::field(result,"data"),"tail").contains("ECHO:hello-pty") { return Err("unexpected PTY notice "+c::encode(result)) }
   let _ = until(w,f,0L,"turn_ended")?
   // The terminal result lands once the worker has drained and synced the log.
   let q = store::query(store::disk(w),f.dir,c::text(status,"session_id"))?
@@ -118,7 +150,7 @@ fn recovery_case(w : World,f : Fixture) -> Result[Unit,String] {
   let _ = until(w,f,8L,"")?
   rpc_send(w,f,4L,"prompt",input(2L))?
   let (fd,_,_) = take(w,f,"step7")?
-  respond(w,fd,"text/event-stream",pty_input(id,"late\n",300L))
+  respond(w,fd,"text/event-stream",pty_input(id,"late\n",300L,"call_recovered"))
   let (reply,_,body) = take(w,f,"step8")?
   respond(w,reply,"text/event-stream",transcript("openai_responses"))
   if !c::encode(body).contains("pty invocation is not running") { return Err("input reached a recovered PTY "+c::encode(body)) }

@@ -136,15 +136,29 @@ test "chat_reasoning_alias_fields" {
   require(ctx.length()==1 && c::text(ctx[0],"type")=="reasoning_content" && c::text(ctx[0],"text")=="think","stored as reasoning_content")
   let (b,bn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_text\":\"plan\"}}]}"])
   require(b=="plan" && bn==1,"delta.reasoning_text")
-  let (d,dn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":\"x\",\"reasoning\":\"x\",\"reasoning_text\":\"x\"}}]}"])
-  require(d=="x" && dn==1,"one delta per frame")
+  let (d,dn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":\"a\",\"reasoning\":\"b\",\"reasoning_text\":\"c\"}}]}"])
+  require(d=="a" && dn==1,"one delta per frame, reasoning_content first")
+  let (r,rn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning\":\"b\",\"reasoning_text\":\"c\"}}]}"])
+  require(r=="b" && rn==1,"reasoning before reasoning_text")
+  let (g,gn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":123,\"reasoning\":[],\"reasoning_text\":\"c\"}}]}"])
+  require(g=="c" && gn==1,"non-string fields fall back to the next one")
   let (e,en,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":null,\"reasoning\":\"a\"}}]}",
     "{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"b\"}}]}"])
   require(e=="ab" && en==2,"null or empty reasoning_content falls back")
+  let mut none = 0
+  let quiet = stream("openai_chat_completions",fn(ev : c::ModelEvent) -> Unit {
+    if ev is c::ModelEvent::ReasoningDelta(_) { none=none+1 }
+  })
+  for frame in ["{\"choices\":[{\"delta\":{}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"\",\"reasoning_text\":\"\"}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_content\":null,\"reasoning\":123,\"reasoning_text\":[]}}]}"] {
+    require(model_step(quiet,frame) is StreamStep::Wait,"absent, empty or non-string reasoning keeps waiting")
+  }
+  require(none==0,"no ReasoningDelta without reasoning text")
 }
 
 test "sse_timeout_chat_reasoning_alias_activates_idle_limit" (w : World) {
-  sse_peer(w,"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning\":\"partial\"}}]}\n\n",500,0,"",fn(base : String) -> Unit {
+  sse_peer(w,"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning\":\"partial\"}}]}\n\n",500,0,"data: [DONE]\n\n",fn(base : String) -> Unit {
     let seen = StringBuilder::new()
     let start = clock_monotonic_us()
     let result = run_request(w,no_files(),timed_execution("openai_chat_completions",base),c::obj(),cancellation(),fn(e : c::ModelEvent) -> Unit {

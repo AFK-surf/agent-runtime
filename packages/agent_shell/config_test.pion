@@ -381,7 +381,7 @@ test "default_prompt_names_call_contract" {
   require(prompt.contains("numbered lines") && prompt.contains("48 KiB") && prompt.contains("edits[]") && prompt.contains("no line-number prefixes"),"default prompt names numbered reads and batched edits")
   require(prompt.contains("`start_line`/`line_count`, not `sed`/`head`") && prompt.contains("merge same-file edits"),"default prompt steers ranged reads and merged edits")
   require(prompt.contains("in parallel in one turn") && prompt.contains("edits to different files"),"default prompt allows parallel edits")
-  require(prompt.contains("waits 45s") && prompt.contains("`wait` (seconds)") && prompt.contains("`pty:true`") && prompt.contains("`shell.input`") && prompt.contains(if fs::is_windows() { "cmd.exe" } else { "nohup <cmd>" }),"default prompt names foreground waits and daemons")
+  require(prompt.contains("waits 45s") && prompt.contains("`wait` (seconds)") && prompt.contains("`pty:true`") && prompt.contains("`shell.input`") && prompt.contains("servers with `wait:0`") && !prompt.contains("nohup") && prompt.contains(if fs::is_windows() { "cmd.exe" } else { "shell `&` is reaped" }),"default prompt names foreground waits and daemons")
   require(prompt.contains("Before the first tool call") && prompt.contains("phase changes") && prompt.contains("do not narrate routine calls"),"default prompt anchors phases")
   require(prompt.contains("diagnose the latest output") && prompt.contains("without new evidence"),"default prompt diagnoses failures before retrying")
   require(prompt.contains("focused checks") && prompt.contains("stop once they pass") && prompt.contains("no repeated probes or throwaway test suites"),"default prompt names the stop condition")

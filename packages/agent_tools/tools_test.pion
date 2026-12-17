@@ -858,3 +858,47 @@ test "private_shell_log_write_errors_are_not_swallowed" (w : World) {
     require(c::text(r,"outcome")=="Cancelled" && c::text(c::field(r,"data"),"error")=="cancelled","plain cancellation unchanged: "+c::encode(r))
   }
 }
+
+test "login_prologue_unsets_only_shell_names" {
+  let line = login_prologue(["OPENAI_API_KEY","_X1","bad name","1ABC","A;rm -rf x","$(x)","OPENAI_API_KEY",""],true)
+  require(line.ends_with("; unset OPENAI_API_KEY _X1 2>/dev/null || true; exec 2>&1\n"),"valid names once, then merge: "+line)
+  require(!line.contains("rm -rf") && !line.contains("$(x)") && !line.contains("1ABC"),"invalid names dropped")
+  let plain = login_prologue([],false)
+  require(plain.contains("unset _MAR_PARENT_PATH _mar_p _mar_d; export PATH\n") && !plain.contains("exec") && plain.split("\n").length()==2,
+    "one line without unset or merge: "+plain)
+}
+
+/// A temporary `HOME` whose `.profile` resets `PATH` the way `/etc/profile`
+/// or `path_helper` can, puts its own toolchain first and exports a flag
+/// and two credentials.
+fn profile_home(w : World,dir : String) -> String {
+  let home = dir+"/home"
+  require(fs::create_dir_all(w,home).is_ok(),"home directory")
+  let profile = "PATH=\""+home+"/profile-bin:/usr/bin:/bin\"; export PATH\nMAR_PROFILE_FLAG=from-profile; export MAR_PROFILE_FLAG\n"+
+  "OPENAI_API_KEY=leaked-from-profile; export OPENAI_API_KEY\nCUSTOM_TOKEN=leaked-custom; export CUSTOM_TOKEN\n"
+  require(fs::write_file(w,home+"/.profile",profile.to_bytes()).is_ok(),"profile")
+  home
+}
+
+test "shell_run_loads_login_profile_and_keeps_parent_path" (w : World) {
+  if fs::is_windows() { return }
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-login-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let home = profile_home(w,dir)
+  let parent = dir+"/parent-bin:/usr/bin:"+dir+"/parent-bin2::/bin"
+  let prot = c::obj([("env",c::obj([("HOME",c::str(home)),("PATH",c::str(parent))])),("env_unset",c::arr([c::str("CUSTOM_TOKEN"),c::str("bad name")]))])
+  let cmd = "printf '%s|%s|%s|%s|%s|%s' \"$?\" \"$MAR_PROFILE_FLAG\" \"$PATH\" \"${_MAR_PARENT_PATH-none}\" \"${OPENAI_API_KEY-unset}\" \"${CUSTOM_TOKEN-unset}\"; "+
+  "if env | grep -q '^_MAR_'; then printf '|leak'; fi; echo '|err' >&2"
+  let got = processes(w,true,[],prot).run(cmd,dir,dir+"/login.log",10000L,m::cancellation()).unwrap_or(c::obj())
+  let fields = c::text(got,"tail").split("|")
+  require(c::count(got,"exit_code")==0L && fields.length()==7,"login run: "+c::encode(got))
+  // A host's own profile scripts may add more directories around ours.
+  let path = ":"+fields[2]+":"
+  let tool = path.index_of(":"+home+"/profile-bin:")
+  let kept = path.index_of(":"+dir+"/parent-bin:")
+  require(fields[0]=="0" && fields[1]=="from-profile" && tool>=0 && kept>tool &&
+    path.ends_with(":"+dir+"/parent-bin:"+dir+"/parent-bin2:") && path.split(":"+dir+"/parent-bin:").length()==2 && !path.contains("::"),
+    "profile PATH first, missing parent directories appended once: "+fields[2])
+  require(fields[3]=="none" && fields[4]=="unset" && fields[5]=="unset" && fields[6]=="err\n","no helper or credentials leak: "+c::encode(got))
+  let _ = fs::remove_all(w,dir)
+}

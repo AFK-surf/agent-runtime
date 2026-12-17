@@ -241,8 +241,11 @@ test "native_core_tools_hybrid_projection" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
       let props = c::field(params,"properties")
-      let described = (if c::text(c::field(props,"wait"),"description")=="" { 0 } else { 1 })+(if c::text(c::field(props,"pty"),"description")=="" { 0 } else { 1 })
-      require(c::encode(params).split("description").length()==described+1,"only wait and pty carry a field description")
+      let mut described = 0
+      for key in c::keys(props) { if c::text(c::field(props,key),"description")!="" { described+=1 } }
+      let expected = if c::text(def,"name")=="file_read" { 5 } else { described }
+      require(c::encode(params).split("description").length()==described+1 && described==expected,"field descriptions only where expected")
+      if c::text(def,"name")!="file_read" && c::text(def,"name")!="shell_run" { require(described==0,"no field descriptions "+c::text(def,"name")) }
     }
   }
   let read = tool_definitions([local_catalog()])[1]
@@ -250,6 +253,16 @@ test "native_core_tools_hybrid_projection" {
   require(desc.contains("PNG/JPEG/GIF/WebP") && desc.length()<=160,"file_read advertises supported images within 160 bytes")
   let props = c::field(c::field(read,"parameters"),"properties")
   require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
+  let order = c::keys(props)
+  require(order.length()==5 && order[0]=="path" && order[1]=="start_line" && order[2]=="line_count" && order[3]=="offset" && order[4]=="limit",
+    "file_read lists line fields before byte fields: "+order.join(","))
+  require(c::text(c::field(props,"path"),"description")=="File path (relative to workspace or absolute)." &&
+    c::text(c::field(props,"start_line"),"description")=="1-based first line to read (default 1; use for text files)." &&
+    c::text(c::field(props,"line_count"),"description")=="Number of lines to read (up to 2000 lines / 48 KiB).","file_read line field descriptions")
+  require(c::text(c::field(props,"offset"),"description").contains("NOT line number") &&
+    c::text(c::field(props,"limit"),"description").contains("NOT line count"),"file_read byte fields say they are not lines")
+  let read_params = c::field(read,"parameters")
+  require(c::encode(c::field(read_params,"required"))=="[\"path\"]" && read_params.get_bool("additionalProperties")==Some(false),"file_read keeps its contract")
   let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
   require(c::text(c::field(shell_props,"wait"),"type")=="integer","shell_run optional wait")
   require(c::text(c::field(shell_props,"wait"),"description")=="Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)","shell_run wait says 0 backgrounds")
@@ -422,6 +435,10 @@ test "wire_tool_result_projects_text_results" {
   let cases = [
     (read_lines,"[lines 3-4 of 9, 120 bytes, more lines follow]\n3|"+code),
     (read_bytes,"[bytes up to 10 of 10, eof]\nsay \"hi\""),
+    (byte_page(1200L,false),"[bytes up to 1200 of 17500, more bytes follow; raw bytes — use start_line/line_count for text lines]\nx"),
+    (byte_page(4096L,false),"[bytes up to 4096 of 17500, more bytes follow; raw bytes — use start_line/line_count for text lines]\nx"),
+    (byte_page(4097L,false),"[bytes up to 4097 of 17500, more bytes follow]\nx"),
+    (byte_page(1200L,true),"[bytes up to 1200 of 17500, eof]\nx"),
     (shell,"[exit_code=2 outcome=Succeeded log=/w/live.log]\nerror: \"x\"\nfailed\n"),
     (cut,"[exit_code=2 outcome=Succeeded truncated=true total_bytes=90000 log=/w/live.log]\nerror: \"x\"\nfailed\n"),
     (typed,"[pty invocation_id=t1 written_bytes=4 eof=false running=true elapsed=3s output_bytes=12 idle=0s log=/w/live-t1.log]\n> yes\r\nok \"1\"\r\n")
@@ -442,6 +459,12 @@ test "wire_tool_result_projects_text_results" {
   ]
   for entry in structured { cases.push((entry,c::encode(c::field(entry,"data")))) }
   for case in cases { require_projection(case.0,case.1) }
+}
+
+/// A successful `file.read` byte page ending at `next` of a 17500-byte file.
+fn byte_page(next : Int64,eof : Bool) -> json::Json {
+  c::obj([("tool",c::str("file.read")),("outcome",c::str("Succeeded")),("data",c::obj([("size",c::num(17500L)),("next_offset",c::num(next)),
+    ("eof",c::flag(eof)),("content",c::str("x"))]))])
 }
 
 // The projection itself and the tool-result text every protocol sends.

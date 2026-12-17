@@ -98,20 +98,20 @@ fn tool_definition() -> json::Json {
 /// fixed wire order: (wire name, canonical name, description, schema).
 fn native_specs() -> Array[(String,String,String,String)] {
   [
-    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; wait:0 for servers; prefer file_*).",
-      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 2000 lines / 48 KiB per page; offset/limit for raw bytes) or an image (PNG/JPEG/GIF/WebP).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path (relative to workspace or absolute).\"},\"start_line\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"1-based first line to read (default 1; use for text files).\"},\"line_count\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of lines to read (up to 2000 lines / 48 KiB).\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Raw byte offset (binary, >16 MiB, or huge single-line files; NOT line number).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Raw byte count (NOT line count; use start_line/line_count for text).\"}},\"required\":[\"path\"],\"additionalProperties\":false}"),
+    ("file_glob","file.glob","Find files by glob pattern.",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}"),
+    ("file_grep","file.grep","Search file/dir by regex (include glob, case_insensitive; context_lines, offset paging, mode matches|files_with_matches|count).",
+      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"context_lines\":{\"type\":\"integer\",\"minimum\":0},\"mode\":{\"type\":\"string\",\"enum\":[\"matches\",\"files_with_matches\",\"count\"]},\"include\":{\"type\":\"string\"},\"case_insensitive\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}"),
     ("file_edit","file.edit","Replace literal text in a file (single old/new or multi-hunk edits[]; omit line-number prefixes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"old\",\"new\"],\"additionalProperties\":false}}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_write","file.write","Write a file.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"create_new\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"content\"],\"additionalProperties\":false}"),
     ("file_list","file.list","List a directory.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}"),
-    ("file_glob","file.glob","Find files by glob pattern.",
-      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"pattern\"],\"additionalProperties\":false}"),
-    ("file_grep","file.grep","Search file/dir by regex (include glob, case_insensitive, files_only).",
-      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"include\":{\"type\":\"string\"},\"case_insensitive\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
+    ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; wait:0 for servers). Use file_read/file_grep/file_glob/file_list instead of cat/sed/grep/find.",
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}")
   ]
 }
 
@@ -211,9 +211,11 @@ fn running_text(snap : json::Json,tool : String,listed : Bool) -> Option[String]
 
 /// One text line per listed entry, or None when any entry is malformed:
 /// `file.list` names (`/` for dirs, `@` for links), `file.glob` paths, and
-/// `file.grep` `<path>:<line>: <text>` matches or bare `files_only` paths.
+/// `file.grep` `<path>:<line>: <text>` matches, `<path>-<line>- <text>`
+/// context lines, `<path>:<count>` counts or bare `files_with_matches` paths.
 /// Any ambiguity (embedded `\n`/`\r`, a plain name ending in `/` or `@`, or a
-/// grep entry that is neither bare `path` nor `path` + `line >= 1` + `text`)
+/// grep entry that is not bare `path`, `path` + `count >= 1`, or `path` +
+/// `line >= 1` + `text` with an optional boolean `context`)
 /// returns None so the whole batch falls back to compact JSON.
 fn listing_line(tool : String,entry : json::Json) -> Option[String] {
   if tool=="file.glob" {
@@ -231,10 +233,21 @@ fn listing_line(tool : String,entry : json::Json) -> Option[String] {
   }
   let path = entry.get_str("path")?
   if has_newline(path) { return None }
-  if entry.get("line").is_none() && entry.get("text").is_none() { return Some(path) }
+  if entry.get("line").is_none() && entry.get("text").is_none() {
+    if entry.get("context").is_some() { return None }
+    if entry.get("count").is_none() { return Some(path) }
+    let count = entry.get_i64("count")?
+    return if count < 1L { None } else { Some(path+":"+count.to_string()) }
+  }
+  if entry.get("count").is_some() { return None }
   let line_no = entry.get_i64("line")?
   let text = entry.get_str("text")?
   if line_no < 1L || has_newline(text) { return None }
+  let context = match entry.get("context") {
+    None => false
+    Some(v) => v.as_bool()?
+  }
+  if context { return Some(path+"-"+line_no.to_string()+"- "+text) }
   Some(path+":"+line_no.to_string()+": "+text)
 }
 
@@ -243,12 +256,22 @@ fn has_newline(s : String) -> Bool { s.contains("\n") || s.contains("\r") }
 fn listing_lines(tool : String,data : json::Json) -> Option[String] {
   let entries = data.get_array("entries")?
   let lines : Array[String] = []
-  for entry in entries { lines.push(listing_line(tool,entry)?) }
+  let mut context = 0
+  for entry in entries {
+    lines.push(listing_line(tool,entry)?)
+    if entry.get_bool("context")==Some(true) { context+=1 }
+  }
   let noun = if tool=="file.list" { " entries" } else { " matches" }
   let skipped = c::count(data,"skipped_dirs")
   let truncated = if c::enabled(data,"truncated") { ", truncated" } else { "" }
   let suffix = if skipped>0L { ", "+skipped.to_string()+" skipped dirs" } else { "" }
-  let header = "["+entries.length().to_string()+noun+truncated+suffix+"]"
+  // `file.grep` counts hit lines only; context lines and `count` mode's
+  // match total are named separately.
+  let head = if tool!="file.grep" { entries.length().to_string()+noun }
+  else if data.get_i64("total_matches") is Some(total) { entries.length().to_string()+" files, "+total.to_string()+" matches" }
+  else if context>0 { (entries.length()-context).to_string()+noun+", "+entries.length().to_string()+" lines" }
+  else { entries.length().to_string()+noun }
+  let header = "["+head+truncated+suffix+"]"
   if lines.length()==0 { return Some(header) }
   Some(header+"\n"+lines.join("\n"))
 }

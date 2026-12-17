@@ -211,7 +211,7 @@ fn wire_tool_names(protocol : String,body : json::Json) -> Array[String] {
 }
 
 test "native_core_tools_hybrid_projection" {
-  let expected = ["shell_run","file_read","file_edit","file_write","file_list","file_glob","file_grep","call"]
+  let expected = ["file_read","file_glob","file_grep","file_edit","file_write","file_list","shell_run","call"]
   let user = c::obj([("role",c::str("user")),("content",c::str("go"))])
   for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
     let e = execution(protocol)
@@ -229,14 +229,15 @@ test "native_core_tools_hybrid_projection" {
     require(wire(e,[local_catalog(),user],"Compaction",false).get("tools").is_none(),"no tools for summary "+protocol)
   }
   let partial = wire_tool_names("openai_responses",wire(execution("openai_responses"),[catalog_system(["file.read","shell.run"]),user],"Conversation",false))
-  require(partial.length()==3 && partial[0]=="shell_run" && partial[1]=="file_read" && partial[2]=="call","only present core tools")
+  require(partial.length()==3 && partial[0]=="file_read" && partial[1]=="shell_run" && partial[2]=="call","only present core tools, file tools first")
   let ant = wire(execution("anthropic_messages"),[local_catalog(),user],"Conversation",false)
   require(c::encode(ant).split("cache_control").length()==4,"three cache markers")
   let tools = c::items(ant,"tools")
   for i in 0..7 { require(tools[i].get("cache_control").is_none() && tools[i].get("input_schema").is_some(),"no breakpoint before call") }
   require(tools[7].get("cache_control").is_some() && c::text(tools[7],"name")=="call","breakpoint on call")
   for def in tool_definitions([local_catalog()]) {
-    require(c::text(def,"description").length()<=160 || c::text(def,"name")=="call","short description "+c::text(def,"name"))
+    let limit = if c::text(def,"name")=="shell_run" { 200 } else { 160 }
+    require(c::text(def,"description").length()<=limit || c::text(def,"name")=="call","short description "+c::text(def,"name"))
     if c::text(def,"name")!="call" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
@@ -252,9 +253,10 @@ test "native_core_tools_hybrid_projection" {
         "field descriptions exactly where allowed for "+c::text(def,"name")+": "+described.join(","))
     }
   }
-  let shell_desc = c::text(tool_definitions([local_catalog()])[0],"description")
-  require(shell_desc.contains("wait:0 for servers") && !shell_desc.contains("nohup"),"shell_run points servers at wait:0: "+shell_desc)
-  let read = tool_definitions([local_catalog()])[1]
+  let shell_desc = c::text(tool_definitions([local_catalog()])[6],"description")
+  require(shell_desc=="Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; wait:0 for servers). Use file_read/file_grep/file_glob/file_list instead of cat/sed/grep/find.",
+    "shell_run points servers at wait:0 and reads/searches at file tools: "+shell_desc)
+  let read = tool_definitions([local_catalog()])[0]
   let desc = c::text(read,"description")
   require(desc.contains("PNG/JPEG/GIF/WebP") && desc.length()<=160,"file_read advertises supported images within 160 bytes")
   let props = c::field(c::field(read,"parameters"),"properties")
@@ -269,14 +271,19 @@ test "native_core_tools_hybrid_projection" {
     c::text(c::field(props,"limit"),"description").contains("NOT line count"),"file_read byte fields say they are not lines")
   let read_params = c::field(read,"parameters")
   require(c::encode(c::field(read_params,"required"))=="[\"path\"]" && read_params.get_bool("additionalProperties")==Some(false),"file_read keeps its contract")
-  let shell_props = c::field(c::field(tool_definitions([local_catalog()])[0],"parameters"),"properties")
+  let shell_props = c::field(c::field(tool_definitions([local_catalog()])[6],"parameters"),"properties")
   require(c::text(c::field(shell_props,"wait"),"type")=="integer","shell_run optional wait")
   require(c::text(c::field(shell_props,"wait"),"description")=="Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)","shell_run wait says 0 backgrounds")
   let pty_desc = c::text(c::field(shell_props,"pty"),"description")
   require(c::text(c::field(shell_props,"pty"),"type")=="boolean" && pty_desc.length()<=60 && pty_desc.contains("shell.input"),"shell_run optional pty")
-  let grep_props = c::field(c::field(tool_definitions([local_catalog()])[6],"parameters"),"properties")
+  let grep_def = tool_definitions([local_catalog()])[2]
+  let grep_props = c::field(c::field(grep_def,"parameters"),"properties")
   require(c::text(c::field(grep_props,"include"),"type")=="string" && c::text(c::field(grep_props,"case_insensitive"),"type")=="boolean" &&
     c::text(c::field(grep_props,"files_only"),"type")=="boolean","file_grep optional filters")
+  require(c::text(c::field(grep_props,"context_lines"),"type")=="integer" && c::count(c::field(grep_props,"context_lines"),"minimum",-1L)==0L &&
+    c::text(c::field(grep_props,"offset"),"type")=="integer" && c::count(c::field(grep_props,"offset"),"minimum",-1L)==0L,"file_grep context_lines and offset")
+  require(c::encode(c::field(c::field(grep_props,"mode"),"enum"))=="[\"matches\",\"files_with_matches\",\"count\"]","file_grep mode enum")
+  require(c::encode(c::field(c::field(grep_def,"parameters"),"required"))=="[\"pattern\"]" && c::text(grep_def,"description").contains("context_lines"),"file_grep keeps pattern required")
   require(wire_name("file.grep")=="file_grep" && canonical_name("shell_run")=="shell.run" && canonical_name("call")=="call","name map")
   require(wire_name("tool.help")=="","meta tools stay behind call")
 }
@@ -503,6 +510,35 @@ test "wire_tool_result_reports_skipped_dirs" {
       require_projection(c::put(entry,"data",c::put(data,"skipped_dirs",c::num(0L))),prefix+"]\na")
       require_projection(c::put(entry,"data",c::put(data,"skipped_dirs",c::num(2L))),prefix+", 2 skipped dirs]\na")
     }
+  }
+}
+
+test "wire_tool_result_projects_grep_context_and_counts" {
+  let at = fn(line : Int64,text : String,context : Bool) -> json::Json {
+    let fields = [("path",c::str("src/a.rs")),("line",c::num(line)),("text",c::str(text))]
+    if context { fields.push(("context",c::flag(true))) }
+    c::obj(fields)
+  }
+  require_projection(listed("file.grep",[at(2L,"fn a() {",true),at(3L,"  hit();",false),at(4L,"}",true)],false),
+    "[1 matches, 3 lines]\nsrc/a.rs-2- fn a() {\nsrc/a.rs:3:   hit();\nsrc/a.rs-4- }")
+  require_projection(listed("file.grep",[at(3L,"hit",false),at(4L,"hit",false),at(5L,"x",true)],true),
+    "[2 matches, 3 lines, truncated]\nsrc/a.rs:3: hit\nsrc/a.rs:4: hit\nsrc/a.rs-5- x")
+  // context:false is an ordinary hit and adds no line count.
+  require_projection(listed("file.grep",[c::put(at(3L,"hit",false),"context",c::flag(false))],false),"[1 matches]\nsrc/a.rs:3: hit")
+  let counted = listed("file.grep",[c::obj([("path",c::str("a.c")),("count",c::num(3L))]),c::obj([("path",c::str("b/c.h")),("count",c::num(1L))])],false)
+  require_projection(c::put(counted,"data",c::put(c::field(counted,"data"),"total_matches",c::num(4L))),"[2 files, 4 matches]\na.c:3\nb/c.h:1")
+  let empty = listed("file.grep",[],false)
+  require_projection(c::put(empty,"data",c::put(c::field(empty,"data"),"total_matches",c::num(0L))),"[0 files, 0 matches]")
+  // Malformed context or count entries fall back to compact JSON.
+  for bad in [
+    [c::put(at(3L,"x",false),"context",c::str("yes"))],
+    [c::obj([("path",c::str("a")),("context",c::flag(true))])],
+    [c::obj([("path",c::str("a")),("count",c::num(0L))])],
+    [c::obj([("path",c::str("a")),("count",c::str("2"))])],
+    [c::put(at(3L,"x",false),"count",c::num(2L))]
+  ] {
+    let entry = listed("file.grep",bad,false)
+    require_projection(entry,c::encode(c::field(entry,"data")))
   }
 }
 

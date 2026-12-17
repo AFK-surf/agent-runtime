@@ -157,6 +157,31 @@ test "chat_reasoning_alias_fields" {
   require(none==0,"no ReasoningDelta without reasoning text")
 }
 
+test "chat_reasoning_details_fallback" {
+  let (t,tn,s) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"step \"},{\"type\":\"reasoning.text\",\"text\":\"one\"}]}}]}"])
+  require(t=="step one" && tn==1,"reasoning.text blocks join into one delta: "+t)
+  let ctx = c::items(completed(s),"provider_context")
+  require(ctx.length()==1 && c::text(ctx[0],"type")=="reasoning_content" && c::text(ctx[0],"text")=="step one","stored as reasoning_content")
+  let (u,un,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"short\"}]}}]}"])
+  require(u=="short" && un==1,"reasoning.summary falls back to summary")
+  let (v,vn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"x\",\"text\":\"secret\"},7,\"s\",null,{\"type\":\"reasoning.summary\",\"text\":\"t\",\"summary\":\"ignored\"},{\"type\":\"reasoning.text\",\"summary\":\"no\"}]}}]}"])
+  require(v=="t" && vn==1,"skip encrypted and non-objects; text wins over summary; summary only for reasoning.summary: "+v)
+  let (d,dn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning\":\"once\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"once\"}]}}]}"])
+  require(d=="once" && dn==1,"string field wins; reasoning_details never counted twice")
+  let (e,en,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"r\"}]}}]}"])
+  require(e=="r" && en==1,"empty string fields fall back to reasoning_details")
+  let mut none = 0
+  let quiet = stream("openai_chat_completions",fn(ev : c::ModelEvent) -> Unit {
+    if ev is c::ModelEvent::ReasoningDelta(_) { none=none+1 }
+  })
+  for frame in ["{\"choices\":[{\"delta\":{\"reasoning_details\":[]}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_details\":{\"text\":\"x\"}}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"x\"}]}}]}"] {
+    require(model_step(quiet,frame) is StreamStep::Wait,"empty, non-array or encrypted-only reasoning_details keeps waiting")
+  }
+  require(none==0,"no ReasoningDelta without readable reasoning_details")
+}
+
 test "sse_timeout_chat_reasoning_alias_activates_idle_limit" (w : World) {
   sse_peer(w,"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning\":\"partial\"}}]}\n\n",500,0,"data: [DONE]\n\n",fn(base : String) -> Unit {
     let seen = StringBuilder::new()

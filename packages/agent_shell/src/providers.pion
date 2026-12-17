@@ -435,7 +435,7 @@ pub fn default_prompt() -> String {
   "- Run independent calls in parallel in one turn (reads, sample frames or edits to different files); plan first, then merge same-file edits in one `edits[]`.\n" +
   "- Batch shell checks into one command or script.\n" +
   "- `shell_run` in `cwd` waits 45s; pass `wait` (seconds) for longer, `pty:true` + `call` `shell.input` to interact. " +
-  (if fs::is_windows() { "Use cmd.exe commands." } else { "Detach daemons: `nohup <cmd> >log 2>&1 </dev/null &`." }) +
+  (if fs::is_windows() { "Use cmd.exe commands; start servers with `wait:0`." } else { "Start servers with `wait:0`; shell `&` is reaped." }) +
   " If running, check `idle`/log tail; `tool.cancel` stuck runs, don't wait blindly.\n" +
   "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP; `tool.help` only for MCP.\n" +
   "\n" +

@@ -252,6 +252,8 @@ test "native_core_tools_hybrid_projection" {
         "field descriptions exactly where allowed for "+c::text(def,"name")+": "+described.join(","))
     }
   }
+  let shell_desc = c::text(tool_definitions([local_catalog()])[0],"description")
+  require(shell_desc.contains("wait:0 for servers") && !shell_desc.contains("nohup"),"shell_run points servers at wait:0: "+shell_desc)
   let read = tool_definitions([local_catalog()])[1]
   let desc = c::text(read,"description")
   require(desc.contains("PNG/JPEG/GIF/WebP") && desc.length()<=160,"file_read advertises supported images within 160 bytes")

@@ -3,6 +3,23 @@ import "agent_store" as store
 import "json"
 import "fs"
 
+fn cancellation_output(request : json::Json,call_id : String) -> Result[json::Json,String] {
+  let mut result = json::Json::Null
+  for item in c::items(request,"input") {
+    if c::text(item,"type")!="function_call_output" || c::text(item,"call_id")!=call_id { continue }
+    if !result.is_null() { return Err("duplicate output for "+call_id) }
+    let raw = c::text(item,"output")
+    match c::decode(raw) {
+      Ok(value) => {
+        if value.is_null() { return Err("null output for "+call_id) }
+        result=value
+      }
+      Err(e) => return Err("invalid output for "+call_id+": "+e+" "+raw)
+    }
+  }
+  Ok(result)
+}
+
 fn cancellation_case(w : World,f : Fixture) -> Result[Unit,String] {
   rpc_send(w,f,1L,"open",config(f,"openai_responses"))?
   let status = until(w,f,1L,"")?
@@ -20,8 +37,14 @@ fn cancellation_case(w : World,f : Fixture) -> Result[Unit,String] {
   if !c::encode(body).contains("Still running") { return Err("missing pending placeholder") }
   respond(w,second,"text/event-stream",invoke("tool.cancel",c::obj([("invocation_id",c::str(id))]),60L))
   let (final,_,request) = take_request(w,f)?
-  if !c::encode(request).contains("Cancelled") { return Err("target cancellation did not settle") }
   respond(w,final,"text/event-stream",transcript("openai_responses"))
+  // The pending shell call keeps its placeholder. Its terminal result arrives as a late notice.
+  let cancel = cancellation_output(request,"call_tool.cancel")?
+  let shell = cancellation_output(request,"late-"+id)?
+  if c::text(cancel,"target")!=id || c::text(cancel,"outcome")!="Cancelled" ||
+  c::text(shell,"tool")!="shell.run" || c::text(shell,"invocation_id")!=id || c::text(shell,"outcome")!="Cancelled" {
+    return Err("expected Cancelled for "+id+"; tool.cancel="+c::encode(cancel)+"; shell.run="+c::encode(shell))
+  }
   let _ = until(w,f,0L,"turn_ended")?
   let q = store::query(store::disk(w),f.dir,c::text(status,"session_id"))?
   let history = q.after("",100)?

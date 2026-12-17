@@ -446,11 +446,19 @@ test "shell_path_and_bash_in_plain_and_pty_runs" (w : World) {
 fn login_case(w : World,dir : String) -> Result[Unit,String] {
   let home = dir+"/home"
   fs::create_dir_all(w,home)?
-  fs::write_file(w,home+"/.profile",("MAR_PROFILE_FLAG=from-profile; export MAR_PROFILE_FLAG\nOPENAI_API_KEY=leaked-from-profile; export OPENAI_API_KEY\n").to_bytes())?
+  fs::write_file(w,home+"/.profile",("MAR_PROFILE_FLAG=from-profile; export MAR_PROFILE_FLAG\nOPENAI_API_KEY=leaked-from-profile; export OPENAI_API_KEY\ncd /\n").to_bytes())?
   let prot = c::encode(c::obj([("env",c::obj([("HOME",c::str(home))]))]))
-  let cmd = "printf 'flag=%s|%s|%s\\n' \"$MAR_PROFILE_FLAG\" \"${OPENAI_API_KEY-unset}\" \"${_MAR_PARENT_PATH-none}\""
+  let cmd = "printf 'flag=%s|%s|%s|%s\\n' \"$MAR_PROFILE_FLAG\" \"${OPENAI_API_KEY-unset}\" \"${_MAR_PARENT_PATH-none}\" \"$(pwd -P)\""
   let result = session(w,cmd,dir,dir+"/login.log",prot,fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] { Ok(()) })?
-  check(c::count(result,"exit_code")==0L && c::text(result,"tail")=="flag=from-profile|unset|none\r\n","pty login profile "+c::encode(result))
+  let want = "flag=from-profile|unset|none|"+fs::canonicalize(w,dir)?+"\r\n"
+  check(c::count(result,"exit_code")==0L && c::text(result,"tail")==want,"pty login profile "+c::encode(result))?
+  let locked = dir+"/locked"
+  fs::create_dir_all(w,locked)?
+  fs::write_file(w,locked+"/.profile",("readonly DEMO_FLAG=from-profile\n").to_bytes())?
+  let strict = c::encode(c::obj([("env",c::obj([("HOME",c::str(locked))])),("env_unset",c::arr([c::str("DEMO_FLAG")]))]))
+  let refused = session(w,"echo SENTINEL",dir,dir+"/locked.log",strict,fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] { Ok(()) })?
+  let tail = c::text(refused,"tail")
+  check(c::count(refused,"exit_code")!=0L && !tail.contains("SENTINEL") && tail.contains("DEMO_FLAG"),"pty readonly protected name stops the run "+c::encode(refused))
 }
 
 test "pty_run_loads_login_profile" (w : World) {

@@ -22,37 +22,45 @@ pub fn shell_path(w : World) -> String {
 /// The private variable that carries the parent `PATH` past the login profile.
 let PARENT_PATH_VAR : String = "_MAR_PARENT_PATH"
 
-/// The argv of a `shell.run` (plain or `pty:true`). Windows runs
+/// The argv of a `shell.run` (plain or `pty:true`) in `cwd`. Windows runs
 /// `cmd.exe /d /s /c`. Unix runs a login shell (`-lc`) so toolchains the
 /// profile activates (conda, Homebrew, cargo, nvm) come first on `PATH`; the
 /// prologue from `login_prologue` then runs before `cmd`. Sets
 /// `_MAR_PARENT_PATH` in `opts` to the `PATH` the child would have had.
-fn shell_argv(w : World,cmd : String,opts : proc::SpawnOptions,private_env : Bool,merge_err : Bool) -> Array[String] {
+fn shell_argv(w : World,cmd : String,cwd : String,opts : proc::SpawnOptions,private_env : Bool,merge_err : Bool) -> Array[String] {
   if fs::is_windows() { return ["cmd.exe","/d","/s","/c",cmd] }
   let inherited = if opts.clear_env || c::includes(opts.env_unset,"PATH") { "" } else { env_get(w,"PATH").unwrap_or("") }
   opts.env_set.set(PARENT_PATH_VAR,opts.env_set.get("PATH").unwrap_or(inherited))
-  [shell_path(w),"-lc",login_prologue(if private_env { opts.env_unset } else { [] },merge_err)+cmd]
+  [shell_path(w),"-lc",login_prologue(cwd,if private_env { opts.env_unset } else { [] },merge_err)+cmd]
 }
 
-/// A POSIX `sh` line run after the login profile and before the command:
-/// appends each non-empty `_MAR_PARENT_PATH` directory missing from `PATH`
-/// (a profile or macOS `path_helper` may have reset it), unsets that
-/// variable and its loop variables, unsets the `unset` names again
-/// (credentials a profile may have exported; only valid shell names), then optionally
-/// `exec 2>&1`. Every step leaves `$?` at 0.
-pub fn login_prologue(unset : Array[String],merge_err : Bool) -> String {
+/// A POSIX `sh` line run after the login profile and before the command.
+/// With `merge_err` it first runs `exec 2>&1`, so its own errors reach the
+/// log. It appends each non-empty `_MAR_PARENT_PATH` directory missing from
+/// `PATH` (a profile or macOS `path_helper` may have reset it), then unsets
+/// that variable and its loop variables. It returns to `cwd` (a profile may
+/// `cd`) and unsets the valid shell names in `unset` again (credentials a
+/// profile may have exported). If either step fails, the shell exits
+/// non-zero and the command never runs. Otherwise `$?` is 0.
+pub fn login_prologue(cwd : String,unset : Array[String],merge_err : Bool) -> String {
   let out = StringBuilder::new()
+  if merge_err { out.write_string("exec 2>&1; ") }
   out.write_string("_mar_p=${"+PARENT_PATH_VAR+"-}; while [ -n \"$_mar_p\" ]; do _mar_d=${_mar_p%%:*}; ")
   out.write_string("case $_mar_p in *:*) _mar_p=${_mar_p#*:} ;; *) _mar_p= ;; esac; ")
-  out.write_string("case :$PATH: in *:\"$_mar_d\":*) ;; *) [ -z \"$_mar_d\" ] || PATH=${PATH:+$PATH:}$_mar_d ;; esac; done; ")
+  out.write_string("case :${PATH-}: in *:\"$_mar_d\":*) ;; *) [ -z \"$_mar_d\" ] || PATH=${PATH:+$PATH:}$_mar_d ;; esac; done; ")
   out.write_string("unset "+PARENT_PATH_VAR+" _mar_p _mar_d; export PATH")
+  if cwd!="" { out.write_string("; cd -- "+sh_quote(cwd)+" || exit 1") }
   let names : Array[String] = []
   for key in unset { if shell_name(key) && !c::includes(names,key) { names.push(key) } }
-  if names.length()>0 { out.write_string("; unset "+names.join(" ")+" 2>/dev/null || true") }
-  if merge_err { out.write_string("; exec 2>&1") }
+  if names.length()>0 {
+    out.write_string("; unset "+names.join(" ")+" || { printf '%s\\n' \"mar: failed to unset protected environment variable\" >&2; exit 1; }")
+  }
   out.write_string("\n")
   out.to_string()
 }
+
+/// `s` as one POSIX single-quoted word.
+fn sh_quote(s : String) -> String { "'"+s.replace("'","'\\''")+"'" }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`: a name `unset` takes literally.
 fn shell_name(key : String) -> Bool {
@@ -113,7 +121,7 @@ pub fn processes(w : World,private_env : Bool = false,secrets : Array[String] = 
     let opts = proc::SpawnOptions::{..base,cwd:cwd,new_process_group:true,kill_group_on_reap:true,
       stdout:if private_env { proc::Stdio::Pipe } else { proc::Stdio::Append(log) },
       stderr:if !private_env { proc::Stdio::Append(log) } else if merge_err { proc::Stdio::Pipe } else { proc::Stdio::Null },stdin:proc::Stdio::Null}
-    let argv = shell_argv(w,cmd,opts,private_env,private_env)
+    let argv = shell_argv(w,cmd,cwd,opts,private_env,private_env)
     let child = proc::start(w,argv,opts)?
     if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid child identity") }
     let result = if private_env { capture(w,child,log,secrets,timeout,stop,merge_err) } else { wait_process(w,child,timeout,stop) }

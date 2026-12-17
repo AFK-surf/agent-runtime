@@ -241,11 +241,15 @@ test "native_core_tools_hybrid_projection" {
       let params = c::field(def,"parameters")
       require(c::text(params,"type")=="object" && params.get_bool("additionalProperties")==Some(false),"strict schema")
       let props = c::field(params,"properties")
-      let mut described = 0
-      for key in c::keys(props) { if c::text(c::field(props,key),"description")!="" { described+=1 } }
-      let expected = if c::text(def,"name")=="file_read" { 5 } else { described }
-      require(c::encode(params).split("description").length()==described+1 && described==expected,"field descriptions only where expected")
-      if c::text(def,"name")!="file_read" && c::text(def,"name")!="shell_run" { require(described==0,"no field descriptions "+c::text(def,"name")) }
+      let described : Array[String] = []
+      for key in c::keys(props) { if c::text(c::field(props,key),"description")!="" { described.push(key) } }
+      let expected = match c::text(def,"name") {
+        "shell_run" => "wait,pty"
+        "file_read" => "path,start_line,line_count,offset,limit"
+        _ => ""
+      }
+      require(described.join(",")==expected && c::encode(params).split("description").length()==described.length()+1,
+        "field descriptions exactly where allowed for "+c::text(def,"name")+": "+described.join(","))
     }
   }
   let read = tool_definitions([local_catalog()])[1]
@@ -439,6 +443,7 @@ test "wire_tool_result_projects_text_results" {
     (byte_page(4096L,false),"[bytes up to 4096 of 17500, more bytes follow; raw bytes — use start_line/line_count for text lines]\nx"),
     (byte_page(4097L,false),"[bytes up to 4097 of 17500, more bytes follow]\nx"),
     (byte_page(1200L,true),"[bytes up to 1200 of 17500, eof]\nx"),
+    (c::put(byte_page(1200L,false),"data",c::put(c::field(byte_page(1200L,false),"data"),"size",c::num(17000000L))),"[bytes up to 1200 of 17000000, more bytes follow]\nx"),
     (shell,"[exit_code=2 outcome=Succeeded log=/w/live.log]\nerror: \"x\"\nfailed\n"),
     (cut,"[exit_code=2 outcome=Succeeded truncated=true total_bytes=90000 log=/w/live.log]\nerror: \"x\"\nfailed\n"),
     (typed,"[pty invocation_id=t1 written_bytes=4 eof=false running=true elapsed=3s output_bytes=12 idle=0s log=/w/live-t1.log]\n> yes\r\nok \"1\"\r\n")

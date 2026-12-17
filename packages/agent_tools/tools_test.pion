@@ -860,38 +860,46 @@ test "private_shell_log_write_errors_are_not_swallowed" (w : World) {
 }
 
 test "login_prologue_unsets_only_shell_names" {
-  let line = login_prologue(["OPENAI_API_KEY","_X1","bad name","1ABC","A;rm -rf x","$(x)","OPENAI_API_KEY",""],true)
-  require(line.ends_with("; unset OPENAI_API_KEY _X1 2>/dev/null || true; exec 2>&1\n"),"valid names once, then merge: "+line)
-  require(!line.contains("rm -rf") && !line.contains("$(x)") && !line.contains("1ABC"),"invalid names dropped")
-  let plain = login_prologue([],false)
-  require(plain.contains("unset _MAR_PARENT_PATH _mar_p _mar_d; export PATH\n") && !plain.contains("exec") && plain.split("\n").length()==2,
-    "one line without unset or merge: "+plain)
+  let line = login_prologue("/w/it's dir",["OPENAI_API_KEY","_X1","bad name","1ABC","A;rm -rf x","$(x)","OPENAI_API_KEY",""],true)
+  require(line.starts_with("exec 2>&1; _mar_p="),"merge first so prologue errors reach the log: "+line)
+  require(line.contains("; cd -- '/w/it'\\''s dir' || exit 1; unset OPENAI_API_KEY _X1 || { printf"),"quoted cwd, then valid names once: "+line)
+  require(line.ends_with("exit 1; }\n") && !line.contains("rm -rf") && !line.contains("$(x)") && !line.contains("1ABC"),"invalid names dropped")
+  let plain = login_prologue("",[],false)
+  require(plain.ends_with("unset _MAR_PARENT_PATH _mar_p _mar_d; export PATH\n") && !plain.contains("exec") && !plain.contains("cd --") &&
+    plain.split("\n").length()==2,"one line without cd, unset or merge: "+plain)
 }
 
-/// A temporary `HOME` whose `.profile` resets `PATH` the way `/etc/profile`
-/// or `path_helper` can, puts its own toolchain first and exports a flag
-/// and two credentials.
-fn profile_home(w : World,dir : String) -> String {
-  let home = dir+"/home"
+/// A temporary `HOME` under `dir/<name>` whose `.profile` runs `extra` after
+/// resetting `PATH` the way `/etc/profile` or `path_helper` can, putting its
+/// own toolchain first, exporting a flag and two credentials and leaving
+/// the working directory.
+fn profile_home(w : World,dir : String,name : String,extra : String) -> String {
+  let home = dir+"/"+name
   require(fs::create_dir_all(w,home).is_ok(),"home directory")
   let profile = "PATH=\""+home+"/profile-bin:/usr/bin:/bin\"; export PATH\nMAR_PROFILE_FLAG=from-profile; export MAR_PROFILE_FLAG\n"+
-  "OPENAI_API_KEY=leaked-from-profile; export OPENAI_API_KEY\nCUSTOM_TOKEN=leaked-custom; export CUSTOM_TOKEN\n"
+  "OPENAI_API_KEY=leaked-from-profile; export OPENAI_API_KEY\nCUSTOM_TOKEN=leaked-custom; export CUSTOM_TOKEN\ncd /\n"+extra
   require(fs::write_file(w,home+"/.profile",profile.to_bytes()).is_ok(),"profile")
   home
+}
+
+/// A private `shell.run` of `cmd` in `cwd` with `home` as `HOME`.
+fn login_run(w : World,dir : String,home : String,cwd : String,unset : Array[String],cmd : String) -> json::Json {
+  let names : Array[json::Json] = []
+  for key in unset { names.push(c::str(key)) }
+  let prot = c::obj([("env",c::obj([("HOME",c::str(home)),("PATH",c::str(dir+"/parent-bin:/usr/bin:"+dir+"/parent-bin2::/bin"))])),("env_unset",c::arr(names))])
+  processes(w,true,[],prot).run(cmd,cwd,home+".log",10000L,m::cancellation()).unwrap_or(c::obj())
 }
 
 test "shell_run_loads_login_profile_and_keeps_parent_path" (w : World) {
   if fs::is_windows() { return }
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-login-*").unwrap_or("")
   require(dir!="","temp directory")
-  let home = profile_home(w,dir)
-  let parent = dir+"/parent-bin:/usr/bin:"+dir+"/parent-bin2::/bin"
-  let prot = c::obj([("env",c::obj([("HOME",c::str(home)),("PATH",c::str(parent))])),("env_unset",c::arr([c::str("CUSTOM_TOKEN"),c::str("bad name")]))])
-  let cmd = "printf '%s|%s|%s|%s|%s|%s' \"$?\" \"$MAR_PROFILE_FLAG\" \"$PATH\" \"${_MAR_PARENT_PATH-none}\" \"${OPENAI_API_KEY-unset}\" \"${CUSTOM_TOKEN-unset}\"; "+
+  let home = profile_home(w,dir,"home","")
+  let cmd = "printf '%s|%s|%s|%s|%s|%s|%s' \"$?\" \"$MAR_PROFILE_FLAG\" \"$PATH\" \"${_MAR_PARENT_PATH-none}\" \"${OPENAI_API_KEY-unset}\" \"${CUSTOM_TOKEN-unset}\" \"$(pwd -P)\"; "+
   "if env | grep -q '^_MAR_'; then printf '|leak'; fi; echo '|err' >&2"
-  let got = processes(w,true,[],prot).run(cmd,dir,dir+"/login.log",10000L,m::cancellation()).unwrap_or(c::obj())
+  let got = login_run(w,dir,home,dir,["CUSTOM_TOKEN","bad name"],cmd)
   let fields = c::text(got,"tail").split("|")
-  require(c::count(got,"exit_code")==0L && fields.length()==7,"login run: "+c::encode(got))
+  require(c::count(got,"exit_code")==0L && fields.length()==8,"login run: "+c::encode(got))
   // A host's own profile scripts may add more directories around ours.
   let path = ":"+fields[2]+":"
   let tool = path.index_of(":"+home+"/profile-bin:")
@@ -899,6 +907,28 @@ test "shell_run_loads_login_profile_and_keeps_parent_path" (w : World) {
   require(fields[0]=="0" && fields[1]=="from-profile" && tool>=0 && kept>tool &&
     path.ends_with(":"+dir+"/parent-bin:"+dir+"/parent-bin2:") && path.split(":"+dir+"/parent-bin:").length()==2 && !path.contains("::"),
     "profile PATH first, missing parent directories appended once: "+fields[2])
-  require(fields[3]=="none" && fields[4]=="unset" && fields[5]=="unset" && fields[6]=="err\n","no helper or credentials leak: "+c::encode(got))
+  require(fields[3]=="none" && fields[4]=="unset" && fields[5]=="unset" && fields[7]=="err\n","no helper or credentials leak: "+c::encode(got))
+  require(fields[6]==fs::canonicalize(w,dir).unwrap_or("?"),"back in the workspace after the profile's cd: "+fields[6])
+  let _ = fs::remove_all(w,dir)
+}
+
+test "shell_run_login_returns_to_cwd_or_stops" (w : World) {
+  if fs::is_windows() { return }
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-login-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let sub = dir+"/-sub dir $x 'q'"
+  require(fs::create_dir_all(w,sub).is_ok(),"sub directory")
+  let home = profile_home(w,dir,"home","")
+  let got = login_run(w,dir,home,sub,[],"pwd -P")
+  require(c::count(got,"exit_code")==0L && c::text(got,"tail")==fs::canonicalize(w,sub).unwrap_or("?")+"\n","explicit cwd restored: "+c::encode(got))
+  let gone = dir+"/gone"
+  require(fs::create_dir_all(w,gone).is_ok(),"gone directory")
+  let remover = profile_home(w,dir,"remover","rm -rf '"+gone+"'\n")
+  let failed = login_run(w,dir,remover,gone,[],"echo SENTINEL")
+  require(c::count(failed,"exit_code")!=0L && !c::text(failed,"tail").contains("SENTINEL"),"a cwd the profile removed stops the run: "+c::encode(failed))
+  let locked = profile_home(w,dir,"locked","readonly DEMO_FLAG=from-profile\n")
+  let refused = login_run(w,dir,locked,dir,["DEMO_FLAG"],"echo SENTINEL")
+  let tail = c::text(refused,"tail")
+  require(c::count(refused,"exit_code")!=0L && !tail.contains("SENTINEL") && tail.contains("DEMO_FLAG"),"a protected name the profile made readonly stops the run: "+c::encode(refused))
   let _ = fs::remove_all(w,dir)
 }

@@ -1,0 +1,110 @@
+import "agent_core" as c
+import "json"
+import "agent_model" as m
+import "fs"
+
+/// Each entry as `path:line` (hit), `path-line` (context), `path=count` or
+/// `path`, in result order.
+fn grep_rows(io : m::FileSystem,dir : String,args : json::Json) -> String {
+  match file_tool(io,dir,"file.grep",args) {
+    Ok(v) => {
+      let out : Array[String] = []
+      for e in c::items(v,"entries") {
+        let path = c::text(e,"path")
+        if e.get("count").is_some() { out.push(path+"="+c::count(e,"count").to_string()) }
+        else if e.get("line").is_none() { out.push(path) }
+        else if e.get_bool("context")==Some(true) { out.push(path+"-"+c::count(e,"line").to_string()) }
+        else { out.push(path+":"+c::count(e,"line").to_string()) }
+      }
+      out.join(",")
+    }
+    Err(e) => "error:"+e
+  }
+}
+
+fn grep_fixture(w : World) -> (m::FileSystem,String) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-grep-ctx-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  require(fs::create_dir_all(w,dir+"/sub").is_ok(),"subdirectory")
+  // Hits on lines 3, 5, 6 and 12.
+  require(io.write(dir+"/sub/a.txt","l1\nl2\nhit3\nl4\nhit5\nhit6\nl7\nl8\nl9\nl10\nl11\nhit12\nl13\n".to_bytes(),true).is_ok(),"a.txt")
+  (io,dir)
+}
+
+test "file_grep_context_lines_single_file_dedups_overlap" (w : World) {
+  let (io,dir) = grep_fixture(w)
+  let base = c::obj([("pattern",c::str("^hit")),("path",c::str("sub/a.txt"))])
+  require(grep_rows(io,dir,base)=="sub/a.txt:3,sub/a.txt:5,sub/a.txt:6,sub/a.txt:12","no context by default: "+grep_rows(io,dir,base))
+  let one = grep_rows(io,dir,c::put(base,"context_lines",c::num(1L)))
+  require(one=="sub/a.txt-2,sub/a.txt:3,sub/a.txt-4,sub/a.txt:5,sub/a.txt:6,sub/a.txt-7,sub/a.txt-11,sub/a.txt:12,sub/a.txt-13",
+    "overlapping context printed once, hits never repeated as context: "+one)
+  let two = grep_rows(io,dir,c::put(base,"context_lines",c::num(2L)))
+  require(two=="sub/a.txt-1,sub/a.txt-2,sub/a.txt:3,sub/a.txt-4,sub/a.txt:5,sub/a.txt:6,sub/a.txt-7,sub/a.txt-8,sub/a.txt-10,sub/a.txt-11,sub/a.txt:12,sub/a.txt-13",
+    "context clipped at file start and end: "+two)
+  // Hit entries keep their exact old shape; context entries add context:true.
+  let raw = file_tool(io,dir,"file.grep",c::put(base,"context_lines",c::num(1L))).unwrap_or(c::obj())
+  let entries = c::items(raw,"entries")
+  require(entries[0].eq(c::obj([("path",c::str("sub/a.txt")),("line",c::num(2L)),("text",c::str("l2")),("context",c::flag(true))])),"context entry shape")
+  require(entries[1].eq(c::obj([("path",c::str("sub/a.txt")),("line",c::num(3L)),("text",c::str("hit3"))])),"hit entry shape unchanged")
+  require(!c::enabled(raw,"truncated") && raw.get("total_matches").is_none(),"untruncated matches result")
+  // limit counts hit lines only; the last hit keeps its trailing context,
+  // which stops at the next hit.
+  let limited = file_tool(io,dir,"file.grep",c::put(c::put(base,"context_lines",c::num(1L)),"limit",c::num(2L))).unwrap_or(c::obj())
+  require(c::items(limited,"entries").length()==4 && c::enabled(limited,"truncated"),"limit counts hits")
+  require(grep_rows(io,dir,c::put(c::put(base,"context_lines",c::num(1L)),"limit",c::num(2L)))=="sub/a.txt-2,sub/a.txt:3,sub/a.txt-4,sub/a.txt:5",
+    "trailing context stops at the next hit")
+  require(grep_rows(io,dir,c::put(c::put(base,"context_lines",c::num(3L)),"limit",c::num(1L)))=="sub/a.txt-1,sub/a.txt-2,sub/a.txt:3,sub/a.txt-4",
+    "trailing context after the limit stops before an unreported hit")
+  // context_lines above 20 is clamped.
+  let wide = grep_rows(io,dir,c::put(base,"context_lines",c::num(1000L)))
+  require(wide.split(",").length()==13 && wide.contains("sub/a.txt-1,") && wide.contains("sub/a.txt:12"),"clamped context covers the file once: "+wide)
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_grep_context_offset_and_modes_in_directories" (w : World) {
+  let (io,dir) = grep_fixture(w)
+  let base = c::obj([("pattern",c::str("^hit")),("path",c::str("sub"))])
+  require(grep_rows(io,dir,c::put(base,"context_lines",c::num(1L)))=="a.txt-2,a.txt:3,a.txt-4,a.txt:5,a.txt:6,a.txt-7,a.txt-11,a.txt:12,a.txt-13",
+    "directory walk supports context")
+  // offset skips hit lines in matches mode.
+  require(grep_rows(io,dir,c::put(c::put(base,"offset",c::num(1L)),"limit",c::num(2L)))=="a.txt:5,a.txt:6","offset pages hit lines")
+  require(grep_rows(io,dir,c::put(base,"offset",c::num(3L)))=="a.txt:12","offset to the last hit")
+  require(grep_rows(io,dir,c::put(base,"offset",c::num(9L)))=="","offset past every hit")
+  require(grep_rows(io,dir,c::put(c::put(base,"offset",c::num(3L)),"context_lines",c::num(1L)))=="a.txt-11,a.txt:12,a.txt-13","offset with context")
+  // files_with_matches and the files_only alias.
+  require(io.write(dir+"/sub/b.txt","none\nhit\n".to_bytes(),true).is_ok(),"b.txt")
+  let files = grep_rows(io,dir,c::put(base,"mode",c::str("files_with_matches"))).split(",")
+  files.sort()
+  require(files.join(",")=="a.txt,b.txt","files_with_matches")
+  let alias = grep_rows(io,dir,c::put(base,"files_only",c::flag(true))).split(",")
+  alias.sort()
+  require(alias.join(",")=="a.txt,b.txt","files_only stays files_with_matches")
+  require(grep_rows(io,dir,c::put(c::put(base,"files_only",c::flag(true)),"mode",c::str("files_with_matches"))).split(",").length()==2,"files_only with the same mode")
+  require(grep_rows(io,dir,c::put(c::put(base,"mode",c::str("files_with_matches")),"offset",c::num(1L))).split(",").length()==1,"offset skips files")
+  // count mode: one {path,count} per file plus total_matches.
+  let counted = file_tool(io,dir,"file.grep",c::put(base,"mode",c::str("count"))).unwrap_or(c::obj())
+  let counts = grep_rows(io,dir,c::put(base,"mode",c::str("count"))).split(",")
+  counts.sort()
+  require(counts.join(",")=="a.txt=4,b.txt=1","count per file: "+counts.join(","))
+  require(c::count(counted,"total_matches")==5L && !c::enabled(counted,"truncated"),"total_matches")
+  let first = file_tool(io,dir,"file.grep",c::put(c::put(c::put(base,"mode",c::str("count")),"offset",c::num(1L)),"limit",c::num(1L))).unwrap_or(c::obj())
+  require(c::items(first,"entries").length()==1 && c::count(first,"total_matches")==5L,"count offset skips files but still totals them")
+  let single = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("^hit")),("path",c::str("sub/a.txt")),("mode",c::str("count"))])).unwrap_or(c::obj())
+  require(c::field(single,"entries").eq(c::arr([c::obj([("path",c::str("sub/a.txt")),("count",c::num(4L))])])) && c::count(single,"total_matches")==4L,"single file count")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_grep_rejects_invalid_mode_offset_context" (w : World) {
+  let (io,dir) = grep_fixture(w)
+  let base = c::obj([("pattern",c::str("^hit")),("path",c::str("sub"))])
+  require(grep_rows(io,dir,c::put(base,"mode",c::str("lines")))=="error:invalid mode: expected matches, files_with_matches or count","invalid mode")
+  require(grep_rows(io,dir,c::put(base,"mode",c::num(1L))).starts_with("error:invalid mode"),"non-string mode")
+  require(grep_rows(io,dir,c::put(base,"offset",c::num(-1L)))=="error:invalid offset: must be an integer >= 0","negative offset")
+  require(grep_rows(io,dir,c::put(base,"context_lines",c::num(-2L)))=="error:invalid context_lines: must be an integer >= 0","negative context_lines")
+  require(grep_rows(io,dir,c::put(c::put(base,"files_only",c::flag(true)),"mode",c::str("count")))=="error:files_only: true conflicts with mode \"count\"","files_only with count")
+  require(grep_rows(io,dir,c::put(c::put(base,"files_only",c::flag(true)),"mode",c::str("matches"))).starts_with("error:files_only"),"files_only with matches")
+  require(grep_rows(io,dir,c::put(c::put(base,"mode",json::Json::Null),"offset",json::Json::Null))=="a.txt:3,a.txt:5,a.txt:6,a.txt:12","null options are defaults")
+  require(grep_rows(io,dir,c::put(c::put(base,"files_only",c::flag(false)),"mode",c::str("count")))=="a.txt=4","files_only false allows any mode")
+  let _ = fs::remove_all(w,dir)
+}

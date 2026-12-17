@@ -68,6 +68,9 @@ fn builtin_schema(tool : String) -> Option[Array[FieldSpec]] {
       FieldSpec::{ name: "include", kind: FieldKind::Str, required: false },
       FieldSpec::{ name: "case_insensitive", kind: FieldKind::Bool, required: false },
       FieldSpec::{ name: "files_only", kind: FieldKind::Bool, required: false },
+      FieldSpec::{ name: "context_lines", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "offset", kind: FieldKind::Int, required: false },
+      FieldSpec::{ name: "mode", kind: FieldKind::Str, required: false },
     ])
     "shell.run" => Some([
       FieldSpec::{ name: "command", kind: FieldKind::Str, required: true },

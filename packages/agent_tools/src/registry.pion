@@ -58,7 +58,7 @@ pub fn registry(policy : json::Json) -> ToolRegistry {
     ("file.edit","Replace a unique literal or all occurrences; edits[] applies several atomically","{path:string,old?:string,new?:string,all?:boolean,edits?:{old:string,new:string,all?:boolean}[]}"),
     ("file.list","List directory entries","{path?:string,limit?:number}"),
     ("file.glob","Find files respecting gitignore","{pattern:string,path?:string,limit?:number}"),
-    ("file.grep","Search with a regular expression","{pattern:string,path?:string,limit?:number,include?:string,case_insensitive?:boolean,files_only?:boolean}"),
+    ("file.grep","Search with a regular expression","{pattern:string,path?:string,limit?:number,offset?:number,context_lines?:number,mode?:\"matches\"|\"files_with_matches\"|\"count\",include?:string,case_insensitive?:boolean,files_only?:boolean}"),
     ("shell.run","Run a shell command in its own process group; pty for interactive input","{command:string,cwd?:string,timeout_ms?:number,wait?:number,pty?:boolean,cols?:number,rows?:number}"),
     ("shell.input","Type into a running pty shell.run and return its new output","{invocation_id:string,data?:string,eof?:boolean,settle_ms?:number}"),
     ("tool.help","Look up the current tool contract","{tool:string}"),

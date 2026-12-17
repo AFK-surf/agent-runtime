@@ -175,16 +175,133 @@ fn read_grep_chunk(io : m::FileSystem,path : String) -> Result[(Option[String],B
 
 fn join_path(dir : String,child : String) -> String { if dir=="/" { "/"+child } else { dir+"/"+child } }
 
-/// Appends matching lines of one UTF-8 file under `shown`; `files_only` keeps
-/// one `{path}` entry per matching file and stops scanning that file.
-fn grep_lines(text : String,shown : String,re : regex::Regex,limit : Int,files_only : Bool,result : Array[json::Json]) -> Unit {
-  for i,line in text.split("\n") {
-    if result.length()>=limit { break }
-    if re.is_match(line) {
-      if files_only { result.push(c::obj([("path",c::str(shown))])); break }
-      result.push(c::obj([("path",c::str(shown)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(line,512)))]))
+/// The most context lines `file.grep` shows on each side of a match.
+let GREP_CONTEXT_MAX : Int64 = 20L
+
+/// One `file.grep` call: its options and the running totals shared by every
+/// scanned file. `taken` counts collected hit lines (`matches`) or files
+/// (`files_with_matches`, `count`); `skip` is what `offset` still skips;
+/// `total` sums every scanned match in `count` mode.
+struct GrepScan {
+  re : regex::Regex
+  mode : String
+  context : Int
+  limit : Int
+  mut skip : Int
+  mut taken : Int
+  mut total : Int64
+  result : Array[json::Json]
+}
+
+/// An optional integer argument that must be `>= 0`: 0 when absent or null.
+fn grep_count_arg(args : json::Json,key : String) -> Result[Int64,String] {
+  match args.get(key) {
+    None => Ok(0L)
+    Some(v) => {
+      if v.is_null() { return Ok(0L) }
+      match v.as_i64() {
+        Some(n) => if n>=0L { Ok(n) } else { Err("invalid "+key+": must be an integer >= 0") }
+        None => Err("invalid "+key+": must be an integer >= 0")
+      }
     }
   }
+}
+
+/// The `file.grep` mode: explicit `mode`, else `files_with_matches` for
+/// `files_only: true`, else `matches`. `files_only: true` with another
+/// explicit mode is an error.
+fn grep_mode(args : json::Json) -> Result[String,String] {
+  let files_only = c::enabled(args,"files_only")
+  let mode = match args.get("mode") {
+    None => ""
+    Some(v) => if v.is_null() { "" } else {
+      match v.as_str() {
+        Some(s) => s
+        None => return Err("invalid mode: expected matches, files_with_matches or count")
+      }
+    }
+  }
+  if mode=="" { return Ok(if files_only { "files_with_matches" } else { "matches" }) }
+  if mode!="matches" && mode!="files_with_matches" && mode!="count" { return Err("invalid mode: expected matches, files_with_matches or count") }
+  if files_only && mode!="files_with_matches" { return Err("files_only: true conflicts with mode \""+mode+"\"") }
+  Ok(mode)
+}
+
+fn grep_scan(name : String,re : regex::Regex,limit : Int,args : json::Json) -> Result[GrepScan,String] {
+  if name!="file.grep" { return Ok(GrepScan::{re:re,mode:"matches",context:0,limit:limit,skip:0,taken:0,total:0L,result:[]}) }
+  let mode = grep_mode(args)?
+  let context = grep_count_arg(args,"context_lines")?.min(GREP_CONTEXT_MAX).to_int()
+  let skip = grep_count_arg(args,"offset")?.min(1000000000L).to_int()
+  Ok(GrepScan::{re:re,mode:mode,context:context,limit:limit,skip:skip,taken:0,total:0L,result:[]})
+}
+
+fn grep_entry(shown : String,lines : Array[String],i : Int,context : Bool) -> json::Json {
+  let fields = [("path",c::str(shown)),("line",c::num(i.to_int64()+1L)),("text",c::str(c::prefix(lines[i],512)))]
+  if context { fields.push(("context",c::flag(true))) }
+  c::obj(fields)
+}
+
+/// Appends the results of one UTF-8 file under `shown`. `matches` adds each
+/// hit line plus up to `context` lines around it, every line at most once
+/// (a hit is never repeated as context); `files_with_matches` adds one
+/// `{path}` and stops at the first hit; `count` adds `{path,count}`.
+fn grep_lines(scan : GrepScan,text : String,shown : String) -> Unit {
+  if scan.taken>=scan.limit { return }
+  let lines = text.split("\n")
+  if scan.mode=="files_with_matches" {
+    for line in lines {
+      if scan.re.is_match(line) {
+        if scan.skip>0 { scan.skip-=1 } else { scan.result.push(c::obj([("path",c::str(shown))])); scan.taken+=1 }
+        return
+      }
+    }
+    return
+  }
+  if scan.mode=="count" {
+    let mut n = 0L
+    for line in lines { if scan.re.is_match(line) { n+=1L } }
+    if n==0L { return }
+    scan.total+=n
+    if scan.skip>0 { scan.skip-=1; return }
+    scan.result.push(c::obj([("path",c::str(shown)),("count",c::num(n))]))
+    scan.taken+=1
+    return
+  }
+  // Last line already emitted, and the last line of the trailing context.
+  // The empty piece after a final newline is never shown as context.
+  let mut last = -1
+  let mut until = -1
+  let tail = if text.ends_with("\n") { lines.length()-2 } else { lines.length()-1 }
+  for i in 0..lines.length() {
+    if scan.taken>=scan.limit {
+      // Past the limit only the trailing context of the last hit follows,
+      // ending early at the next hit.
+      if i>until || i>tail || scan.re.is_match(lines[i]) { break }
+      scan.result.push(grep_entry(shown,lines,i,true))
+      last=i
+      continue
+    }
+    if scan.re.is_match(lines[i]) {
+      if scan.skip>0 { scan.skip-=1; continue }
+      let from = if i-scan.context>last+1 { i-scan.context } else { last+1 }
+      for j in from..i { scan.result.push(grep_entry(shown,lines,j,true)) }
+      scan.result.push(grep_entry(shown,lines,i,false))
+      scan.taken+=1
+      last=i
+      until=i+scan.context
+    } else if i<=until && i<=tail {
+      scan.result.push(grep_entry(shown,lines,i,true))
+      last=i
+    }
+  }
+}
+
+/// The `file.grep` / `file.glob` / `file.list` result object.
+fn grep_result(scan : GrepScan,truncated : Bool,skipped_dirs : Int) -> json::Json {
+  let fields = [("entries",c::arr(scan.result)),("truncated",c::flag(truncated))]
+  if scan.mode=="count" { fields.push(("total_matches",c::num(scan.total))) }
+  if skipped_dirs>0 { fields.push(("skipped_dirs",c::num(skipped_dirs.to_int64()))) }
+  c::obj(fields)
 }
 
 fn included(include : Option[glob::Glob],rel : String,cname : String) -> Bool {
@@ -196,20 +313,18 @@ fn included(include : Option[glob::Glob],rel : String,cname : String) -> Bool {
 
 /// `file.grep` on a single file: match its lines when it is UTF-8 text, no
 /// matches for a binary file, and the original listing error otherwise.
-fn grep_file(io : m::FileSystem,root : String,re : regex::Regex,include : Option[glob::Glob],limit : Int,args : json::Json,list_err : String) -> Result[json::Json,String] {
+fn grep_file(io : m::FileSystem,root : String,scan : GrepScan,include : Option[glob::Glob],args : json::Json,list_err : String) -> Result[json::Json,String] {
   let (chunk,clipped) = match read_grep_chunk(io,root) {
     Ok(v) => v
     Err(_) => return Err(list_err)
   }
-  let empty = c::obj([("entries",c::arr([])),("truncated",c::flag(false))])
-  let text = match chunk { Some(t) => t; None => return Ok(empty) }
+  let text = match chunk { Some(t) => t; None => return Ok(grep_result(scan,false,0)) }
   let given = c::text(args,"path").trim()
   let display = if given!="" { given } else { root }
   let parts = (if fs::is_windows() { root.replace("\\","/") } else { root }).split("/")
-  if !included(include,display,parts[parts.length()-1]) { return Ok(empty) }
-  let result : Array[json::Json] = []
-  grep_lines(text,display,re,limit,c::enabled(args,"files_only"),result)
-  Ok(c::obj([("entries",c::arr(result)),("truncated",c::flag(clipped || result.length()>=limit))]))
+  if !included(include,display,parts[parts.length()-1]) { return Ok(grep_result(scan,false,0)) }
+  grep_lines(scan,text,display)
+  Ok(grep_result(scan,clipped || scan.taken>=scan.limit,0))
 }
 
 fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Json) -> Result[json::Json,String] {
@@ -233,14 +348,13 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
       Err(_) => return Err("invalid include glob")
     }
   }
-  let files_only = name=="file.grep" && c::enabled(args,"files_only")
+  let scan = grep_scan(name,re,limit,args)?
   let stack = glob::GitignoreStack::new()
   let dirs = [root]
-  let result : Array[json::Json] = []
   let mut skipped_dirs = 0
   let mut scanned = 0
   let mut clipped = false
-  while dirs.length()>0 && result.length()<limit && scanned<100000 {
+  while dirs.length()>0 && scan.taken<limit && scanned<100000 {
     let dir = dirs.pop().unwrap_or(root)
     if name!="file.list" && io.read(join_path(dir,".gitignore"),0L,1048576) is Ok(bytes) {
       let builder = glob::GitignoreBuilder::new(dir)
@@ -251,14 +365,14 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
       Ok(v) => v
       Err(e) => {
         if dir!=root { skipped_dirs+=1; continue }
-        if name=="file.grep" && scanned==0 { return grep_file(io,root,re,include,limit,args,e) }
+        if name=="file.grep" && scanned==0 { return grep_file(io,root,scan,include,args,e) }
         return Err(e)
       }
     }
     for e in entries {
-      if result.length()>=limit || scanned>=100000 { break }
+      if scan.taken>=limit || scanned>=100000 { break }
       scanned+=1
-      if name=="file.list" { result.push(e); continue }
+      if name=="file.list" { scan.result.push(e); scan.taken+=1; continue }
       let path = join_path(dir,c::text(e,"name"))
       let is_dir = c::text(e,"kind")=="dir"
       if c::text(e,"name")==".git" || stack.is_ignored(path,is_dir) { continue }
@@ -266,16 +380,14 @@ fn enumerate(io : m::FileSystem,raw_root : String,name : String,args : json::Jso
       if c::text(e,"kind")!="file" { continue }
       let rel = if root=="/" { path.slice(1,path.length()) } else { path.slice(root.length()+1,path.length()) }
       if name=="file.glob" {
-        if globber.is_match(rel) { result.push(c::str(rel)) }
+        if globber.is_match(rel) { scan.result.push(c::str(rel)); scan.taken+=1 }
       } else if included(include,rel,c::text(e,"name")) && read_grep_chunk(io,path) is Ok((Some(text),cut)) {
-        grep_lines(text,rel,re,limit,files_only,result)
+        grep_lines(scan,text,rel)
         if cut { clipped=true }
       }
     }
   }
-  let fields = [("entries",c::arr(result)),("truncated",c::flag(clipped || scanned>=100000 || result.length()>=limit))]
-  if skipped_dirs>0 { fields.push(("skipped_dirs",c::num(skipped_dirs.to_int64()))) }
-  Ok(c::obj(fields))
+  Ok(grep_result(scan,clipped || scanned>=100000 || scan.taken>=limit,skipped_dirs))
 }
 
 pub fn file_tool(io : m::FileSystem,root : String,name : String,args : json::Json) -> Result[json::Json,String] {

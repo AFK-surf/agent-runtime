@@ -216,6 +216,11 @@ test "tool_repair_file_edit_batches" {
     }
     _ => panic("expected Repaired for encoded edits")
   }
+  match repair_builtin_tool_args("file.grep", obj([("pattern", str("x")), ("context_lines", str("3")), ("offset", str("10")), ("mode", str("count"))])) {
+    Repaired(fixed, kinds) => cr_require(count(fixed, "context_lines") == 3L && count(fixed, "offset") == 10L && text(fixed, "mode") == "count" && kinds.length() == 1, "grep context_lines/offset text parsed")
+    _ => panic("expected Repaired for file.grep text ints")
+  }
+  cr_require(repair_builtin_tool_args("file.grep", obj([("pattern", str("x")), ("mode", num(1L))])) is Invalid, "non-string grep mode invalid")
   cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", str("not json"))])) is Invalid, "undecodable edits stay invalid")
   cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", str("[1,2]"))])) is Invalid, "non-object edits stay invalid")
   let twin = obj([("old_string", str("a")), ("old_text", str("z")), ("new", str("b"))])

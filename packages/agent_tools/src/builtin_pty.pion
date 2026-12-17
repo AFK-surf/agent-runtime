@@ -187,16 +187,18 @@ fn terminate_pty(w : World,pty : proc::PtyChild,grace_ms : Int) -> Result[proc::
 /// and process group, appending its (redacted when `secrets` is non-empty)
 /// output to `log` and forwarding `link` input until it exits, times out or
 /// is cancelled. Returns `(shell exit code, outcome)`.
-fn run_pty(w : World,cmd : String,cwd : String,log : String,timeout : Int64,args : json::Json,base : proc::SpawnOptions,
+fn run_pty(w : World,cmd : String,cwd : String,log : String,timeout : Int64,args : json::Json,base : proc::SpawnOptions,private_env : Bool,
   secrets : Array[String],link : PtyLink,stop : m::Cancellation) -> Result[(Int,String),String] {
   if cmd=="" || stop.cancelled() { return Err("missing command or cancelled") }
+  let dir = resolve_shell_cwd(w,cwd)?
   let created = fs::create_new(w,log)?
   fs::close(w,created)?
   if base.env_set.get("TERM").is_none() { base.env_set.set("TERM","xterm-256color") }
   // Reaping the leader kills whatever is left of its process group, so a
   // descendant that ignores SIGTERM/SIGHUP cannot outlive the run.
-  let opts = proc::SpawnOptions::{..base,cwd:cwd,kill_group_on_reap:true}
-  let argv = if fs::is_windows() { ["cmd.exe","/d","/s","/c",cmd] } else { [shell_path(w),"-c",cmd] }
+  let opts = proc::SpawnOptions::{..base,cwd:dir,kill_group_on_reap:true}
+  // The terminal already merges stderr, so no `exec 2>&1`.
+  let argv = shell_argv(w,cmd,dir,opts,private_env,false)
   let (cols,rows) = pty_size(args)
   let pty = proc::pty_spawn(w,argv,cols,rows,opts)?
   if proc::pty_pid(pty)<=0 { proc::pty_close(w,pty); return Err("invalid child identity") }

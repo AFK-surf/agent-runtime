@@ -101,7 +101,7 @@ fn native_specs() -> Array[(String,String,String,String)] {
     ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; detach daemons e.g. nohup; prefer file_*).",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}"),
     ("file_read","file.read","Read a file as numbered lines (up to 2000 lines / 48 KiB per page; offset/limit for raw bytes) or an image (PNG/JPEG/GIF/WebP).",
-      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"start_line\":{\"type\":\"integer\",\"minimum\":1},\"line_count\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"path\"],\"additionalProperties\":false}"),
+      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path (relative to workspace or absolute).\"},\"start_line\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"1-based first line to read (default 1; use for text files).\"},\"line_count\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Number of lines to read (up to 2000 lines / 48 KiB).\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Raw byte offset (binary, >16 MiB, or huge single-line files; NOT line number).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Raw byte count (NOT line count; use start_line/line_count for text).\"}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_edit","file.edit","Replace literal text in a file (single old/new or multi-hunk edits[]; omit line-number prefixes).",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},\"all\":{\"type\":\"boolean\"}},\"required\":[\"old\",\"new\"],\"additionalProperties\":false}}},\"required\":[\"path\"],\"additionalProperties\":false}"),
     ("file_write","file.write","Write a file.",
@@ -114,6 +114,12 @@ fn native_specs() -> Array[(String,String,String,String)] {
       "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"include\":{\"type\":\"string\"},\"case_insensitive\":{\"type\":\"boolean\"},\"files_only\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"],\"additionalProperties\":false}")
   ]
 }
+
+/// The largest unfinished `file.read` byte page whose header also points at
+/// `start_line`/`line_count`.
+let SMALL_BYTE_PAGE : Int64 = 4096L
+/// The largest file `file.read` reads by line (16 MiB).
+let LINE_READ_MAX : Int64 = 16777216L
 
 /// The provider-facing text of a tool result. Successful `file.read` text
 /// pages, `shell.run` results and well-formed `file.list` / `file.glob` /
@@ -153,7 +159,12 @@ pub fn wire_tool_result(entry : json::Json) -> String {
       c::count(data,"total_lines").to_string()+", "+size+" bytes"+(if eof { ", eof" } else { ", more lines follow" })+"]\n"+body
     }
     if data.get("next_offset").is_some() {
-      return "[bytes up to "+c::count(data,"next_offset").to_string()+" of "+size+(if eof { ", eof" } else { ", more bytes follow" })+"]\n"+body
+      let next = c::count(data,"next_offset")
+      // A short byte page that stops mid-file is usually a line count sent
+      // as `limit`: point the model back at the line fields.
+      // Files over 16 MiB cannot be read by line, so they get no hint.
+      let hint = if !eof && next<=SMALL_BYTE_PAGE && c::count(data,"size")<=LINE_READ_MAX { "; raw bytes — use start_line/line_count for text lines" } else { "" }
+      return "[bytes up to "+next.to_string()+" of "+size+(if eof { ", eof" } else { ", more bytes follow" })+hint+"]\n"+body
     }
   }
   if tool=="shell.run" && data.get_str("tail") is Some(body) {

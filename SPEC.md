@@ -287,6 +287,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
 4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama）：
    - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，仅在启用工具且明确配置布尔值时发送 `parallel_tool_calls`；
    - `capabilities.use_max_completion_tokens` 启用时使用 `max_completion_tokens`，否则使用 `max_tokens`。`thinking.mode == "effort"` 时将 `thinking.value` 映射到 `reasoning_effort`。
+   - 流式 `delta` 的推理增量按 `reasoning_content` → `reasoning` → `reasoning_text` 取第一个非空字符串（`null`、空串或非字符串视为缺省），同帧只发射一次 `ReasoningDelta`；回传时统一写回 `reasoning_content`。
    - 图片通过紧随完整 tool-result 块的 user 消息传递（传输层适配，领域事件仍为 `ToolResult`）；
    - 带 `runtime_generated = true` 的合成调用在思考模式下按模型显式配置补兼容 reasoning 说明（只存在于 wire 请求，不写入持久记录）。
 

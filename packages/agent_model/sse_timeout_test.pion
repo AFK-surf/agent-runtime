@@ -118,3 +118,40 @@ test "sse_timeout_reasoning_and_tools_activate_idle_limit" {
   let r = stream("openai_responses",emit)
   require(model_step(r,"{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"call\"}}") is StreamStep::Active,"tool")
 }
+
+fn chat_reasoning_seen(frames : Array[String]) -> (String,Int,Stream) {
+  let seen = StringBuilder::new()
+  let mut count = 0
+  let s = stream("openai_chat_completions",fn(e : c::ModelEvent) -> Unit {
+    if e is c::ModelEvent::ReasoningDelta(t) { seen.write_string(t); count=count+1 }
+  })
+  for frame in frames { require(model_step(s,frame) is StreamStep::Active,"reasoning activates idle limit") }
+  (seen.to_string(),count,s)
+}
+
+test "chat_reasoning_alias_fields" {
+  let (a,an,s) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning\":\"think\"}}]}"])
+  require(a=="think" && an==1,"delta.reasoning")
+  let ctx = c::items(completed(s),"provider_context")
+  require(ctx.length()==1 && c::text(ctx[0],"type")=="reasoning_content" && c::text(ctx[0],"text")=="think","stored as reasoning_content")
+  let (b,bn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_text\":\"plan\"}}]}"])
+  require(b=="plan" && bn==1,"delta.reasoning_text")
+  let (d,dn,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":\"x\",\"reasoning\":\"x\",\"reasoning_text\":\"x\"}}]}"])
+  require(d=="x" && dn==1,"one delta per frame")
+  let (e,en,_) = chat_reasoning_seen(["{\"choices\":[{\"delta\":{\"reasoning_content\":null,\"reasoning\":\"a\"}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"b\"}}]}"])
+  require(e=="ab" && en==2,"null or empty reasoning_content falls back")
+}
+
+test "sse_timeout_chat_reasoning_alias_activates_idle_limit" (w : World) {
+  sse_peer(w,"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning\":\"partial\"}}]}\n\n",500,0,"",fn(base : String) -> Unit {
+    let seen = StringBuilder::new()
+    let start = clock_monotonic_us()
+    let result = run_request(w,no_files(),timed_execution("openai_chat_completions",base),c::obj(),cancellation(),fn(e : c::ModelEvent) -> Unit {
+      if e is c::ModelEvent::ReasoningDelta(text) { seen.write_string(text) }
+    })
+    require(seen.to_string()=="partial","reasoning delivered live")
+    require(result is Err(e) && c::text(e,"failure_reason")=="network","idle timeout after reasoning")
+    require(clock_monotonic_us()-start<1500000L,"idle limit, not read limit")
+  })
+}

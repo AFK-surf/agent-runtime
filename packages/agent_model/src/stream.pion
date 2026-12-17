@@ -154,13 +154,26 @@ fn responses_event(s : Stream,e : json::Json) -> Unit {
   }
 }
 
+// Compatible servers name the reasoning delta differently (DeepSeek and Qwen use
+// `reasoning_content`, OpenRouter, vLLM and gpt-oss `reasoning`, some proxies
+// `reasoning_text`). Take only the first non-empty one so a proxy that echoes the
+// same delta under two names is not counted twice.
+fn chat_reasoning(delta : json::Json) -> String {
+  for key in ["reasoning_content","reasoning","reasoning_text"] {
+    let value = c::text(delta,key)
+    if value!="" { return value }
+  }
+  ""
+}
+
 fn chat_event(s : Stream,e : json::Json) -> Unit {
   if !c::field(e,"usage").is_null() { accept(s,c::ModelEvent::UsageSnapshot(c::field(e,"usage"))) }
   for choice in c::items(e,"choices") {
     let delta = c::field(choice,"delta")
     if c::text(delta,"role")=="assistant" { accept(s,c::ModelEvent::MessageStart(c::text(e,"id"))) }
     if c::text(delta,"content")!="" { accept(s,c::ModelEvent::TextDelta(c::text(delta,"content"))) }
-    if c::text(delta,"reasoning_content")!="" { accept(s,c::ModelEvent::ReasoningDelta(c::text(delta,"reasoning_content"))) }
+    let reasoning = chat_reasoning(delta)
+    if reasoning!="" { accept(s,c::ModelEvent::ReasoningDelta(reasoning)) }
     for call in c::items(delta,"tool_calls") {
       let i = c::count(call,"index").to_int()
       let f = c::field(call,"function")

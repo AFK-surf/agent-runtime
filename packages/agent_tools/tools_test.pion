@@ -862,10 +862,10 @@ test "private_shell_log_write_errors_are_not_swallowed" (w : World) {
 test "login_prologue_unsets_only_shell_names" {
   let line = login_prologue("/w/it's dir",["OPENAI_API_KEY","_X1","bad name","1ABC","A;rm -rf x","$(x)","OPENAI_API_KEY",""],true)
   require(line.starts_with("exec 2>&1; _mar_p="),"merge first so prologue errors reach the log: "+line)
-  require(line.contains("; cd -- '/w/it'\\''s dir' || exit 1; unset OPENAI_API_KEY _X1 || { printf"),"quoted cwd, then valid names once: "+line)
+  require(line.contains("; cd -P -- '/w/it'\\''s dir' || exit 1; unset OPENAI_API_KEY _X1 || { printf"),"quoted cwd, then valid names once: "+line)
   require(line.ends_with("exit 1; }\n") && !line.contains("rm -rf") && !line.contains("$(x)") && !line.contains("1ABC"),"invalid names dropped")
   let plain = login_prologue("",[],false)
-  require(plain.ends_with("unset _MAR_PARENT_PATH _mar_p _mar_d; export PATH\n") && !plain.contains("exec") && !plain.contains("cd --") &&
+  require(plain.ends_with("unset _MAR_PARENT_PATH _mar_p _mar_d; export PATH\n") && !plain.contains("exec") && !plain.contains("cd -P") &&
     plain.split("\n").length()==2,"one line without cd, unset or merge: "+plain)
 }
 
@@ -930,5 +930,36 @@ test "shell_run_login_returns_to_cwd_or_stops" (w : World) {
   let refused = login_run(w,dir,locked,dir,["DEMO_FLAG"],"echo SENTINEL")
   let tail = c::text(refused,"tail")
   require(c::count(refused,"exit_code")!=0L && !tail.contains("SENTINEL") && tail.contains("DEMO_FLAG"),"a protected name the profile made readonly stops the run: "+c::encode(refused))
+  let _ = fs::remove_all(w,dir)
+}
+
+/// `path` (absolute) relative to the test process's working directory.
+fn relative_to_process(w : World,path : String) -> String {
+  let here = fs::canonicalize(w,".").unwrap_or("/")
+  let mut up = ""
+  for part in here.split("/") { if part!="" { up=up+"../" } }
+  up+path.slice(1,path.length())
+}
+
+test "shell_run_cwd_is_resolved_once" (w : World) {
+  if fs::is_windows() { return }
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-login-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let home = profile_home(w,dir,"home","")
+  require(fs::create_dir_all(w,dir+"/real/sub").is_ok() && fs::symlink(w,dir+"/real/sub",dir+"/link").is_ok(),"symlink fixture")
+  let real = fs::canonicalize(w,dir+"/real").unwrap_or("?")
+  require(fs::write_file(w,dir+"/real/sub/f","x".to_bytes()).is_ok(),"plain file")
+  let cases = [
+    (relative_to_process(w,dir+"/real"),real),
+    (".",fs::canonicalize(w,".").unwrap_or("?")),
+    ("./.",fs::canonicalize(w,".").unwrap_or("?")),
+    (dir+"/link/..",real)
+  ]
+  for case in cases {
+    let got = login_run(w,dir,home,case.0,[],"pwd -P")
+    require(c::count(got,"exit_code")==0L && c::text(got,"tail")==case.1+"\n","cwd "+case.0+" -> "+case.1+": "+c::encode(got))
+    let _ = fs::remove_file(w,home+".log")
+  }
+  require(resolve_shell_cwd(w,dir+"/missing").is_err() && resolve_shell_cwd(w,dir+"/real/sub/f").is_err() && resolve_shell_cwd(w,"").unwrap_or("x")=="","missing cwd fails, empty stays empty")
   let _ = fs::remove_all(w,dir)
 }

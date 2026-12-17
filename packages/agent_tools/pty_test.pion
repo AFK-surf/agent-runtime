@@ -466,3 +466,28 @@ test "pty_run_loads_login_profile" (w : World) {
   let dir = temp(w)
   finish(w,dir,login_case(w,dir))
 }
+
+fn pty_cwd_case(w : World,dir : String) -> Result[Unit,String] {
+  let home = dir+"/home"
+  fs::create_dir_all(w,home)?
+  fs::write_file(w,home+"/.profile",("cd /\n").to_bytes())?
+  fs::create_dir_all(w,dir+"/real/sub")?
+  fs::symlink(w,dir+"/real/sub",dir+"/link")?
+  let prot = c::encode(c::obj([("env",c::obj([("HOME",c::str(home))]))]))
+  let real = fs::canonicalize(w,dir+"/real")?
+  let here = fs::canonicalize(w,".")?
+  let mut up = ""
+  for part in here.split("/") { if part!="" { up=up+"../" } }
+  for case in [(dir+"/link/..",real),(up+real.slice(1,real.length()),real),(".",here)] {
+    let result = session(w,"pwd -P",case.0,dir+"/cwd.log",prot,fn(link : PtyLink,stop : m::Cancellation) -> Result[Unit,String] { Ok(()) })?
+    check(c::count(result,"exit_code")==0L && c::text(result,"tail")==case.1+"\r\n","pty cwd "+case.0+" "+c::encode(result))?
+    fs::remove_file(w,dir+"/cwd.log")?
+  }
+  Ok(())
+}
+
+test "pty_cwd_is_resolved_once" (w : World) {
+  if fs::is_windows() { return }
+  let dir = temp(w)
+  finish(w,dir,pty_cwd_case(w,dir))
+}

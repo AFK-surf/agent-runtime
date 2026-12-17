@@ -108,3 +108,58 @@ test "file_grep_rejects_invalid_mode_offset_context" (w : World) {
   require(grep_rows(io,dir,c::put(c::put(base,"files_only",c::flag(false)),"mode",c::str("count")))=="a.txt=4","files_only false allows any mode")
   let _ = fs::remove_all(w,dir)
 }
+
+test "file_grep_counts_real_lines_only" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-grep-lines-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  require(io.write(dir+"/empty.txt","".to_bytes(),true).is_ok(),"empty.txt")
+  require(io.write(dir+"/one.txt","x\n".to_bytes(),true).is_ok(),"one.txt")
+  require(io.write(dir+"/two.txt","x\n\n".to_bytes(),true).is_ok(),"two.txt")
+  // "" has no lines, "x\n" only ["x"], "x\n\n" is ["x", ""].
+  for mode in ["matches","files_with_matches","count"] {
+    let args = fn(path : String) -> json::Json { c::obj([("pattern",c::str("^$")),("path",c::str(path)),("mode",c::str(mode))]) }
+    require(grep_rows(io,dir,args("empty.txt"))=="",mode+": an empty file has no lines")
+    require(grep_rows(io,dir,args("one.txt"))=="",mode+": the piece after the final newline is not a line")
+    let want = if mode=="matches" { "two.txt:2" } else if mode=="count" { "two.txt=1" } else { "two.txt" }
+    require(grep_rows(io,dir,args("two.txt"))==want,mode+": an empty line before the final newline matches: "+grep_rows(io,dir,args("two.txt")))
+    require(grep_rows(io,dir,c::put(args("two.txt"),"path",c::str(".")))==want,mode+": directory walk")
+  }
+  let counted = file_tool(io,dir,"file.grep",c::obj([("pattern",c::str("^$")),("mode",c::str("count"))])).unwrap_or(c::obj())
+  require(c::count(counted,"total_matches")==1L,"total_matches counts real lines only")
+  require(grep_rows(io,dir,c::obj([("pattern",c::str("^x")),("path",c::str("one.txt")),("context_lines",c::num(5L))]))=="one.txt:1","no context past the last real line")
+  require(grep_rows(io,dir,c::obj([("pattern",c::str("^x")),("path",c::str("two.txt")),("context_lines",c::num(5L))]))=="two.txt:1,two.txt-2","a real empty line is context")
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_grep_offset_is_not_truncated" (w : World) {
+  let (io,dir) = grep_fixture(w)
+  // 4294967297 wraps to 1 and 9223372036854775807 to -1 in 32 bits.
+  for offset in [1000000001L,4294967297L,9223372036854775807L] {
+    for mode in ["matches","files_with_matches","count"] {
+      let args = c::obj([("pattern",c::str("^hit")),("path",c::str("sub/a.txt")),("mode",c::str(mode)),("offset",c::num(offset))])
+      match file_tool(io,dir,"file.grep",args) {
+        Ok(v) => {
+          require(c::items(v,"entries").length()==0 && !c::enabled(v,"truncated"),mode+" skips every hit at offset "+offset.to_string())
+          if mode=="count" { require(c::count(v,"total_matches")==4L,"count still totals skipped files") }
+        }
+        Err(e) => panic(mode+" offset "+offset.to_string()+": "+e)
+      }
+    }
+  }
+  let _ = fs::remove_all(w,dir)
+}
+
+test "file_grep_context_lines_clamped_to_twenty" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-grep-clamp-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+  let mut text = ""
+  for i in 1..46 { text = text+(if i==23 { "hit" } else { "l"+i.to_string() })+"\n" }
+  require(io.write(dir+"/f.txt",text.to_bytes(),true).is_ok(),"f.txt")
+  let want : Array[String] = []
+  for i in 3..44 { want.push(if i==23 { "f.txt:23" } else { "f.txt-"+i.to_string() }) }
+  let got = grep_rows(io,dir,c::obj([("pattern",c::str("^hit$")),("path",c::str("f.txt")),("context_lines",c::num(1000L))]))
+  require(got.split(",").length()==41 && got==want.join(","),"exactly 20 lines each side: "+got)
+  let _ = fs::remove_all(w,dir)
+}

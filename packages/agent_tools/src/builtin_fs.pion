@@ -187,7 +187,7 @@ struct GrepScan {
   mode : String
   context : Int
   limit : Int
-  mut skip : Int
+  mut skip : Int64
   mut taken : Int
   mut total : Int64
   result : Array[json::Json]
@@ -228,10 +228,10 @@ fn grep_mode(args : json::Json) -> Result[String,String] {
 }
 
 fn grep_scan(name : String,re : regex::Regex,limit : Int,args : json::Json) -> Result[GrepScan,String] {
-  if name!="file.grep" { return Ok(GrepScan::{re:re,mode:"matches",context:0,limit:limit,skip:0,taken:0,total:0L,result:[]}) }
+  if name!="file.grep" { return Ok(GrepScan::{re:re,mode:"matches",context:0,limit:limit,skip:0L,taken:0,total:0L,result:[]}) }
   let mode = grep_mode(args)?
   let context = grep_count_arg(args,"context_lines")?.min(GREP_CONTEXT_MAX).to_int()
-  let skip = grep_count_arg(args,"offset")?.min(1000000000L).to_int()
+  let skip = grep_count_arg(args,"offset")?
   Ok(GrepScan::{re:re,mode:mode,context:context,limit:limit,skip:skip,taken:0,total:0L,result:[]})
 }
 
@@ -245,51 +245,53 @@ fn grep_entry(shown : String,lines : Array[String],i : Int,context : Bool) -> js
 /// hit line plus up to `context` lines around it, every line at most once
 /// (a hit is never repeated as context); `files_with_matches` adds one
 /// `{path}` and stops at the first hit; `count` adds `{path,count}`.
+/// Lines are the file's real lines, as `file.read` and GNU `grep` count
+/// them: an empty file has none and the empty piece after a final newline
+/// is not a line, while empty lines before it are.
 fn grep_lines(scan : GrepScan,text : String,shown : String) -> Unit {
-  if scan.taken>=scan.limit { return }
+  if scan.taken>=scan.limit || text=="" { return }
   let lines = text.split("\n")
+  let n = if text.ends_with("\n") { lines.length()-1 } else { lines.length() }
   if scan.mode=="files_with_matches" {
-    for line in lines {
-      if scan.re.is_match(line) {
-        if scan.skip>0 { scan.skip-=1 } else { scan.result.push(c::obj([("path",c::str(shown))])); scan.taken+=1 }
+    for i in 0..n {
+      if scan.re.is_match(lines[i]) {
+        if scan.skip>0L { scan.skip-=1L } else { scan.result.push(c::obj([("path",c::str(shown))])); scan.taken+=1 }
         return
       }
     }
     return
   }
   if scan.mode=="count" {
-    let mut n = 0L
-    for line in lines { if scan.re.is_match(line) { n+=1L } }
-    if n==0L { return }
-    scan.total+=n
-    if scan.skip>0 { scan.skip-=1; return }
-    scan.result.push(c::obj([("path",c::str(shown)),("count",c::num(n))]))
+    let mut hits = 0L
+    for i in 0..n { if scan.re.is_match(lines[i]) { hits+=1L } }
+    if hits==0L { return }
+    scan.total+=hits
+    if scan.skip>0L { scan.skip-=1L; return }
+    scan.result.push(c::obj([("path",c::str(shown)),("count",c::num(hits))]))
     scan.taken+=1
     return
   }
   // Last line already emitted, and the last line of the trailing context.
-  // The empty piece after a final newline is never shown as context.
   let mut last = -1
   let mut until = -1
-  let tail = if text.ends_with("\n") { lines.length()-2 } else { lines.length()-1 }
-  for i in 0..lines.length() {
+  for i in 0..n {
     if scan.taken>=scan.limit {
       // Past the limit only the trailing context of the last hit follows,
       // ending early at the next hit.
-      if i>until || i>tail || scan.re.is_match(lines[i]) { break }
+      if i>until || scan.re.is_match(lines[i]) { break }
       scan.result.push(grep_entry(shown,lines,i,true))
       last=i
       continue
     }
     if scan.re.is_match(lines[i]) {
-      if scan.skip>0 { scan.skip-=1; continue }
+      if scan.skip>0L { scan.skip-=1L; continue }
       let from = if i-scan.context>last+1 { i-scan.context } else { last+1 }
       for j in from..i { scan.result.push(grep_entry(shown,lines,j,true)) }
       scan.result.push(grep_entry(shown,lines,i,false))
       scan.taken+=1
       last=i
       until=i+scan.context
-    } else if i<=until && i<=tail {
+    } else if i<=until {
       scan.result.push(grep_entry(shown,lines,i,true))
       last=i
     }

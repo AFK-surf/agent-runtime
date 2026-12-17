@@ -66,9 +66,11 @@ pub fn login_prologue(cwd : String,unset : Array[String],merge_err : Bool) -> St
 /// empty `cwd` are unchanged.
 pub fn resolve_shell_cwd(w : World,cwd : String) -> Result[String,String] {
   if fs::is_windows() || cwd=="" { return Ok(cwd) }
-  // `canonicalize` folds a missing tail; the directory itself must exist.
+  // The kernel checks `cwd` as given (`missing/..` fails here as in
+  // `chdir`); `canonicalize` alone would fold a missing tail away.
+  if !(fs::stat(w,cwd) is Ok(meta) && meta.kind is fs::FileKind::Dir) { return Err("cwd is not a directory: "+cwd) }
   match fs::canonicalize(w,cwd) {
-    Ok(path) => if fs::stat(w,path) is Ok(meta) && meta.kind is fs::FileKind::Dir { Ok(path) } else { Err("cwd is not a directory: "+cwd) }
+    Ok(path) => Ok(path)
     Err(e) => Err("cannot resolve cwd "+cwd+": "+e.to_string())
   }
 }

@@ -960,6 +960,6 @@ test "shell_run_cwd_is_resolved_once" (w : World) {
     require(c::count(got,"exit_code")==0L && c::text(got,"tail")==case.1+"\n","cwd "+case.0+" -> "+case.1+": "+c::encode(got))
     let _ = fs::remove_file(w,home+".log")
   }
-  require(resolve_shell_cwd(w,dir+"/missing").is_err() && resolve_shell_cwd(w,dir+"/real/sub/f").is_err() && resolve_shell_cwd(w,"").unwrap_or("x")=="","missing cwd fails, empty stays empty")
+  require(resolve_shell_cwd(w,dir+"/missing").is_err() && resolve_shell_cwd(w,dir+"/missing/..").is_err() && resolve_shell_cwd(w,dir+"/real/sub/f").is_err() && resolve_shell_cwd(w,"").unwrap_or("x")=="","missing cwd fails, empty stays empty")
   let _ = fs::remove_all(w,dir)
 }

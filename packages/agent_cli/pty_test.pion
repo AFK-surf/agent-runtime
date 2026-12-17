@@ -129,9 +129,21 @@ fn recovery_case(w : World,f : Fixture) -> Result[Unit,String] {
   rpc_send(w,f,2L,"prompt",input(1L))?
   let script = shell_fixture(w,f,"printf x >> count; printf 'READY\\n'; IFS= read -r l; printf '%s' \"$l\" >> got","with open('count','a') as f: f.write('x')\nprint('READY')\nwith open('got','a') as f: f.write(input())")
   let (id,held,_) = start_pty(w,f,script)?
-  for i in 0..100 {
-    if fs::read_to_string(w,f.dir+"/count") is Ok(_) { break }
+  // Opening count for append can make an empty file visible before the write.
+  let mut last = ""
+  for i in 0..500 {
+    match fs::read_to_string(w,f.dir+"/count") {
+      Ok(value) => {
+        last=value
+        if value=="x" { break }
+      }
+      Err(e) => last="read error: "+e.to_string()
+    }
     sleep_ms(w,10)
+  }
+  if last!="x" {
+    tcp_close(w,held)
+    return Err("timed out waiting for PTY count before crash: "+c::encode(c::str(last)))
   }
   let pid = proc::child_pid(f.child)
   if pid<=0 { tcp_close(w,held); return Err("invalid runtime pid") }
@@ -155,7 +167,8 @@ fn recovery_case(w : World,f : Fixture) -> Result[Unit,String] {
   respond(w,reply,"text/event-stream",transcript("openai_responses"))
   if !c::encode(body).contains("pty invocation is not running") { return Err("input reached a recovered PTY "+c::encode(body)) }
   let _ = until(w,f,0L,"turn_ended")?
-  if fs::read_to_string(w,f.dir+"/count")? != "x" { return Err("PTY command replayed") }
+  let actual = fs::read_to_string(w,f.dir+"/count")?
+  if actual!="x" { return Err("unexpected PTY count after recovery: "+c::encode(c::str(actual))) }
   if fs::read_to_string(w,f.dir+"/got").unwrap_or("").contains("late") { return Err("input delivered after recovery") }
   Ok(())
 }

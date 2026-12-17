@@ -654,6 +654,40 @@ test "private_shell_drains_and_redacts_both_streams" (w : World) {
   require(tail.ends_with("SEC") && tail.length()==20000+"ERR_MARKER_OK:[redacted]OUT_MARKER_OK:[redacted]:SEC".length(),"complete output and pending suffix")
 }
 
+// Start the capture deadline only after the login shell has installed its
+// TERM handler and queued the first half of the secret in the pipe.
+fn capture_ready_shell(w : World,child : proc::Child,dir : String,log : String) -> Result[(Int,String),String] {
+  let deadline = clock_monotonic_us()+5000000L
+  while clock_monotonic_us()<deadline {
+    if proc::child_wait_timeout(w,child,0)? is Some(status) {
+      return Err("shell exited before capture: "+status.shell_code().to_string())
+    }
+    if fs::stat(w,dir+"/ready").is_ok() {
+      return capture(w,child,log,["SECRET_TOKEN_123456"],100L,m::cancellation(),false)
+    }
+    sleep_ms(w,10)
+  }
+  Err("timed out waiting for shell TERM handler")
+}
+
+fn timeout_shell(w : World,dir : String,log : String) -> Result[json::Json,String] {
+  let cwd = resolve_shell_cwd(w,dir)?
+  let file = fs::create_new(w,log)?
+  fs::close(w,file)?
+  let base = shell_options(true,json::Json::Null)
+  let opts = proc::SpawnOptions::{..base,cwd:cwd,new_process_group:true,kill_group_on_reap:true,
+    stdout:proc::Stdio::Pipe,stderr:proc::Stdio::Null,stdin:proc::Stdio::Null}
+  // Complete the secret on stderr only on TERM, then leave a partial prefix.
+  let cmd = "trap 'printf TOKEN_123456:SEC >&2; exit 0' TERM; printf before:SECRET_; sleep 5 & : > ready; wait"
+  let child = proc::start(w,shell_argv(w,cmd,cwd,opts,true,true),opts)?
+  if proc::child_pid(child)<=0 { proc::child_close(w,child); return Err("invalid child identity") }
+  let result = capture_ready_shell(w,child,dir,log)
+  if result.is_err() { let _ = proc::child_terminate(w,child,2000) }
+  proc::child_close(w,child)
+  let (code,outcome) = result?
+  shell_result(w,log,code,outcome)
+}
+
 test "private_shell_timeout_drains_redacted_termination_output" (w : World) {
   if fs::is_windows() {
     windows_timeout_drains_redacted_output(w)
@@ -662,13 +696,13 @@ test "private_shell_timeout_drains_redacted_termination_output" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-timeout-*").unwrap_or("")
   require(dir!="","temp directory")
   let log = dir+"/timeout.log"
-  // Complete a secret on stderr only when TERM arrives, then leave a partial prefix.
-  let cmd = "trap 'printf TOKEN_123456:SEC >&2; exit 0' TERM; printf before:SECRET_; sleep 5 & wait"
-  let result = processes(w,true,["SECRET_TOKEN_123456"]).run(cmd,dir,log,500L,m::cancellation()).unwrap_or(c::obj())
+  let attempt = timeout_shell(w,dir,log)
   let saved = files(w).read(log,0L,4096).unwrap_or(Bytes::new(0)).to_string()
   let _ = fs::remove_all(w,dir)
-  require(c::text(result,"outcome")=="TimedOut","shell timed out")
-  require(saved=="before:[redacted]:SEC" && c::text(result,"tail")==saved,"complete redacted timeout log")
+  let result = match attempt { Ok(v) => v; Err(e) => panic(e+"; saved="+saved) }
+  let detail = "; saved="+saved+"; result="+c::encode(result)
+  require(c::text(result,"outcome")=="TimedOut","shell timed out"+detail)
+  require(saved=="before:[redacted]:SEC" && c::text(result,"tail")==saved,"complete redacted timeout log"+detail)
 }
 
 // A Job kill runs no handler: drain what both streams wrote before it.

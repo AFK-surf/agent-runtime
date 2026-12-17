@@ -14,6 +14,23 @@ fn cancellation_case(w : World,f : Fixture) -> Result[Unit,String] {
   if c::text(started,"step")!="tool" || c::text(started,"tool")!="shell.run" { return Err("tool step") }
   let id = c::text(started,"id")
   if id=="" { return Err("missing invocation ID") }
+  // The start event precedes worker dispatch. Cancel only once this shell
+  // has written to its own log, so we exercise a running process.
+  let log = f.dir+"/"+c::text(status,"session_id")+"/artifacts/live-"+id+".log"
+  let deadline = clock_monotonic_us()+5000000L
+  let mut last = ""
+  let mut ready = false
+  while clock_monotonic_us()<deadline {
+    match fs::read_to_string(w,log) {
+      Ok(value) => {
+        last=value
+        if value.contains("running") { ready=true; break }
+      }
+      Err(e) => last="read error: "+e.to_string()
+    }
+    sleep_ms(w,10)
+  }
+  if !ready { return Err("timed out waiting for running shell "+id+": "+c::encode(c::str(last))) }
   rpc_send(w,f,3L,"background_tools",c::obj())?
   let _ = until(w,f,3L,"")?
   let (second,_,body) = take_request(w,f)?
@@ -40,8 +57,7 @@ fn cancellation_case(w : World,f : Fixture) -> Result[Unit,String] {
     if c::text(e,"type")=="ToolResult" && c::text(e,"tool")=="tool.cancel" && c::text(e,"outcome")=="Succeeded" { returned=i }
   }
   if requested<0 || terminal<=requested || returned<=terminal { return Err("cancel persistence order") }
-  let dir = f.dir+"/"+c::text(status,"session_id")+"/artifacts/"
-  let _ = fs::stat(w,dir+"live-"+id+".log")?
+  let _ = fs::stat(w,log)?
   Ok(())
 }
 

@@ -1,5 +1,6 @@
 import "agent_core" as c
 import "json"
+import "regex"
 import "agent_model" as m
 import "fs"
 
@@ -148,6 +149,24 @@ test "file_grep_offset_is_not_truncated" (w : World) {
     }
   }
   let _ = fs::remove_all(w,dir)
+}
+
+// White-box: the scan keeps the full 64-bit offset and spends exactly one unit
+// per skipped hit (matches) or per skipped file (files_with_matches, count).
+test "file_grep_scan_skip_is_not_truncated" {
+  let re = match regex::compile("^hit") { Ok(r) => r; Err(_) => panic("regex") }
+  for offset in [1000000001L,4294967297L,9223372036854775807L] {
+    for mode in ["matches","files_with_matches","count"] {
+      let at = mode+" offset "+offset.to_string()
+      let args = c::obj([("pattern",c::str("^hit")),("mode",c::str(mode)),("offset",c::num(offset))])
+      let scan = match grep_scan("file.grep",re,100,args) { Ok(s) => s; Err(e) => panic(at+": "+e) }
+      require(scan.skip==offset,at+": scan keeps the offset")
+      grep_lines(scan,"hit\nhit\nhit\nhit\n","a.txt")
+      let spent = if mode=="matches" { 4L } else { 1L }
+      require(scan.skip==offset-spent && scan.taken==0,at+": skip spent per unit")
+      if mode=="count" { require(scan.total==4L,at+": count totals skipped hits") }
+    }
+  }
 }
 
 test "file_grep_context_lines_clamped_to_twenty" (w : World) {

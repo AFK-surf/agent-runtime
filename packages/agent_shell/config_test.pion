@@ -235,7 +235,7 @@ fn state_of(rows : Array[(String,String,String)],name : String) -> String {
 fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   let bare = provider_in(w,fake_env,c::obj(),"opencode-go","",c::obj())?
   let headers = c::field(bare,"headers")
-  if c::keys(headers).length()!=1 || c::text(headers,"x-opencode-session")!="mar" { return Err("default session header") }
+  if c::keys(headers).length()!=1 || c::text(headers,"x-opencode-session")!="mar-{session_id}" { return Err("default session header") }
   if c::text(c::field(bare,"auth"),"value")!="go-fixture-value" || c::text(bare,"model")!="deepseek-v4.1-flash" {
     return Err("OpenCode Go environment key")
   }
@@ -245,7 +245,7 @@ fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   let cfg = config(w,dir)?
   let go = provider_in(w,fake_env,cfg,"opencode-go","",c::obj())?
   let go_headers = c::field(go,"headers")
-  if c::text(go_headers,"x-opencode-session")!="mar" || c::text(go_headers,"X-Trace")!="on" { return Err("lost preset header") }
+  if c::keys(go_headers).length()!=2 || c::text(go_headers,"x-opencode-session")!="mar-{session_id}" || c::text(go_headers,"X-Trace")!="on" { return Err("lost preset header") }
   let zen = provider_in(w,fake_env,cfg,"opencode-zen","",c::obj())?
   if c::text(c::field(zen,"headers"),"x-opencode-session")!="custom" || c::text(zen,"model")!="zen-model" ||
   c::text(c::field(zen,"auth"),"value")!="zen-fixture-value" { return Err("OpenCode Zen override") }
@@ -350,7 +350,7 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
     require(c::count(p,"context_window")==262144L && c::count(p,"max_output_tokens")==65536L,"preset limits "+name)
     let caps = c::field(p,"capabilities")
     require(c::enabled(caps,"image") && c::enabled(caps,"parallel_tool_calls"),"preset capabilities "+name)
-    require(c::text(c::field(p,"headers"),"x-opencode-session")=="mar","preset session header "+name)
+    require(c::text(c::field(p,"headers"),"x-opencode-session")=="mar-{session_id}","preset session header "+name)
   }
   require(c::text(preset("opencode-go"),"base_url")=="https://opencode.ai/zen/go/v1","Go endpoint")
   require(c::text(preset("opencode-go"),"api_key_env")=="OPENCODE_GO_API_KEY","Go key variable")

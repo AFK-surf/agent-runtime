@@ -29,8 +29,9 @@ fn preset(name : String) -> json::Json {
   }
   let base = c::obj([("capabilities",caps),("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
     ("default_model",c::str(model)),("context_window",c::num(window)),("max_output_tokens",c::num(output))])
-  // The OpenCode gateways reject requests without a session header.
-  if name.starts_with("opencode-") { c::put(base,"headers",c::obj([("x-opencode-session",c::str("mar"))])) }
+  // The OpenCode gateways reject requests without a session header. Standalone
+  // runners expand the placeholder to the current session ID per request.
+  if name.starts_with("opencode-") { c::put(base,"headers",c::obj([("x-opencode-session",c::str("mar-{session_id}"))])) }
   else if name=="copilot" {
     c::put(base,"headers",c::obj([("Copilot-Integration-Id",c::str("vscode-chat")),("Editor-Version",c::str("vscode/1.95.0"))]))
   } else { base }

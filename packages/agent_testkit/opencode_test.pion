@@ -1,0 +1,90 @@
+import "agent_core" as c
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+import "json"
+
+fn opencode_params(headers : json::Json,standalone : Option[Bool]) -> json::Json {
+  let params = c::put(config(),"execution",c::put(c::field(config(),"execution"),"headers",headers))
+  match standalone { Some(flag) => c::put(params,"standalone",c::flag(flag)); None => params }
+}
+
+fn sent_headers(v : Virtual,i : Int) -> json::Json { c::field(c::field(v.models[i],"execution"),"headers") }
+
+fn sent_session(v : Virtual,i : Int) -> String { c::text(sent_headers(v,i),"x-opencode-session") }
+
+fn placeholder() -> json::Json {
+  c::obj([("x-opencode-session",c::str("mar-{session_id}")),("X-Trace",c::str("on"))])
+}
+
+fn opencode_session_case() -> Result[Unit,String] {
+  let v = virtual()
+  let params = opencode_params(placeholder(),Some(true))
+  let first = runtime::open_session(v.ports(),params,tools::registry(c::obj()))?
+  let id1 = first.log.state.session_id
+  first.handle(input("prompt",1L))?
+  require(sent_session(v,0)=="mar-"+id1 && c::text(sent_headers(v,0),"X-Trace")=="on","first session header")
+  reply(first,Ok(answer("",c::obj(),0L)))?
+  first.log.close()
+  let two = runtime::open_session(v.ports(),params,tools::registry(c::obj()))?
+  let id2 = two.log.state.session_id
+  require(id1!="" && id2!="" && id1!=id2,"distinct sessions")
+  two.handle(input("prompt",1L))?
+  require(sent_session(v,1)=="mar-"+id2 && c::text(sent_headers(v,1),"X-Trace")=="on","second session header")
+  reply(two,Ok(answer("",c::obj(),0L)))?
+  two.log.close()
+  // Resume the first session, then retune, compact and hand off.
+  let one = runtime::open_session(v.ports(),c::put(params,"session_id",c::str(id1)),tools::registry(c::obj()))?
+  one.handle(input("prompt",2L))?
+  reply(one,Ok(answer("",c::obj(),0L)))?
+  let replacement = c::put(c::put(c::field(params,"execution"),"model",c::str("new")),"execution_revision",c::str("next"))
+  let _ = one.retune(c::obj([("execution",replacement),("reason",c::str("model_change"))]),one.registry)?
+  one.handle(input("prompt",3L))?
+  require(c::text(c::field(v.models[v.models.length()-1],"execution"),"model")=="new","retuned request")
+  reply(one,Ok(answer("",c::obj(),0L)))?
+  one.handle(c::Request::{id:c::num(4L),method:"compact",params:c::obj()})?
+  require(c::text(v.models[v.models.length()-1],"purpose")=="Compaction","compaction step")
+  reply(one,Ok(answer("",c::obj(),0L)))?
+  one.handle(c::Request::{id:c::num(5L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+  require(c::text(v.models[v.models.length()-1],"purpose")=="Handoff","handoff step")
+  reply(one,Ok(answer("handoff",c::obj([("document",c::str("next steps"))]),0L)))?
+  one.log.close()
+  let mut checked = 0
+  for i in 0..v.models.length() {
+    if i==1 { continue }
+    require(sent_session(v,i)=="mar-"+id1 && c::text(sent_headers(v,i),"X-Trace")=="on",
+      "stable header on request "+i.to_string()+" ("+c::text(v.models[i],"purpose")+")")
+    checked+=1
+  }
+  require(checked==5,"conversation, resume, retune, compaction and handoff requests: "+checked.to_string())
+  Ok(())
+}
+
+test "opencode_session_header_per_standalone_session" {
+  if opencode_session_case() is Err(e) { panic(e) }
+}
+
+fn passthrough(headers : json::Json,standalone : Option[Bool]) -> Result[json::Json,String] {
+  let v = virtual()
+  let r = runtime::open_session(v.ports(),opencode_params(headers,standalone),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.log.close()
+  Ok(sent_headers(v,0))
+}
+
+fn opencode_passthrough_case() -> Result[Unit,String] {
+  for value in ["custom","mar","mar-other"] {
+    let headers = c::obj([("x-opencode-session",c::str(value))])
+    require(passthrough(headers,Some(true))?.eq(headers),"standalone override "+value)
+  }
+  let mixed = c::obj([("X-Opencode-Session",c::str("mar-{session_id}"))])
+  require(passthrough(mixed,Some(true))?.eq(mixed),"explicit differently-cased key")
+  for standalone in [None,Some(false)] {
+    require(passthrough(placeholder(),standalone)?.eq(placeholder()),"monoid-rpc/1 passes the header through")
+  }
+  Ok(())
+}
+
+test "opencode_session_header_overrides_and_rpc_pass_through" {
+  if opencode_passthrough_case() is Err(e) { panic(e) }
+}

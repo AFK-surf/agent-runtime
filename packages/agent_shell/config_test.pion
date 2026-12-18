@@ -235,7 +235,7 @@ fn state_of(rows : Array[(String,String,String)],name : String) -> String {
 fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   let bare = provider_in(w,fake_env,c::obj(),"opencode-go","",c::obj())?
   let headers = c::field(bare,"headers")
-  if c::keys(headers).length()!=1 || c::text(headers,"x-opencode-session")!="mar-{session_id}" { return Err("default session header") }
+  if c::keys(headers).length()!=0 || !c::enabled(bare,"default_opencode_session") { return Err("default session mark") }
   if c::text(c::field(bare,"auth"),"value")!="go-fixture-value" || c::text(bare,"model")!="deepseek-v4.1-flash" {
     return Err("OpenCode Go environment key")
   }
@@ -245,9 +245,9 @@ fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   let cfg = config(w,dir)?
   let go = provider_in(w,fake_env,cfg,"opencode-go","",c::obj())?
   let go_headers = c::field(go,"headers")
-  if c::keys(go_headers).length()!=2 || c::text(go_headers,"x-opencode-session")!="mar-{session_id}" || c::text(go_headers,"X-Trace")!="on" { return Err("lost preset header") }
+  if c::keys(go_headers).length()!=1 || c::text(go_headers,"X-Trace")!="on" || !c::enabled(go,"default_opencode_session") { return Err("lost session mark") }
   let zen = provider_in(w,fake_env,cfg,"opencode-zen","",c::obj())?
-  if c::text(c::field(zen,"headers"),"x-opencode-session")!="custom" || c::text(zen,"model")!="zen-model" ||
+  if c::text(c::field(zen,"headers"),"x-opencode-session")!="custom" || zen.get("default_opencode_session").is_some() || c::text(zen,"model")!="zen-model" ||
   c::text(c::field(zen,"auth"),"value")!="zen-fixture-value" { return Err("OpenCode Zen override") }
   let mixed_cfg = c::obj([("providers",c::obj([("opencode-go",c::obj([("headers",c::obj([("X-Opencode-Session",c::str("override")),("X-Trace",c::str("1"))]))]))]))])
   let mixed = provider_in(w,fake_env,mixed_cfg,"opencode-go","",c::obj())?
@@ -255,6 +255,14 @@ fn opencode_case(w : World,dir : String) -> Result[Unit,String] {
   if c::keys(mixed_headers).length()!=2 || mixed_headers.get("x-opencode-session").is_some() ||
   c::text(mixed_headers,"X-Opencode-Session")!="override" || c::text(mixed_headers,"X-Trace")!="1" {
     return Err("case-insensitive header override")
+  }
+  if mixed.get("default_opencode_session").is_some() { return Err("override keeps the session mark") }
+  for key in ["x-opencode-session","X-Opencode-Session"] {
+    let literal = c::obj([("providers",c::obj([("opencode-go",c::obj([("headers",c::obj([(key,c::str("mar-{session_id}"))]))]))]))])
+    let kept = provider_in(w,fake_env,literal,"opencode-go","",c::obj())?
+    if !c::field(kept,"headers").eq(c::obj([(key,c::str("mar-{session_id}"))])) || kept.get("default_opencode_session").is_some() {
+      return Err("literal header "+key)
+    }
   }
   if provider_in(w,no_env,cfg,"opencode-zen","",c::obj()).is_ok() { return Err("accepted a missing key") }
   let bad = c::obj([("providers",c::obj([("opencode-go",c::obj([("headers",c::str("x"))]))]))])
@@ -350,13 +358,14 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
     require(c::count(p,"context_window")==262144L && c::count(p,"max_output_tokens")==65536L,"preset limits "+name)
     let caps = c::field(p,"capabilities")
     require(c::enabled(caps,"image") && c::enabled(caps,"parallel_tool_calls"),"preset capabilities "+name)
-    require(c::text(c::field(p,"headers"),"x-opencode-session")=="mar-{session_id}","preset session header "+name)
+    require(p.get("headers").is_none() && c::enabled(p,"default_opencode_session"),"preset session mark "+name)
   }
   require(c::text(preset("opencode-go"),"base_url")=="https://opencode.ai/zen/go/v1","Go endpoint")
   require(c::text(preset("opencode-go"),"api_key_env")=="OPENCODE_GO_API_KEY","Go key variable")
   require(c::text(preset("opencode-zen"),"base_url")=="https://opencode.ai/zen/v1","Zen endpoint")
   require(c::text(preset("opencode-zen"),"api_key_env")=="OPENCODE_API_KEY","Zen key variable")
   require(preset("openai").get("headers").is_none(),"unexpected preset headers")
+  require(preset("openai").get("default_opencode_session").is_none(),"unexpected session mark")
   match fs::create_temp_dir(w,fs::temp_dir(w),"mar-opencode-*") {
     Ok(dir) => {
       let result = opencode_case(w,dir)

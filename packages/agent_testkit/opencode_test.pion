@@ -3,8 +3,11 @@ import "agent_runtime" as runtime
 import "agent_tools" as tools
 import "json"
 
+// An execution as the shell builds it for an OpenCode preset without a
+// configured `x-opencode-session`.
 fn opencode_params(headers : json::Json,standalone : Option[Bool]) -> json::Json {
-  let params = c::put(config(),"execution",c::put(c::field(config(),"execution"),"headers",headers))
+  let exec = c::put(c::put(c::field(config(),"execution"),"headers",headers),"default_opencode_session",c::flag(true))
+  let params = c::put(config(),"execution",exec)
   match standalone { Some(flag) => c::put(params,"standalone",c::flag(flag)); None => params }
 }
 
@@ -12,13 +15,11 @@ fn sent_headers(v : Virtual,i : Int) -> json::Json { c::field(c::field(v.models[
 
 fn sent_session(v : Virtual,i : Int) -> String { c::text(sent_headers(v,i),"x-opencode-session") }
 
-fn placeholder() -> json::Json {
-  c::obj([("x-opencode-session",c::str("mar-{session_id}")),("X-Trace",c::str("on"))])
-}
+fn trace() -> json::Json { c::obj([("X-Trace",c::str("on"))]) }
 
 fn opencode_session_case() -> Result[Unit,String] {
   let v = virtual()
-  let params = opencode_params(placeholder(),Some(true))
+  let params = opencode_params(trace(),Some(true))
   let first = runtime::open_session(v.ports(),params,tools::registry(c::obj()))?
   let id1 = first.log.state.session_id
   first.handle(input("prompt",1L))?
@@ -73,15 +74,23 @@ fn passthrough(headers : json::Json,standalone : Option[Bool]) -> Result[json::J
 }
 
 fn opencode_passthrough_case() -> Result[Unit,String] {
-  for value in ["custom","mar","mar-other"] {
-    let headers = c::obj([("x-opencode-session",c::str(value))])
-    require(passthrough(headers,Some(true))?.eq(headers),"standalone override "+value)
+  for key in ["x-opencode-session","X-Opencode-Session"] {
+    for value in ["custom","mar","mar-{session_id}"] {
+      let headers = c::obj([(key,c::str(value))])
+      require(passthrough(headers,Some(true))?.eq(headers),"configured header "+key+"="+value)
+    }
   }
-  let mixed = c::obj([("X-Opencode-Session",c::str("mar-{session_id}"))])
-  require(passthrough(mixed,Some(true))?.eq(mixed),"explicit differently-cased key")
   for standalone in [None,Some(false)] {
-    require(passthrough(placeholder(),standalone)?.eq(placeholder()),"monoid-rpc/1 passes the header through")
+    require(passthrough(trace(),standalone)?.eq(trace()),"monoid-rpc/1 passes the headers through")
   }
+  // Executions without the preset mark (custom providers, explicit clients) pass through.
+  let v = virtual()
+  let plain = c::put(config(),"standalone",c::flag(true))
+  let r = runtime::open_session(v.ports(),c::put(plain,"execution",c::put(c::field(config(),"execution"),"headers",trace())),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.log.close()
+  require(sent_headers(v,0).eq(trace()),"unmarked execution")
   Ok(())
 }
 

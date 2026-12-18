@@ -234,6 +234,13 @@ pub fn sensitive_header(name : String) -> Bool {
   key=="pat" || key.starts_with("pat_") || key.starts_with("pat-") || key.ends_with("_pat") || key.ends_with("-pat")
 }
 
+/// Whether `headers` has `name`, compared ASCII case-insensitively.
+pub fn has_header(headers : json::Json,name : String) -> Bool {
+  let want = http::ascii_lower(name)
+  for key in c::keys(headers) { if http::ascii_lower(key)==want { return true } }
+  false
+}
+
 pub fn auth_secrets(headers : json::Json,auth : json::Json) -> Array[String] {
   let values : Array[String] = []
   let raw = c::text(auth,"value")

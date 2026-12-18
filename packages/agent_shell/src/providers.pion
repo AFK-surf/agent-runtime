@@ -30,8 +30,8 @@ fn preset(name : String) -> json::Json {
   let base = c::obj([("capabilities",caps),("protocol",c::str(protocol)),("base_url",c::str(url)),("api_key_env",c::str(key)),
     ("default_model",c::str(model)),("context_window",c::num(window)),("max_output_tokens",c::num(output))])
   // The OpenCode gateways reject requests without a session header. Standalone
-  // runners expand the placeholder to the current session ID per request.
-  if name.starts_with("opencode-") { c::put(base,"headers",c::obj([("x-opencode-session",c::str("mar-{session_id}"))])) }
+  // runners add `x-opencode-session: mar-<session id>` unless configured.
+  if name.starts_with("opencode-") { c::put(base,"default_opencode_session",c::flag(true)) }
   else if name=="copilot" {
     c::put(base,"headers",c::obj([("Copilot-Integration-Id",c::str("vscode-chat")),("Editor-Version",c::str("vscode/1.95.0"))]))
   } else { base }
@@ -299,6 +299,9 @@ fn provider_in_with(
   let selected = if model!="" { model } else { c::text(p,"default_model") }
   let mut exec = c::obj([("profile_id",c::str(name)),("protocol",c::str(protocol)),("model",c::str(selected)),
     ("base_url",c::field(p,"base_url")),("capabilities",caps),("limits",limits),("execution_revision",c::str("1")),("headers",headers)])
+  if c::enabled(defaults,"default_opencode_session") && !model_api::has_header(extra_headers,"x-opencode-session") {
+    exec=c::put(exec,"default_opencode_session",c::flag(true))
+  }
   let _ = c::selection(exec)?
   let entry = c::field(auth,name)
   let file = c::text(entry,"key_file")

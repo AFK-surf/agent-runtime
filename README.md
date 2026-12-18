@@ -146,7 +146,7 @@ Run `mar config path` to locate `config.toml`. The built-in providers are
 precedence over saved keys. Use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
 `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`,
 `MOONSHOT_API_KEY` or `KIMI_API_KEY`, `OPENCODE_GO_API_KEY` or
-`OPENCODE_API_KEY`. The OpenCode presets send `x-opencode-session: mar-<session id>`, one value per session; an explicit `headers` override in `config.toml` wins.
+`OPENCODE_API_KEY`. The OpenCode presets send `x-opencode-session: mar-<session id>`, one value per session that ends when you switch providers. A `x-opencode-session` header configured in `config.toml` (any case, any value) is sent as written instead.
 Configured `headers` merge with the preset headers and replace equal names.
 Ollama defaults to an anonymous local endpoint. Custom providers specify
 their token limits, protocol and endpoint. Set boolean flags in

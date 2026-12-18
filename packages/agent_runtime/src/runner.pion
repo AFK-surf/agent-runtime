@@ -76,14 +76,15 @@ fn finish(r : Runner,outcome : String,detail : String) -> Result[Unit,String] {
   Ok(())
 }
 
-// Standalone hosts expand the OpenCode preset placeholder to this session's ID,
-// so every request of the session (any purpose, after resume or retune) shares
-// one gateway session. Explicit overrides and `monoid-rpc/1` hosts pass through.
+// Standalone hosts give OpenCode preset executions (marked by the shell when
+// the header is not configured) one gateway session per runtime session, so
+// every request (any purpose, after resume or retune) shares `mar-<session id>`.
+// Configured headers, other executions and `monoid-rpc/1` hosts pass through.
 fn resolve_step_headers(r : Runner,execution : json::Json) -> json::Json {
   let id = r.log.state.session_id
-  if !c::enabled(r.options,"standalone") || id=="" { return execution }
-  let headers = c::field(execution,"headers")
-  if headers.get_str("x-opencode-session")!=Some("mar-{session_id}") { return execution }
+  if !c::enabled(r.options,"standalone") || !c::enabled(execution,"default_opencode_session") || id=="" { return execution }
+  let headers = match execution.get("headers") { Some(h) => if h.as_obj().is_some() { h } else { c::obj() }; None => c::obj() }
+  if m::has_header(headers,"x-opencode-session") { return execution }
   c::put(execution,"headers",c::put(headers,"x-opencode-session",c::str("mar-"+id)))
 }
 

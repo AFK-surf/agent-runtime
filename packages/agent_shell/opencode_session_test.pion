@@ -1,0 +1,73 @@
+import "agent_core" as c
+import "agent_runtime" as runtime
+import "agent_testkit" as kit
+import "agent_tools" as tools
+import "fs"
+import "json"
+
+// config.toml -> options -> open_session -> ModelPort, with virtual ports.
+
+fn oc_prompt(n : Int64) -> c::Request {
+  let value = n.to_string()
+  let params = c::obj([("input_id",c::num(n)),("host_turn_id",c::str("turn")),("request_id",c::str(value)),
+    ("content_hash",c::str(c::content_hash(value))),("text",c::str(value))])
+  c::Request::{method:"prompt",id:c::num(n),params:params}
+}
+
+fn oc_turn(v : kit::Virtual,r : runtime::Runner,n : Int64) -> Result[json::Json,String] {
+  r.handle(oc_prompt(n))?
+  let sent = c::field(c::field(v.models[v.models.length()-1],"execution"),"headers")
+  let answer = c::obj([("assistant_text",c::str("ok")),("provider_calls",c::arr([])),("usage",c::obj([("input_tokens",c::num(10L))]))])
+  r.model_done(c::text(r.log.state.active_step,"step_id"),Ok(answer))?
+  r.drive()?
+  Ok(sent)
+}
+
+fn oc_options(w : World,root : String,provider : String) -> Result[json::Json,String] {
+  let opts = options(w,root,c::obj([("provider",c::str(provider)),("cwd",c::str(root)),("no_agents_md",c::flag(true))]))?
+  Ok(c::put(c::put(opts,"data_dir",c::str("/data")),"workspace",c::str("/work")))
+}
+
+fn oc_session(w : World,root : String,v : kit::Virtual) -> Result[(String,json::Json),String] {
+  let r = runtime::open_session(v.ports(),oc_options(w,root,"opencode-go")?,tools::registry(c::obj()))?
+  let sent = oc_turn(v,r,1L)?
+  let id = r.log.state.session_id
+  r.log.close()
+  Ok((id,sent))
+}
+
+fn oc_case(w : World,root : String) -> Result[Unit,String] {
+  store_auth(w,root,"opencode-go","api_key","go-fixture-value")?
+  store_auth(w,root,"openai","api_key","openai-fixture-value")?
+  fs::write_file(w,root+"/config.toml","[providers.opencode-go]\nheaders={X-Trace='on'}\n".to_bytes())?
+  let v = kit::virtual()
+  let (id1,one) = oc_session(w,root,v)?
+  let (id2,two) = oc_session(w,root,v)?
+  if id1==id2 || c::text(one,"x-opencode-session")!="mar-"+id1 || c::text(two,"x-opencode-session")!="mar-"+id2 ||
+  c::text(one,"X-Trace")!="on" { return Err("per-session header: "+c::encode(one)+" "+c::encode(two)) }
+  // Resume, then switch to a provider without the mark.
+  let resumed = runtime::open_session(v.ports(),c::put(oc_options(w,root,"opencode-go")?,"session_id",c::str(id1)),tools::registry(c::obj()))?
+  if c::text(oc_turn(v,resumed,2L)?,"x-opencode-session")!="mar-"+id1 { return Err("resumed header") }
+  let openai = c::field(oc_options(w,root,"openai")?,"execution")
+  let _ = resumed.retune(c::obj([("execution",openai),("reason",c::str("model_change"))]),resumed.registry)?
+  let switched = oc_turn(v,resumed,3L)?
+  resumed.log.close()
+  if switched.get("x-opencode-session").is_some() { return Err("header survives a provider switch: "+c::encode(switched)) }
+  for key in ["x-opencode-session","X-Opencode-Session"] {
+    fs::write_file(w,root+"/config.toml",("[providers.opencode-go]\nheaders={"+key+"='mar-{session_id}'}\n").to_bytes())?
+    let (_,sent) = oc_session(w,root,kit::virtual())?
+    if !sent.eq(c::obj([(key,c::str("mar-{session_id}"))])) { return Err("configured literal "+key+": "+c::encode(sent)) }
+  }
+  Ok(())
+}
+
+test "opencode_session_header_from_config_to_model_port" (w : World) {
+  match fs::create_temp_dir(w,fs::temp_dir(w),"mar-opencode-session-*") {
+    Ok(dir) => {
+      let result = oc_case(w,dir)
+      let _ = fs::remove_all(w,dir)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}

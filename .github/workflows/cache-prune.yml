@@ -30,6 +30,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
+      - name: Record job start time
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       # Always run the trusted script from main, whatever ref dispatched the run.
       - uses: actions/checkout@v5
         with:
@@ -44,3 +47,12 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
         run: python3 -B .github/scripts/prune_caches.py
+
+      - name: Warn if job exceeded 60s budget
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "CI elapsed: ${elapsed}s"
+          if [ "$elapsed" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::prune took ${elapsed}s (budget 60s)"
+          fi

@@ -104,7 +104,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    timeout-minutes: ${{ startsWith(matrix.platform, 'windows-') && 5 || 3 }}
+    timeout-minutes: 3
     env:
       TAG: ${{ needs.verify-tag.outputs.tag }}
       PLATFORM: ${{ matrix.platform }}
@@ -156,9 +156,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pion/git
-          key: pion-git-${{ runner.os == 'macOS' && 'darwin-' || runner.os == 'Windows' && format('{0}-', matrix.cas) || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
+          key: pion-git-${{ runner.os == 'macOS' && 'darwin-' || runner.os == 'Windows' && 'windows-x64-' || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('**/pion.lock', '**/pion.toml') }}
           restore-keys: |
-            pion-git-${{ runner.os == 'macOS' && 'darwin-' || runner.os == 'Windows' && format('{0}-', matrix.cas) || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-
+            pion-git-${{ runner.os == 'macOS' && 'darwin-' || runner.os == 'Windows' && 'windows-x64-' || '' }}v1-${{ hashFiles('TOOLCHAIN') }}-
 
       - name: Restore Pion CAS
         uses: actions/cache/restore@v4

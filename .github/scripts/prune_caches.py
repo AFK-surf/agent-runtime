@@ -27,9 +27,9 @@ from datetime import datetime, timedelta, timezone
 
 MAIN_REF = "refs/heads/main"
 
-# Every cache key prefix written or read by .github/workflows/ci.yml and
-# release.yml. The linux-arm64 and windows-arm64 families are only restored by
-# release.yml today.
+# Every cache key prefix written or read by .github/workflows/ci.yml,
+# release.yml, and .github/actions/windows-pion/action.yml. The linux-arm64 and
+# windows-arm64 families are only restored by release.yml today.
 KNOWN_PREFIXES = (
     "pion-cas-linux-x64-v1-",
     "pion-cas-linux-arm64-v1-",
@@ -43,6 +43,8 @@ KNOWN_PREFIXES = (
     "pion-toolchain-linux-x64-v1-",
     "pion-toolchain-linux-arm64-v1-",
     "pion-toolchain-darwin-arm64-v1-",
+    "msys2-ucrt64-v1-",
+    "msys2-clangarm64-v1-",
 )
 
 KEEP_PER_GROUP = 2

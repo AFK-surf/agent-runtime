@@ -152,6 +152,8 @@ class UnknownPrefixTest(unittest.TestCase):
         self.assertEqual(pc.family_of("pion-git-v1-x"), "pion-git-v1-")
         self.assertEqual(pc.family_of("pion-git-windows-x64-v1-x"), "pion-git-windows-x64-v1-")
         self.assertEqual(pc.family_of("pion-cas-windows-arm64-v1-x"), "pion-cas-windows-arm64-v1-")
+        self.assertEqual(pc.family_of("msys2-ucrt64-v1-x"), "msys2-ucrt64-v1-")
+        self.assertEqual(pc.family_of("msys2-clangarm64-v1-x"), "msys2-clangarm64-v1-")
         self.assertIsNone(pc.family_of("pion-git-v2-x"))
 
 
@@ -161,6 +163,8 @@ class WindowsFamilyTest(unittest.TestCase):
         "pion-cas-windows-arm64-v1-",
         "pion-git-windows-x64-v1-",
         "pion-git-windows-arm64-v1-",
+        "msys2-ucrt64-v1-",
+        "msys2-clangarm64-v1-",
     )
 
     def test_windows_families_are_known(self):

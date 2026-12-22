@@ -187,7 +187,8 @@ jobs:
         shell: pwsh
         run: |
           $zip = "mar-$env:TAG-$env:PLATFORM.zip"
-          Compress-Archive -Path dist/bin/mar.exe -DestinationPath "dist/$zip"
+          python .github/scripts/package.py "dist/$zip" dist/bin/mar.exe
+          if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }
           $hash = (Get-FileHash "dist/$zip" -Algorithm SHA256).Hash
           "$hash  $zip" | Set-Content dist/SHA256SUMS -Encoding ascii
           ./scripts/install.ps1 -Version $env:TAG -FromDir dist -Dir "$env:RUNNER_TEMP/mar"
@@ -209,11 +210,11 @@ jobs:
           if [ "$PION_BUILD_SHA" != "$(cat TOOLCHAIN)" ]; then echo "Expected the pinned Pion toolchain" >&2; exit 1; fi
           mkdir -p dist/bin
           if [ "$RUNNER_OS" = Linux ]; then
-            CC=musl-gcc pionc build --release --strip --locked --target "$TARGET" packages/agent_cli -o dist/bin/mar
+            PION_NO_FAST_LD=1 CC=musl-gcc pionc build --release --strip --locked --target "$TARGET" packages/agent_cli -o dist/bin/mar
             pionc diag deps dist/bin/mar --static
             sh scripts/check-cli-links.sh --static dist/bin/mar
           else
-            pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar
+            MACOSX_DEPLOYMENT_TARGET=15.0 pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar
             sh scripts/check-cli-links.sh dist/bin/mar
           fi
           ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
@@ -221,7 +222,7 @@ jobs:
       - name: Package
         if: runner.os != 'Windows'
         run: |
-          tar -czf "dist/mar-$TAG-$PLATFORM.tar.gz" -C dist/bin mar
+          python3 .github/scripts/package.py "dist/mar-$TAG-$PLATFORM.tar.gz" dist/bin/mar
           ls -l dist
 
       - uses: actions/upload-artifact@v4

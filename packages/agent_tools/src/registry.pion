@@ -105,10 +105,15 @@ fn check_policy(r : ToolRegistry,name : String,args : json::Json,depth : Int) ->
 
 pub fn authorize(r : ToolRegistry,known : json::Json,name : String,args : json::Json = json::Json::Null) -> Result[Unit,String] {
   check_policy(r,name,args,0)?
-  let version = c::text(c::field(r.definitions,name),"version")
+  let def = c::field(r.definitions,name)
+  let version = c::text(def,"version")
   if version=="" { return Err("Unknown tool") }
   if name!="tool.help" && !c::compatible(known,c::ToolVersion::{name:name,version:version}) {
     return Err("Tool version changed. Call tool.help before retrying.")
+  }
+  let schema = c::field(def,"parameters")
+  if schema.as_obj().is_some() && !args.is_null() {
+    validate_arguments(name,schema,args)?
   }
   Ok(())
 }

@@ -792,3 +792,24 @@ fn output_budget_case() -> Result[Unit,String] {
 test "runtime_conversation_output_budget" {
   if output_budget_case() is Err(e) { panic(e) }
 }
+
+fn mcp_schema_reject_case() -> Result[Unit,String] {
+  let v = virtual()
+  let reg = tools::registry(c::obj())
+  let schema = c::decode(#|{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}},"required":["to"],"additionalProperties":false}|#).unwrap_or(c::obj())
+  tools::mount(reg,c::obj([("name",c::str("stillfail")),("url",c::str("http://127.0.0.1:9999/mcp")),("token",c::str("tok"))]),[c::obj([("name",c::str("chat_post")),("description",c::str("post")),("inputSchema",schema)])])
+  let r = runtime::open_session(v.ports(),config(),reg)?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("stillfail.chat_post",c::obj([("thread",c::str("CHAT/1")),("text",c::str("hi"))]),0L)))?
+  require(v.jobs.length()==0,"invalid MCP args must be rejected locally without dispatching to server")
+  let entry = tool_entry(r,"stillfail.chat_post")
+  let err = c::text(c::field(entry,"data"),"error")
+  require(c::text(entry,"outcome")=="Failed","failed locally")
+  require(err.contains("missing required parameter \"to\"") && err.contains("unknown parameter \"thread\""),"schema error detail: "+err)
+  r.log.close()
+  Ok(())
+}
+
+test "runner_rejects_invalid_mcp_arguments_locally" {
+  if mcp_schema_reject_case() is Err(e) { panic(e) }
+}

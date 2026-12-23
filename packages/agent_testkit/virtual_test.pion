@@ -796,7 +796,7 @@ test "runtime_conversation_output_budget" {
 fn mcp_schema_reject_case() -> Result[Unit,String] {
   let v = virtual()
   let reg = tools::registry(c::obj())
-  let schema = c::decode(#|{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}},"required":["to"],"additionalProperties":false}|#).unwrap_or(c::obj())
+  let schema = c::decode("{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"to\"],\"additionalProperties\":false}").unwrap_or(c::obj())
   tools::mount(reg,c::obj([("name",c::str("stillfail")),("url",c::str("http://127.0.0.1:9999/mcp")),("token",c::str("tok"))]),[c::obj([("name",c::str("chat_post")),("description",c::str("post")),("inputSchema",schema)])])
   let r = runtime::open_session(v.ports(),config(),reg)?
   r.handle(input("prompt",1L))?

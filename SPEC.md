@@ -368,7 +368,7 @@ Provider 侧工具列表由 `agent_model::tool_definitions(entries)` 纯函数�
 - 带 `Mcp-Session-Id` 请求收到 404 时，清除旧 ID 并重新执行一次 `initialize`、`notifications/initialized` 和原请求，失败则上报 `tools_lost`。连接断开时禁止重放副作用。`isError` 的文本块或无文本时序列化的 content 经脱敏和截断（4096 字节）后进入失败结果的 `data.error`。
 - `retune` 立即移除被撤销的服务与工具，保留仍获授权的存活目录，异步发现完成后原子切换。冷恢复后首次启用 MCP 的调参在落盘后应答，随后首轮模型步骤等待当前目录发现完成。等待期间照常接收输入并响应 `status` 和取消请求，不消费输入或误报移除。共用调度器限制首次发现总时长为 10 秒，超时取消发现并报告 `tools_lost`，以可用目录继续，过期发现结果不得覆盖新目录。后续热更新不阻塞模型步骤。
 - **不可达上报**：MCP 端点连接拒绝/断开时，向宿主上报 `tools_lost` 事件（对齐宿主 `RuntimeEvent::toolsLost`）。
-- **硬权限门禁**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重宿主的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，无 `arguments` 时允许省略 `name` 或以空名列举，带名称时仅允许查阅策略准许的目标说明。显式非字符串名称或有参数却缺少目标时拒绝。实际调用递归校验写权限，最多八层。
+- **硬权限门禁与本地 Schema 校验**：`ToolRegistry` 按调用上下文角色执行工具白名单/黑名单拦截——在子任务或显式 `policy.deny_speaks` 上下文中，`SPEAKS` 类工具在进入 `ToolExecutor` 前即被硬拒绝，包括 Slack、飞书写操作。单独 `host_isolated` 不禁止 `chat_state`、`chat_create` 或 `session_send`，始终尊重宿主的工具列表和 `policy.deny`。对 `station_tool` 包装的目标与其参数递归执行同一权限检查，无 `arguments` 时允许省略 `name` 或以空名列举，带名称时仅允许查阅策略准许的目标说明。显式非字符串名称或有参数却缺少目标时拒绝。实际调用递归校验写权限，最多八层。权限与版本检查通过后，凡已注册对象形式 JSON `inputSchema` 的 MCP 工具，`authorize` 在派发到远端 MCP 服务前按其 schema 在本地校验 `arguments`（含 `required`、`additionalProperties: false`、`type`、`enum`、`const` 及嵌套 `properties`/`items`/`allOf`），发现缺失必填参数、未知参数或类型/枚举错误时直接本地拒收并列出具体参数名，绝不转发到 station 或远端 MCP 服务。
 
 ### 8.4 受监督 `ToolExecutor`（`[TOOL-10]`..`[TOOL-12]`、`[TOOL-14]`）
 - 一批 `ToolInvocation` 落盘后并发派发到独立受监督工作线程，不设全局工具并发名额；

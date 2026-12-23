@@ -997,3 +997,58 @@ test "shell_run_cwd_is_resolved_once" (w : World) {
   require(resolve_shell_cwd(w,dir+"/missing").is_err() && resolve_shell_cwd(w,dir+"/missing/..").is_err() && resolve_shell_cwd(w,dir+"/real/sub/f").is_err() && resolve_shell_cwd(w,"").unwrap_or("x")=="","missing cwd fails, empty stays empty")
   let _ = fs::remove_all(w,dir)
 }
+
+test "mcp_schema_validation_rejects_missing_required_and_unknown_params" {
+  let schema = c::decode("{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"all_done\",\"need_human\",\"waiting\"]},\"seconds\":{\"type\":\"integer\"},\"files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"card\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"assignee\":{\"type\":\"string\"}},\"required\":[\"type\"],\"additionalProperties\":false}},\"required\":[\"to\"],\"additionalProperties\":false}").unwrap_or(c::obj())
+  let r = registry(c::obj())
+  mount(r,c::obj([("name",c::str("stillfail"))]),[c::obj([("name",c::str("chat_post")),("description",c::str("post")),("inputSchema",schema)])])
+  let known = c::field(r.catalog(),"versions")
+
+  // Valid minimal, optional-null, and full calls pass.
+  require(authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("text",c::str("hi"))])).is_ok(),"valid chat_post")
+  require(authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("text",c::str("hi")),("card",json::Json::Null)])).is_ok(),"optional null allowed")
+  let full = c::obj([("to",c::str("CHAT/1")),("text",c::str("hi")),("kind",c::str("waiting")),("seconds",c::num(30L)),("files",c::arr([c::str("/a.png")])),("card",c::obj([("type",c::str("options")),("assignee",c::str("reviewer"))]))])
+  require(authorize(r,known,"stillfail.chat_post",full).is_ok(),"valid full chat_post")
+
+  // Required null is rejected.
+  match authorize(r,known,"stillfail.chat_post",c::obj([("to",json::Json::Null)])) {
+    Err(msg) => require(msg.contains("invalid type for \"to\""),"null required to: "+msg)
+    Ok(_) => panic("expected error for required null")
+  }
+
+  // Missing required `to` + unknown `thread` reports both clearly.
+  let bad = authorize(r,known,"stillfail.chat_post",c::obj([("thread",c::str("CHAT/1")),("text",c::str("hi"))]))
+  match bad {
+    Err(msg) => {
+      require(msg.contains("missing required parameter \"to\""),"missing to: "+msg)
+      require(msg.contains("unknown parameter \"thread\""),"unknown thread: "+msg)
+    }
+    Ok(_) => panic("expected schema error for missing to and unknown thread")
+  }
+
+  // Wrong primitive type, enum, array item type, and nested object errors.
+  match authorize(r,known,"stillfail.chat_post",c::obj([("to",c::num(1L))])) {
+    Err(msg) => require(msg.contains("invalid type for \"to\""),"bad to type: "+msg)
+    Ok(_) => panic("expected type error")
+  }
+  match authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("kind",c::str("done"))])) {
+    Err(msg) => require(msg.contains("invalid value for \"kind\""),"bad enum: "+msg)
+    Ok(_) => panic("expected enum error")
+  }
+  match authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("files",c::arr([c::num(7L)]))])) {
+    Err(msg) => require(msg.contains("invalid type for \"files[0]\""),"bad array item: "+msg)
+    Ok(_) => panic("expected array item error")
+  }
+  match authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("card",c::obj([("bogus",c::flag(true))]))])) {
+    Err(msg) => {
+      require(msg.contains("missing required parameter \"card.type\""),"nested missing: "+msg)
+      require(msg.contains("unknown parameter \"card.bogus\""),"nested unknown: "+msg)
+    }
+    Ok(_) => panic("expected nested card error")
+  }
+
+  // Empty schema remains permissive.
+  mount(r,c::obj([("name",c::str("stillfail"))]),[c::obj([("name",c::str("echo")),("description",c::str("echo")),("inputSchema",c::obj())])])
+  let known2 = c::field(r.catalog(),"versions")
+  require(authorize(r,known2,"stillfail.echo",c::obj([("anything",c::str("ok"))])).is_ok(),"empty schema allows extra keys")
+}

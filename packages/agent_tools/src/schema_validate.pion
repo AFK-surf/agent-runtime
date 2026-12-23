@@ -1,0 +1,185 @@
+import "agent_core" as c
+import "json"
+
+let MAX_SCHEMA_DEPTH : Int = 32
+let MAX_SCHEMA_ERRORS : Int = 8
+
+fn json_type_name(value : json::Json) -> String {
+  match value {
+    json::Json::Null => "null"
+    json::Json::Bool(_) => "boolean"
+    json::Json::Int(_) => "integer"
+    json::Json::Float(_) | json::Json::BigNum(_) => "number"
+    json::Json::Str(_) => "string"
+    json::Json::Array(_) => "array"
+    json::Json::Object(_) => "object"
+  }
+}
+
+fn is_json_integer(value : json::Json) -> Bool {
+  match value {
+    json::Json::Int(_) => true
+    json::Json::Float(d) => {
+      if d != d || d < -9223372036854775808.0 || d >= 9223372036854775808.0 { return false }
+      d.to_int64().to_double() == d
+    }
+    json::Json::BigNum(s) => !s.contains(".") && !s.contains("e") && !s.contains("E")
+    _ => false
+  }
+}
+
+fn matches_type(expected : String, value : json::Json) -> Bool {
+  match expected {
+    "null" => value is json::Json::Null
+    "boolean" => value is json::Json::Bool(_)
+    "string" => value is json::Json::Str(_)
+    "array" => value is json::Json::Array(_)
+    "object" => value is json::Json::Object(_)
+    "integer" => is_json_integer(value)
+    "number" => match value {
+      json::Json::Int(_) | json::Json::Float(_) | json::Json::BigNum(_) => true
+      _ => false
+    }
+    _ => true
+  }
+}
+
+fn child_path(base : String, key : String) -> String {
+  if base == "" { key } else { base + "." + key }
+}
+
+fn push_err(errors : Array[String], msg : String) -> Unit {
+  if errors.length() < MAX_SCHEMA_ERRORS { errors.push(msg) }
+}
+
+fn validate_type(schema : json::Json, value : json::Json, path : String, errors : Array[String]) -> Bool {
+  match schema.get("type") {
+    None => true
+    Some(json::Json::Str(expected)) => {
+      if matches_type(expected, value) { return true }
+      let label = if path == "" { "arguments" } else { "\"" + path + "\"" }
+      push_err(errors, "invalid type for " + label + ": expected " + expected + ", got " + json_type_name(value))
+      false
+    }
+    Some(json::Json::Array(list)) => {
+      let names : Array[String] = []
+      for item in list {
+        if item.as_str() is Some(expected) {
+          if matches_type(expected, value) { return true }
+          names.push(expected)
+        }
+      }
+      if names.length() == 0 { return true }
+      let label = if path == "" { "arguments" } else { "\"" + path + "\"" }
+      push_err(errors, "invalid type for " + label + ": expected " + names.join("|") + ", got " + json_type_name(value))
+      false
+    }
+    _ => true
+  }
+}
+
+fn validate_value(schema : json::Json, value : json::Json, path : String, errors : Array[String], depth : Int) -> Unit {
+  if depth >= MAX_SCHEMA_DEPTH || errors.length() >= MAX_SCHEMA_ERRORS { return }
+  if schema is json::Json::Bool(allowed) {
+    if !allowed {
+      let label = if path == "" { "arguments" } else { "\"" + path + "\"" }
+      push_err(errors, "disallowed parameter " + label)
+    }
+    return
+  }
+  if schema.as_obj().is_none() || schema.get("$ref").is_some() { return }
+  if !validate_type(schema, value, path, errors) { return }
+  if schema.get("const") is Some(expected) && !value.eq(expected) {
+    let label = if path == "" { "arguments" } else { "\"" + path + "\"" }
+    push_err(errors, "invalid value for " + label + ": expected " + c::encode(expected))
+    return
+  }
+  if schema.get_array("enum") is Some(allowed) && allowed.length() > 0 {
+    let mut matched = false
+    for item in allowed {
+      if value.eq(item) { matched = true; break }
+    }
+    if !matched {
+      let choices : Array[String] = []
+      let limit = if allowed.length() > 8 { 8 } else { allowed.length() }
+      for i in 0..<limit { choices.push(c::encode(allowed[i])) }
+      let suffix = if allowed.length() > 8 { ", ..." } else { "" }
+      let label = if path == "" { "arguments" } else { "\"" + path + "\"" }
+      push_err(errors, "invalid value for " + label + ": expected one of " + choices.join(", ") + suffix)
+      return
+    }
+  }
+  if schema.get_array("allOf") is Some(subs) {
+    for sub in subs {
+      validate_value(sub, value, path, errors, depth + 1)
+      if errors.length() >= MAX_SCHEMA_ERRORS { return }
+    }
+  }
+  if value.as_obj() is Some(obj) {
+    let required_keys : Array[String] = []
+    if schema.get_array("required") is Some(req_list) {
+      for item in req_list {
+        if item.as_str() is Some(req_key) {
+          required_keys.push(req_key)
+          if obj.get(req_key).is_none() {
+            push_err(errors, "missing required parameter \"" + child_path(path, req_key) + "\"")
+            if errors.length() >= MAX_SCHEMA_ERRORS { return }
+          }
+        }
+      }
+    }
+    let props_obj = match schema.get("properties") {
+      Some(p) => p.as_obj()
+      None => None
+    }
+    let has_combinator = schema.get("patternProperties").is_some() || schema.get("anyOf").is_some() || schema.get("oneOf").is_some() || schema.get("allOf").is_some()
+    let forbid_extra = schema.get_bool("additionalProperties") == Some(false) && !has_combinator
+    let extra_schema = match schema.get("additionalProperties") {
+      Some(s) if s.as_obj().is_some() && !has_combinator => Some(s)
+      _ => None
+    }
+    for k in obj.keys() {
+      if errors.length() >= MAX_SCHEMA_ERRORS { return }
+      let full = child_path(path, k)
+      let known_prop = match props_obj {
+        Some(po) => po.get(k)
+        None => None
+      }
+      match known_prop {
+        Some(prop_schema) => {
+          if obj.get(k) is Some(prop_val) {
+            if prop_val.is_null() && !c::includes(required_keys, k) && prop_schema.get("const").is_none() { continue }
+            validate_value(prop_schema, prop_val, full, errors, depth + 1)
+          }
+        }
+        None => {
+          if forbid_extra {
+            push_err(errors, "unknown parameter \"" + full + "\"")
+          } else if extra_schema is Some(es) {
+            if obj.get(k) is Some(prop_val) {
+              validate_value(es, prop_val, full, errors, depth + 1)
+            }
+          }
+        }
+      }
+    }
+  } else if value.as_array() is Some(arr) {
+    if schema.get("items") is Some(item_schema) && (item_schema.as_obj().is_some() || item_schema is json::Json::Bool(_)) {
+      for i in 0..<arr.length() {
+        if errors.length() >= MAX_SCHEMA_ERRORS { return }
+        let idx_path = if path == "" { "[" + i.to_string() + "]" } else { path + "[" + i.to_string() + "]" }
+        validate_value(item_schema, arr[i], idx_path, errors, depth + 1)
+      }
+    }
+  }
+}
+
+/// Validates MCP tool arguments against the tool's registered JSON `inputSchema`
+/// before forwarding to the remote server.
+pub fn validate_arguments(tool : String, schema : json::Json, args : json::Json) -> Result[Unit, String] {
+  if schema.as_obj().is_none() { return Ok(()) }
+  let errors : Array[String] = []
+  validate_value(schema, args, "", errors, 0)
+  if errors.length() == 0 { return Ok(()) }
+  Err("invalid arguments for " + tool + ": " + errors.join("; ") + ". Call tool.help for the full schema.")
+}

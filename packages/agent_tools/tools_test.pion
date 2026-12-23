@@ -1007,7 +1007,7 @@ test "mcp_schema_validation_rejects_missing_required_and_unknown_params" {
   // Valid minimal, optional-null, and full calls pass.
   require(authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("text",c::str("hi"))])).is_ok(),"valid chat_post")
   require(authorize(r,known,"stillfail.chat_post",c::obj([("to",c::str("CHAT/1")),("text",c::str("hi")),("card",json::Json::Null)])).is_ok(),"optional null allowed")
-  let full = c::obj([("to",c::str("CHAT/1")),("text",c::str("hi")),("kind",c::str("waiting")),("seconds",c::num(30L)),("files",c::arr([c::str("/a.png")])),("card",c::obj([("type",c::str("options")),("assignee",c::str("a@example.com"))]))])
+  let full = c::obj([("to",c::str("CHAT/1")),("text",c::str("hi")),("kind",c::str("waiting")),("seconds",c::num(30L)),("files",c::arr([c::str("/a.png")])),("card",c::obj([("type",c::str("options")),("assignee",c::str("reviewer"))]))])
   require(authorize(r,known,"stillfail.chat_post",full).is_ok(),"valid full chat_post")
 
   // Required null is rejected.

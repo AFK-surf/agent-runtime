@@ -130,7 +130,7 @@ jobs:
       - name: Fetch the prebuilt Pion toolchain
         if: runner.os != 'Windows'
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@1794497e527d46f0caf541b466a480659815c533
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: fetch
           pion-rev: ${{ steps.pin.outputs.rev }}

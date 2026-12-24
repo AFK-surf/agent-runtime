@@ -21,11 +21,12 @@ struct Stream {
   mut error : json::Json
   mut done : Bool
   mut finish : String
+  mut saw_reasoning : Bool
 }
 
 fn stream(protocol : String,emit : (c::ModelEvent) -> Unit) -> Stream {
   Stream::{protocol:protocol,emit:emit,answer:StringBuilder::new(),reasoning:StringBuilder::new(),
-    signature:StringBuilder::new(),calls:[],context:[],usage:json::Json::Null,error:json::Json::Null,done:false,finish:""}
+    signature:StringBuilder::new(),calls:[],context:[],usage:json::Json::Null,error:json::Json::Null,done:false,finish:"",saw_reasoning:false}
 }
 
 fn accept(s : Stream,event : c::ModelEvent) -> Unit {
@@ -158,27 +159,38 @@ fn responses_event(s : Stream,e : json::Json) -> Unit {
 // `reasoning_content`, OpenRouter, vLLM and gpt-oss `reasoning`, some proxies
 // `reasoning_text`). Take only the first non-empty one so a proxy that echoes the
 // same delta under two names is not counted twice.
-/// The reasoning text of one Chat Completions `delta`: the first non-empty
+/// The reasoning text of one Chat Completions `delta`, plus whether any
+/// reasoning field carried a string value (even `""`): the first non-empty
 /// `reasoning_content` / `reasoning` / `reasoning_text` string, else the
 /// joined `reasoning_details[]` blocks (OpenRouter style: each object's
 /// non-empty `text`, or `summary` for `reasoning.summary`; non-objects and
 /// `reasoning.encrypted` are skipped). The array is read only when every
 /// string field is empty, so proxies that send both never count twice.
-fn chat_reasoning(delta : json::Json) -> String {
+fn chat_reasoning(delta : json::Json) -> (String,Bool) {
+  let mut saw = false
   for key in ["reasoning_content","reasoning","reasoning_text"] {
-    let value = c::text(delta,key)
-    if value!="" { return value }
+    if delta.get_str(key) is Some(value) {
+      saw=true
+      if value!="" { return (value,true) }
+    }
   }
   let out = StringBuilder::new()
   for item in delta.get_array("reasoning_details").unwrap_or([]) {
     if item.as_obj().is_none() { continue }
     let kind = c::text(item,"type")
     if kind=="reasoning.encrypted" { continue }
-    let text = c::text(item,"text")
-    if text!="" { out.write_string(text) }
-    else if kind=="reasoning.summary" { out.write_string(c::text(item,"summary")) }
+    if item.get_str("text") is Some(text) {
+      saw=true
+      if text!="" { out.write_string(text); continue }
+    }
+    if kind=="reasoning.summary" {
+      if item.get_str("summary") is Some(summary) {
+        saw=true
+        out.write_string(summary)
+      }
+    }
   }
-  out.to_string()
+  (out.to_string(),saw)
 }
 
 fn chat_event(s : Stream,e : json::Json) -> Unit {
@@ -187,7 +199,8 @@ fn chat_event(s : Stream,e : json::Json) -> Unit {
     let delta = c::field(choice,"delta")
     if c::text(delta,"role")=="assistant" { accept(s,c::ModelEvent::MessageStart(c::text(e,"id"))) }
     if c::text(delta,"content")!="" { accept(s,c::ModelEvent::TextDelta(c::text(delta,"content"))) }
-    let reasoning = chat_reasoning(delta)
+    let (reasoning,saw) = chat_reasoning(delta)
+    if saw { s.saw_reasoning=true }
     if reasoning!="" { accept(s,c::ModelEvent::ReasoningDelta(reasoning)) }
     for call in c::items(delta,"tool_calls") {
       let i = c::count(call,"index").to_int()
@@ -273,7 +286,7 @@ fn completed(s : Stream,secrets : Array[String] = []) -> json::Json {
       calls.push(c::put(c::put(call,"arguments",c::str("{}")),"blocked",c::flag(true)))
     } else { calls.push(c::put(call,"arguments",c::str(raw))) }
   }
-  if s.protocol=="openai_chat_completions" && s.reasoning.length()>0 {
+  if s.protocol=="openai_chat_completions" && (s.reasoning.length()>0 || s.saw_reasoning) {
     s.context.push(block("reasoning_content",s.reasoning.to_string()))
   }
   c::obj([("assistant_text",c::str(s.answer.to_string())),("provider_calls",c::arr(calls)),

@@ -704,3 +704,139 @@ test "responses_incomplete_output_limit_is_a_truncated_completion" (w : World) {
   require(ingest(s,"{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}"),"stops")
   require(s.done && s.error.is_null() && s.finish=="max_output_tokens","codex truncated completion")
 }
+
+fn chat_exec(mode : String,reasoning_cap : Bool) -> json::Json {
+  let e = c::put(execution("openai_chat_completions"),"thinking",c::obj([("mode",c::str(mode))]))
+  if reasoning_cap { c::put(e,"capabilities",c::obj([("reasoning_content",c::flag(true))])) } else { e }
+}
+
+fn runtime_notice_entries(id : String) -> Array[json::Json] {
+  let call = c::obj([("invocation_id",c::str(id)),("tool",c::str("runtime.notice")),("runtime_generated",c::flag(true)),
+    ("action",c::str("Runtime update")),("arguments",c::obj())])
+  [
+    c::obj([("role",c::str("assistant")),("assistant_text",c::str("")),("runtime_generated",c::flag(true)),("invocations",c::arr([call]))]),
+    c::obj([("role",c::str("tool")),("invocation_id",c::str(id)),("tool",c::str("runtime.notice")),
+      ("runtime_generated",c::flag(true)),("data",c::obj([("notice",c::str("late result"))]))])
+  ]
+}
+
+test "chat_thinking_infers_reasoning_content_from_history_and_capability" {
+  let user = c::obj([("role",c::str("user")),("content",c::str("go"))])
+  let prior_call = c::obj([("invocation_id",c::str("c1")),("tool",c::str("shell.run")),("action",c::str("ls")),
+    ("arguments",c::obj([("command",c::str("ls"))]))])
+  let prior_tool = c::obj([("role",c::str("tool")),("invocation_id",c::str("c1")),("tool",c::str("shell.run")),
+    ("outcome",c::str("Succeeded")),("data",c::obj([("exit_code",c::num(0L)),("path",c::str("/w/l")),("tail",c::str("ok"))]))])
+  let reasoned = c::obj([("role",c::str("assistant")),("assistant_text",c::str("")),("invocations",c::arr([prior_call])),
+    ("provider_context",c::arr([c::obj([("type",c::str("reasoning_content")),("text",c::str("prior thought"))])]))])
+  let bare_call_inv = c::obj([("invocation_id",c::str("c2")),("tool",c::str("shell.run")),("action",c::str("pwd")),
+    ("arguments",c::obj([("command",c::str("pwd"))]))])
+  let bare_call = c::obj([("role",c::str("assistant")),("assistant_text",c::str("")),("invocations",c::arr([bare_call_inv]))])
+  let null_reason_call = c::put(bare_call,"provider_context",c::arr([c::obj([("type",c::str("reasoning_content")),("text",json::Json::Null)])]))
+  let plain_text = c::obj([("role",c::str("assistant")),("assistant_text",c::str("intermediate note"))])
+  let reasoned_plain = c::put(plain_text,"provider_context",c::arr([c::obj([("type",c::str("reasoning_content")),("text",c::str("plain thought"))])]))
+  let bare_tool = c::obj([("role",c::str("tool")),("invocation_id",c::str("c2")),("tool",c::str("shell.run")),
+    ("outcome",c::str("Succeeded")),("data",c::obj([("exit_code",c::num(0L)),("path",c::str("/w/l2")),("tail",c::str("/w"))]))])
+  let notice = runtime_notice_entries("late-c1")
+  let custom_notice = c::put(notice[0],"provider_context",c::arr([c::obj([("type",c::str("reasoning_content")),("text",c::str("own reasoning"))])]))
+
+  // (a) thinking.mode == "off" + historical reasoning_content -> runtime_generated notice gets the update text.
+  let entries_a = [user,reasoned,prior_tool,notice[0],notice[1]]
+  let msgs_a = c::items(wire(chat_exec("off",false),entries_a,"Conversation",false),"messages")
+  require(msgs_a[1].get_str("reasoning_content")==Some("prior thought"),"history reasoning preserved")
+  require(msgs_a[3].get_str("reasoning_content")==Some("Receive the runtime update."),"runtime_generated filled when thinking inferred from history")
+
+  // Own provider_context on a runtime_generated entry must never be overwritten.
+  let msgs_own = c::items(wire(chat_exec("off",false),[user,custom_notice,notice[1]],"Conversation",false),"messages")
+  require(msgs_own[1].get_str("reasoning_content")==Some("own reasoning"),"own provider_context kept over fallback")
+
+  // (b) thinking.mode == "off" + historical reasoning_content + tools == true ->
+  // historical plain-text assistant (even across user turns) and tool_calls missing reasoning_content get ""; existing values stay untouched.
+  let entries_b = [user,plain_text,user,reasoned_plain,user,reasoned,prior_tool,bare_call,bare_tool,null_reason_call,bare_tool]
+  let body_b = wire(chat_exec("off",false),entries_b,"Conversation",false)
+  require(body_b.get("tools").is_some(),"tools enabled for Conversation")
+  let msgs_b = c::items(body_b,"messages")
+  require(msgs_b[1].get_str("reasoning_content")==Some(""),"plain text assistant across user turns filled when tools present")
+  require(msgs_b[3].get_str("reasoning_content")==Some("plain thought"),"existing plain text reasoning_content preserved")
+  require(msgs_b[5].get_str("reasoning_content")==Some("prior thought"),"reasoned tool turn kept")
+  require(msgs_b[7].get_str("reasoning_content")==Some(""),"missing reasoning_content on tool_calls filled with empty string")
+  require(msgs_b[9].get_str("reasoning_content")==Some(""),"non-string provider_context text falls back to empty string")
+
+  // Without tools (disabled or Compaction), plain-text assistant without reasoning_content is not synthesized,
+  // while tool_calls and runtime_generated still get filled and existing reasoning_content stays preserved.
+  let entries_no_tools = [user,plain_text,user,reasoned_plain,user,bare_call,bare_tool,notice[0],notice[1]]
+  for body_nt in [wire(chat_exec("off",false),entries_no_tools,"Conversation",true),
+    wire(chat_exec("off",false),entries_no_tools,"Compaction",false)] {
+    require(body_nt.get("tools").is_none(),"tools omitted")
+    let msgs_nt = c::items(body_nt,"messages")
+    require(msgs_nt[1].get("reasoning_content").is_none(),"plain text assistant stays clean without tools")
+    require(msgs_nt[3].get_str("reasoning_content")==Some("plain thought"),"existing plain text reasoning_content kept without tools")
+    require(msgs_nt[5].get_str("reasoning_content")==Some(""),"tool_calls still filled without tools")
+    require(msgs_nt[7].get_str("reasoning_content")==Some("Receive the runtime update."),"runtime_generated still filled without tools")
+  }
+
+  // Explicit capabilities.reasoning_content or thinking.mode != "off" also activates fill without prior history.
+  for exec in [chat_exec("off",true),chat_exec("effort",false)] {
+    let entries_cap = [user,plain_text,user,bare_call,bare_tool,notice[0],notice[1]]
+    let msgs_cap = c::items(wire(exec,entries_cap,"Conversation",false),"messages")
+    require(msgs_cap[1].get_str("reasoning_content")==Some(""),"plain text filled with tools under active thinking")
+    require(msgs_cap[3].get_str("reasoning_content")==Some(""),"tool_calls filled under active thinking")
+    require(msgs_cap[5].get_str("reasoning_content")==Some("Receive the runtime update."),"notice filled under active thinking")
+  }
+
+  // (c) thinking.mode == "off" + no capability + no valid history reasoning_content -> zero injection even with tools.
+  let entries_c = [user,plain_text,bare_call,bare_tool,notice[0],notice[1]]
+  let body_c = wire(chat_exec("off",false),entries_c,"Conversation",false)
+  require(body_c.get("tools").is_some() && !c::encode(body_c).contains("reasoning_content"),"non-thinking model receives no reasoning_content even with tools")
+  let entries_null = [user,null_reason_call,bare_tool,notice[0],notice[1]]
+  let body_null = wire(chat_exec("off",false),entries_null,"Conversation",false)
+  require(body_null.get("tools").is_some() && !c::encode(body_null).contains("reasoning_content"),"non-string reasoning_content does not trigger thinking mode")
+}
+
+test "chat_stream_records_empty_reasoning_content" {
+  // (d) Explicit empty string reasoning fields still persist reasoning_content: "" without waking idle timeout or emitting deltas.
+  let frames = [
+    "{\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning\":\"\"}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_text\":\"\"}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"\"}]}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"\"}]}}]}"
+  ]
+  for frame in frames {
+    let mut deltas = 0
+    let s = stream("openai_chat_completions",fn(ev : c::ModelEvent) -> Unit {
+      if ev is c::ModelEvent::ReasoningDelta(_) { deltas+=1 }
+    })
+    require(model_step(s,frame) is StreamStep::Wait,"empty reasoning keeps waiting: "+frame)
+    require(deltas==0,"no empty ReasoningDelta emitted: "+frame)
+    let ctx = c::items(completed(s),"provider_context")
+    require(ctx.length()==1 && c::text(ctx[0],"type")=="reasoning_content" && ctx[0].get_str("text")==Some(""),
+      "empty reasoning_content recorded: "+frame)
+  }
+
+  // Null, non-string, empty array and encrypted-only frames do not set saw_reasoning.
+  for frame in [
+    "{\"choices\":[{\"delta\":{\"reasoning_content\":null,\"reasoning\":123,\"reasoning_text\":[]}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_details\":[]}}]}",
+    "{\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"x\"}]}}]}"
+  ] {
+    let s = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+    require(model_step(s,frame) is StreamStep::Wait,"ignored frame keeps waiting: "+frame)
+    require(c::items(completed(s),"provider_context").length()==0,"ignored frame records no provider_context: "+frame)
+  }
+
+  // Round-trip: an empty reasoning_content recorded by stream activates thinking_active when mode is "off".
+  let empty_stream = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+  let _ = model_step(empty_stream,"{\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}")
+  let empty_assistant = c::put(completed(empty_stream),"role",c::str("assistant"))
+  let notice = runtime_notice_entries("late-e1")
+  let msgs = c::items(wire(chat_exec("off",false),[empty_assistant,notice[0],notice[1]],"Conversation",false),"messages")
+  require(msgs[0].get_str("reasoning_content")==Some(""),"empty reasoning_content round-tripped")
+  require(msgs[1].get_str("reasoning_content")==Some("Receive the runtime update."),"empty reasoning_content activates thinking fallback")
+
+  // Empty delta followed by real reasoning preserves the real reasoning once.
+  let mixed = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+  let _ = model_step(mixed,"{\"choices\":[{\"delta\":{\"reasoning_content\":\"\"}}]}")
+  let _ = model_step(mixed,"{\"choices\":[{\"delta\":{\"reasoning_content\":\"real\"}}]}")
+  let mixed_ctx = c::items(completed(mixed),"provider_context")
+  require(mixed_ctx.length()==1 && mixed_ctx[0].get_str("text")==Some("real"),"real reasoning kept once after empty delta")
+}

@@ -309,9 +309,11 @@ pub fn run_request(w : World,fs : FileSystem,execution : json::Json,body : json:
   if reply.status>=300 || !s.error.is_null() {
     let data = c::decode(reply.body).unwrap_or(c::obj())
     let err = if s.error.is_null() { c::field(data,"error") } else { s.error }
-    let code = c::text(err,"code",c::text(err,"type","provider_error"))
-    let msg = safe_detail(c::text(err,"message"),headers,execution)
-    return Err(c::redact_json(failure(reply.status,code,reply.request_id,msg,data.get("usage").unwrap_or(s.usage),c::text(err,"type")),secrets))
+    let code = error_code_text(err)
+    let embedded = error_http_status(err)
+    let status = if reply.status>=200 && reply.status<300 && embedded!=0 { embedded } else { reply.status }
+    let msg = safe_detail(error_message_text(err),headers,execution)
+    return Err(c::redact_json(failure(status,code,reply.request_id,msg,data.get("usage").unwrap_or(s.usage),c::text(err,"type")),secrets))
   }
   if !s.done { return Err(failure(0,"network",c::redact(reply.request_id,secrets),"Response stream incomplete",s.usage)) }
   Ok(c::redact_json(completed(s,secrets),secrets))

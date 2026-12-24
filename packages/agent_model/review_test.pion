@@ -31,17 +31,48 @@ test "review_meter_cross_protocol" {
 }
 
 test "review_classification" {
-  for pair in [("overloaded_error","overloaded"),("internal_error","overloaded"),("rate_limit_exceeded","rate_limit"),
-    ("invalid_api_key","auth"),("string_above_max_length","context")] {
+  for pair in [("overloaded_error","overloaded"),("internal_error","overloaded"),("internal_server_error","overloaded"),
+    ("bad_gateway","overloaded"),("gateway_timeout","overloaded"),("upstream_error","overloaded"),
+    ("rate_limit_exceeded","rate_limit"),("invalid_api_key","auth"),("string_above_max_length","context")] {
     let (code,reason) = pair
     let e = failure(200,code,"","provider",json::Json::Null)
     require(c::text(e,"failure_reason")==reason && c::enabled(e,"retryable")==c::includes(["rate_limit","overloaded"],reason),code)
   }
+  for msg in ["Internal Server Error","Bad Gateway","Service Unavailable","Gateway Timeout","Temporarily Unavailable"] {
+    let e = failure(200,"provider_error","",msg,json::Json::Null)
+    require(c::text(e,"failure_reason")=="overloaded" && c::enabled(e,"retryable"),msg)
+    let bad = failure(400,"invalid_request_error","",msg,json::Json::Null)
+    require(c::text(bad,"failure_reason")=="model" && !c::enabled(bad,"retryable"),"400 "+msg)
+  }
+  let embedded_500 = failure(200,"500","","Internal Server Error",json::Json::Null)
+  require(c::count(embedded_500,"status_code")==500L && c::text(embedded_500,"failure_reason")=="overloaded" && c::enabled(embedded_500,"retryable"),"embedded 500")
   for code in ["denied","refused","blocked"] {
     require(c::text(failure(403,code,"","",json::Json::Null),"failure_reason")==code,code)
   }
   let quota = failure(402,"","","",json::Json::Null)
   require(c::text(quota,"failure_reason")=="rate_limit" && !c::enabled(quota,"retryable"),"no quota")
+}
+
+test "in_stream_error_classification" (w : World) {
+  let cases = [
+    ("data: {\"error\":{\"code\":500,\"message\":\"Internal Server Error\"}}\n\n",500L,"overloaded",true,"500","Internal Server Error"),
+    ("data: {\"error\":{\"code\":502,\"message\":\"Bad Gateway\"}}\n\n",502L,"overloaded",true,"502","Bad Gateway"),
+    ("data: {\"error\":{\"status\":503,\"message\":\"Service Unavailable\"}}\n\n",503L,"overloaded",true,"provider_error","Service Unavailable"),
+    ("data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}\n\n",429L,"rate_limit",true,"429","Rate limit exceeded"),
+    ("data: {\"error\":{\"code\":402,\"message\":\"Insufficient credits\"}}\n\n",402L,"rate_limit",false,"402","Insufficient credits"),
+    ("data: {\"error\":{\"code\":400,\"message\":\"Bad request\"}}\n\n",400L,"model",false,"400","Bad request"),
+    ("data: {\"error\":{\"message\":\"Internal Server Error\"}}\n\n",200L,"overloaded",true,"provider_error","Internal Server Error"),
+    ("data: {\"error\":\"Internal Server Error\"}\n\n",200L,"overloaded",true,"provider_error","Internal Server Error")
+  ]
+  for item in cases {
+    let (frame,want_status,want_reason,want_retry,want_code,want_msg) = item
+    sse_peer(w,frame,0,0,"",fn(base : String) -> Unit {
+      let result = run_request(w,no_files(),timed_execution("openai_chat_completions",base),c::obj(),cancellation(),fn(_ : c::ModelEvent) -> Unit { () })
+      require(result is Err(e) && c::count(e,"status_code")==want_status && c::text(e,"failure_reason")==want_reason &&
+        c::enabled(e,"retryable")==want_retry && c::text(e,"provider_code")==want_code && c::text(e,"message")==want_msg,
+        "in-stream error "+frame)
+    })
+  }
 }
 
 test "review_chat_limits" {

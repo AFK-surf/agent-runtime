@@ -298,7 +298,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
 ### 6.3 毫秒级取消与结构化错误分类（`[RETRY-01]`、`[RETRY-02]`）
 - TCP 与 TLS 共用 `net::WakeHandle`，收到 `cancel` 时立刻调用 `net::waker_wake` 中断握手或读写等待，在 `< 50 ms` 内结束请求并释放连接，绝不出现第三方 CLI 挂死 46 分钟无视取消的事故。
 - 错误直接输出结构化 `FailureReason`（与宿主逐项对应：`auth` / `refused` / `blocked` / `denied` / `rate_limit` / `overloaded` / `network` / `context` / `model`），携带 `status_code`、`provider_code`、`request_id` 与失败前已收到的真实 `usage`。
-- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 402 或供应商 code/type 为 `insufficient_quota`、`quota_exceeded` 时优先上报不可重试的 `rate_limit`，包括 HTTP 429，由宿主换号。其余 429 均为可重试的 `rate_limit`，即使文案包含 too many tokens 也不触发压缩。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由宿主处理。临时限流、过载、普通 429、529、5xx 和网络中断按上限退避重试。
+- HTTP 错误与 200 流内错误均按供应商 code、type 和消息分类。流内错误（外层 HTTP 2xx）若 `error.code` 或 `error.status` 为 400–599 整数或纯数字串，将其提升为有效 `status_code` 参与分类；字符串型 `error` 取其文本作为错误消息。保留清洗后的错误消息（至多 512 字节）。隐藏凭据路径、凭据值、认证头、Cookie 和头名包含 token、secret、key、auth 的敏感头值（含去掉 Bearer 的值）。保留普通版本头等诊断信息。HTTP 402 或供应商 code/type 为 `insufficient_quota`、`quota_exceeded` 时优先上报不可重试的 `rate_limit`，包括 HTTP 429，由宿主换号。其余 429 均为可重试的 `rate_limit`，即使文案包含 too many tokens 也不触发压缩。仅在 400、413 或 200 流内错误时从消息文案推断上下文溢出。明确的上下文错误码按 §5.2 维护，其他 400 直接失败。明确的 `blocked`、`refused`、`denied` 优先于通用 403 鉴权失败。401 和剩余 403 交由宿主处理。临时限流、过载（含 `internal_server_error`、`bad_gateway`、`gateway_timeout`、`upstream_error` 及 200 流内或 5xx 下的 `internal server error` / `bad gateway` / `service unavailable` / `gateway timeout` / `temporarily unavailable` 文案）、普通 429、529、5xx 和网络中断按上限退避重试。
 
 ---
 

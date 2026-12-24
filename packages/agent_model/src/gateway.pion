@@ -66,24 +66,70 @@ fn matches(code : String,kind : String,options : Array[String]) -> Bool {
   c::includes(options,code) || c::includes(options,kind)
 }
 
+fn parse_http_status(text : String) -> Int {
+  let raw = text.trim().to_bytes()
+  if raw.length()!=3 { return 0 }
+  let mut n = 0
+  for i in 0..3 {
+    let b = raw[i].to_int()
+    if b<48 || b>57 { return 0 }
+    n=n*10+(b-48)
+  }
+  if n>=400 && n<600 { n } else { 0 }
+}
+
+fn error_http_status(err : json::Json) -> Int {
+  for key in ["code","status"] {
+    if err.get_i64(key) is Some(n) && n>=400L && n<600L { return n.to_int() }
+  }
+  for key in ["code","status"] {
+    if err.get_str(key) is Some(v) {
+      let n = parse_http_status(v)
+      if n!=0 { return n }
+    }
+  }
+  0
+}
+
+fn error_code_text(err : json::Json) -> String {
+  if err.get_str("code") is Some(v) && v!="" { return v }
+  if err.get_i64("code") is Some(n) { return n.to_string() }
+  if err.get_str("type") is Some(v) && v!="" { return v }
+  "provider_error"
+}
+
+fn error_message_text(err : json::Json) -> String {
+  if err.as_str() is Some(v) { return v }
+  c::text(err,"message")
+}
+
+fn transient_server_text(detail : String) -> Bool {
+  for marker in ["internal server error","bad gateway","service unavailable","gateway timeout","temporarily unavailable"] {
+    if detail.contains(marker) { return true }
+  }
+  false
+}
+
 pub fn failure(status : Int,code : String,request_id : String,message : String,usage : json::Json,kind : String = "") -> json::Json {
-  let quota = status==402 || matches(code,kind,["insufficient_quota","quota_exceeded"])
+  let embedded = if status>=200 && status<300 { parse_http_status(code) } else { 0 }
+  let effective = if embedded!=0 { embedded } else { status }
+  let quota = effective==402 || matches(code,kind,["insufficient_quota","quota_exceeded"])
   let detail = http::ascii_lower(message)
-  let check_text = status==400 || status==413 || status==200
-  let reason = if quota || status==429 { c::FailureReason::RateLimit }
+  let check_text = effective==400 || effective==413 || effective==200
+  let reason = if quota || effective==429 { c::FailureReason::RateLimit }
   else if overflow(code,if check_text { message } else { "" }) || overflow(kind,"") { c::FailureReason::Context }
   else if matches(code,kind,["content_filter","blocked"]) { c::FailureReason::Blocked }
   else if matches(code,kind,["refused"]) { c::FailureReason::Refused }
   else if matches(code,kind,["denied","permission_error"]) { c::FailureReason::Denied }
-  else if status==401 || status==403 || matches(code,kind,["authentication_error","invalid_api_key","credential_expired","invalid_auth"]) { c::FailureReason::Auth }
+  else if effective==401 || effective==403 || matches(code,kind,["authentication_error","invalid_api_key","credential_expired","invalid_auth"]) { c::FailureReason::Auth }
   else if matches(code,kind,["rate_limit_error","rate_limit_exceeded"]) || detail.contains("rate limit exceeded") { c::FailureReason::RateLimit }
-  else if (status>=500 && status<600) || matches(code,kind,["overloaded_error","overloaded","server_error","internal_error","api_error","service_unavailable"]) || detail.contains("overloaded") { c::FailureReason::Overloaded }
-  else if status==0 { c::FailureReason::Network }
+  else if (effective>=500 && effective<600) || matches(code,kind,["overloaded_error","overloaded","server_error","internal_error","internal_server_error","api_error","service_unavailable","bad_gateway","gateway_timeout","upstream_error"]) || detail.contains("overloaded") || (((effective>=200 && effective<300) || effective>=500) && transient_server_text(detail)) { c::FailureReason::Overloaded }
+  else if effective==0 { c::FailureReason::Network }
   else { c::FailureReason::Model }
-  let retry = status!=400 && !quota && (reason is c::FailureReason::RateLimit || reason is c::FailureReason::Overloaded ||
+  let retry = effective!=400 && !quota && (reason is c::FailureReason::RateLimit || reason is c::FailureReason::Overloaded ||
     (reason is c::FailureReason::Network && code=="network"))
   c::obj([("stage",c::str("provider")),("failure_reason",c::str(c::failure_name(reason))),("retryable",c::flag(retry)),
-    ("status_code",c::num(status.to_int64())),("provider_code",c::str(code)),("request_id",c::str(request_id)),
+    ("status_code",c::num(effective.to_int64())),("provider_code",c::str(code)),("request_id",c::str(request_id)),
     ("message",c::str(c::prefix(message,512))),("usage",usage)])
 }
 

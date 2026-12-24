@@ -1,8 +1,20 @@
 import "agent_core" as c
 import "json"
 
+fn entries_have_reasoning_content(entries : Array[json::Json]) -> Bool {
+  for entry in entries {
+    if c::text(entry,"role")!="assistant" { continue }
+    for item in c::items(entry,"provider_context") {
+      if c::text(item,"type")=="reasoning_content" && item.get_str("text").is_some() { return true }
+    }
+  }
+  false
+}
+
 fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
   let caps = c::field(execution,"capabilities")
+  let thinking = c::field(execution,"thinking")
+  let thinking_active = c::text(thinking,"mode","off")!="off" || c::enabled(caps,"reasoning_content") || entries_have_reasoning_content(entries)
   let system = if c::enabled(caps,"supports_developer_role") { "developer" } else { "system" }
   let messages : Array[json::Json] = []
   let images : Array[json::Json] = []
@@ -31,11 +43,14 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
         if content(entry)=="" { msg=c::put(msg,"content",json::Json::Null) }
         msg=c::put(msg,"tool_calls",c::arr(calls))
       }
-      if c::enabled(entry,"runtime_generated") && c::text(c::field(execution,"thinking"),"mode","off")!="off" {
-        msg=c::put(msg,"reasoning_content",c::str("Receive the runtime update."))
-      }
       for item in c::items(entry,"provider_context") {
-        if c::text(item,"type")=="reasoning_content" { msg=c::put(msg,"reasoning_content",c::field(item,"text")) }
+        if c::text(item,"type")=="reasoning_content" {
+          if item.get_str("text") is Some(text) { msg=c::put(msg,"reasoning_content",c::str(text)) }
+        }
+      }
+      if thinking_active && msg.get("reasoning_content").is_none() && (tools || c::enabled(entry,"runtime_generated") || calls.length()>0) {
+        let fallback = if c::enabled(entry,"runtime_generated") { "Receive the runtime update." } else { "" }
+        msg=c::put(msg,"reasoning_content",c::str(fallback))
       }
       messages.push(msg)
     } else { messages.push(message("user",c::str(content(entry)))) }
@@ -47,7 +62,6 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
   let key = if c::enabled(caps,"use_max_completion_tokens") { "max_completion_tokens" } else { "max_tokens" }
   let limited = c::put(base,key,c::field(c::field(execution,"limits"),"max_output_tokens"))
   let mut out = c::put(c::put(limited,"messages",c::arr(result)),"stream_options",c::obj([("include_usage",c::flag(true))]))
-  let thinking = c::field(execution,"thinking")
   if c::text(thinking,"mode")=="effort" { out=c::put(out,"reasoning_effort",c::field(thinking,"value")) }
   if tools {
     let defs : Array[json::Json] = []

@@ -14,7 +14,7 @@ into `~/.local/bin`. The script checks every archive against the release
 curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh | sh
 # Pin a release or choose the directory:
 curl -fsSL https://raw.githubusercontent.com/AFK-surf/agent-runtime/main/scripts/install.sh |
-  sh -s -- --version v0.1.16 --dir "$HOME/.local/bin"
+  sh -s -- --version v0.1.17 --dir "$HOME/.local/bin"
 ```
 
 `--from-dir DIR` installs from downloaded release files. `MAR_VERSION`

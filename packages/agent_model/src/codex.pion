@@ -2,7 +2,8 @@ import "agent_core" as c
 import "json"
 
 fn codex(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
-  let body = responses(base,execution,entries,tools)
+  let mut body = responses(base,execution,entries,tools)
+  if c::service_tier(execution) is Some(tier) { body=c::put(body,"service_tier",c::str(tier)) }
   let address = c::text(execution,"base_url")
   if address.starts_with("wss://") || address.starts_with("ws://") {
     return c::put(c::remove_keys(body,["stream"]),"type",c::str("response.create"))

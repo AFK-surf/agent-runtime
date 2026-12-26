@@ -1,0 +1,80 @@
+import "agent_core" as c
+import "json"
+import "websocket" as ws
+
+fn tiered(execution : json::Json) -> json::Json { c::put(execution,"service_tier",c::str("priority")) }
+
+test "service_tier_codex_wire" {
+  let entries = [message("system",c::str("stable")),message("user",c::str("hello"))]
+  for base in ["https://example.com","wss://example.com/responses"] {
+    let standard = c::put(execution("openai_codex_responses"),"base_url",c::str(base))
+    for purpose in ["Conversation","Compaction","Handoff"] {
+      let plain = wire(standard,entries,purpose,false)
+      let fast = wire(tiered(standard),entries,purpose,false)
+      require(plain.get("service_tier").is_none(),base+" "+purpose+": standard sends no tier")
+      require(c::text(fast,"service_tier")=="priority",base+" "+purpose+": fast sends the tier")
+      require(c::remove_keys(fast,["service_tier"]).eq(plain),base+" "+purpose+": nothing else changes")
+    }
+  }
+  for protocol in ["anthropic_messages","openai_responses","openai_chat_completions"] {
+    let plain = execution(protocol)
+    require(wire(tiered(plain),entries,"Conversation",false).eq(wire(plain,entries,"Conversation",false)),protocol+": unchanged")
+  }
+}
+
+test "service_tier_usage_follows_the_request" {
+  let step = c::obj([("step_id",c::str("attempt")),("purpose",c::str("Conversation")),("started_at_ms",c::num(12L))])
+  let reported = fn(tier : String) -> json::Json { c::obj([("input_tokens",c::num(30L)),("service_tier",c::str(tier))]) }
+  let codex = execution("openai_codex_responses")
+  // What the provider reports is never copied, in either direction.
+  let fast = meter(reported("default"),tiered(codex),step,100L)
+  require(c::text(fast,"service_tier")=="priority","fast request recorded")
+  let standard = meter(reported("priority"),codex,step,100L)
+  require(standard.get("service_tier").is_none(),"standard request has no tier")
+  require(c::remove_keys(fast,["service_tier"]).eq(standard),"counts unchanged")
+  for protocol in ["anthropic_messages","openai_responses","openai_chat_completions"] {
+    require(meter(reported("priority"),tiered(execution(protocol)),step,100L).get("service_tier").is_none(),protocol+": no tier")
+  }
+}
+
+/// Runs one Codex request over a loopback WebSocket and returns the frame the
+/// provider received.
+fn codex_frame(w : World,fast : Bool) -> json::Json {
+  let listener = tcp_listen(w,"127.0.0.1",0)
+  let received : Channel[String] = Channel::new(1)
+  let base = "ws://127.0.0.1:"+tcp_local_port(w,listener).to_string()+"/responses"
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      let fd = tcp_accept(w,listener)
+      let mut frame = ""
+      if ws::parse_client_handshake(read_header(w,fd)) is Ok(handshake) {
+        let _ = tcp_write(w,fd,ws::build_server_handshake(handshake.key,None))
+        let decoder = ws::Decoder::new(ws::Role::Server,65536)
+        while frame=="" {
+          let chunk = tcp_read(w,fd,65536)
+          if chunk=="" { break }
+          decoder.feed(chunk.to_bytes())
+          if decoder.next_message() is Ok(Some(ws::Message::Text(raw))) { frame=raw }
+        }
+        let done = c::obj([("type",c::str("response.completed")),("response",c::obj())])
+        let _ = tcp_write(w,fd,ws::encode_message(ws::Message::Text(c::encode(done)),None).to_string())
+      }
+      let _ = received.send(frame)
+      tcp_close(w,fd)
+    })
+    let standard = c::put(c::put(execution("openai_codex_responses"),"base_url",c::str(base)),"auth",c::obj([("kind",c::str("none"))]))
+    let exec = if fast { tiered(standard) } else { standard }
+    let body = wire(exec,[message("user",c::str("hello"))],"Conversation",false)
+    let result = run_request(w,no_files(),exec,body,cancellation(),fn(_ : c::ModelEvent) -> Unit { () })
+    require(result.is_ok(),"request completed")
+  })
+  tcp_close(w,listener)
+  c::decode(received.recv().unwrap_or("")).unwrap_or(json::Json::Null)
+}
+
+test "service_tier_codex_websocket_frame" (w : World) {
+  let fast = codex_frame(w,true)
+  require(c::text(fast,"type")=="response.create" && c::text(fast,"service_tier")=="priority","fast frame")
+  let standard = codex_frame(w,false)
+  require(c::text(standard,"type")=="response.create" && standard.get("service_tier").is_none(),"standard frame")
+}

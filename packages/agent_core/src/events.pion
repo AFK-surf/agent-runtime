@@ -127,5 +127,6 @@ pub struct Usage {
   pub reasoning_tokens : Int64
   pub context_tokens : Option[Int64]
   pub context_window : Option[Int64]
+  pub service_tier : Option[String]
   pub gen_ms : Int64
 }

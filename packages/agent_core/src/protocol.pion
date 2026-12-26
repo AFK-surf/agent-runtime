@@ -108,6 +108,12 @@ pub fn response(id : json::Json, result : Result[json::Json,String]) -> json::Js
 
 pub fn notification(kind : String, data : json::Json) -> json::Json { put(data,"event",str(kind)) }
 
+/// The tier a request asks for, where `priority` is Codex Fast. Validation, the
+/// request body and its usage all read it here.
+pub fn service_tier(execution : json::Json) -> Option[String] {
+  if text(execution,"protocol")=="openai_codex_responses" && text(execution,"service_tier")=="priority" { Some("priority") } else { None }
+}
+
 /// Whitelist the reproducible part of an execution. Auth and arbitrary headers
 /// belong to the running connection, never to a segment or a snapshot.
 pub fn selection(execution : json::Json) -> Result[json::Json,String] {
@@ -122,8 +128,9 @@ pub fn selection(execution : json::Json) -> Result[json::Json,String] {
   if !includes(["anthropic_messages","openai_responses","openai_codex_responses","openai_chat_completions"],text(execution,"protocol")) {
     return Err("Unsupported protocol")
   }
+  if execution.get("service_tier").is_some() && service_tier(execution).is_none() { return Err("Invalid service tier") }
   let mut safe = obj()
-  for key in ["profile_id","protocol","model","limits","thinking","capabilities","execution_revision"] {
+  for key in ["profile_id","protocol","model","limits","thinking","service_tier","capabilities","execution_revision"] {
     if execution.get(key).is_some() { safe = put(safe,key,field(execution,key)) }
   }
   Ok(safe)
@@ -215,6 +222,7 @@ pub fn usage_json(u : Usage) -> json::Json {
     ("output_tokens",num(u.output_tokens)),("reasoning_tokens",num(u.reasoning_tokens)),("gen_ms",num(u.gen_ms))])
   if u.context_tokens is Some(tokens) { out = put(out,"context_tokens",num(tokens)) }
   if u.context_window is Some(window) { out = put(out,"context_window",num(window)) }
+  if u.service_tier is Some(tier) { out = put(out,"service_tier",str(tier)) }
   out
 }
 

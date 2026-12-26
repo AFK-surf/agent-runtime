@@ -111,6 +111,12 @@ pub fn decide(s : SessionState,w : DecisionWorld) -> Decision {
       }
       return Decision::StartStep("Compaction")
     }
+    if s.reasoning_strip_pending {
+      if s.consecutive_provider_failures>=w.provider_retry_limit {
+        return Decision::FinishTurn("Failed",text(err,"message"))
+      }
+      return Decision::StartStep(text(s.last_step_failure,"purpose","Conversation"))
+    }
     if count(err,"status_code")==400L || !enabled(err,"retryable") || s.consecutive_provider_failures>=w.provider_retry_limit {
       return Decision::FinishTurn("Failed",text(err,"message"))
     }

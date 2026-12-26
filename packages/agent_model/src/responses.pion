@@ -28,6 +28,11 @@ fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json
     } else { input.push(message("user",c::str(content(entry)))) }
   }
   let mut out = c::put(c::put(c::put(base,"input",c::arr(input)),"instructions",c::str(instructions)),"store",c::flag(false))
+  let explicit_key = c::text(execution,"prompt_cache_key")
+  let cache_key = if explicit_key!="" { explicit_key } else { c::text(execution,"session_id") }
+  if cache_key!="" && out.get("prompt_cache_key").is_none() {
+    out=c::put(out,"prompt_cache_key",c::str(cache_key))
+  }
   if tools {
     let defs : Array[json::Json] = []
     for def in tool_definitions(entries) { defs.push(c::put(def,"type",c::str("function"))) }

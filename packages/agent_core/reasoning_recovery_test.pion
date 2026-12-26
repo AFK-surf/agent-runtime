@@ -1,0 +1,65 @@
+import "json"
+
+fn require_rc(ok : Bool,msg : String) -> Unit {
+  if !ok { panic(msg) }
+}
+
+fn rc_session(protocol : String) -> SessionState {
+  let sel = obj([("protocol",str(protocol)),("model",str("test")),
+    ("limits",obj([("context_window",num(65536L)),("max_output_tokens",num(1024L))]))])
+  let tools = obj([("descriptions",obj()),("versions",obj()),("stateful",obj())])
+  let created = obj([("session_id",str("01ARZ3NDEKTSV4RRFFQ69G5FAV")),("created_at_ms",num(1L)),
+    ("selection",sel),("system_prompt",str("rules")),("workspace",str("/work")),
+    ("context_config",obj()),("initial_tools",tools)])
+  fold(initial_state(),SessionEvent::SessionCreated(created))
+}
+
+test "invalid_encrypted_content_detection_and_snapshot_compat" {
+  let by_code = obj([("status_code",num(400L)),("provider_code",str("invalid_encrypted_content")),("message",str("bad"))])
+  require_rc(is_invalid_encrypted_content(by_code),"matches by provider_code")
+  let by_msg1 = obj([("status_code",num(400L)),("provider_code",str("invalid_request_error")),
+    ("message",str("The encrypted content for item rs_1 could not be verified."))])
+  let by_msg2 = obj([("status_code",num(400L)),("provider_code",str("")),
+    ("message",str("encrypted_content could not be decrypted"))])
+  let by_200 = obj([("status_code",num(200L)),("provider_code",str("invalid_encrypted_content")),("message",str("stream error"))])
+  require_rc(is_invalid_encrypted_content(by_msg1) && is_invalid_encrypted_content(by_msg2) && is_invalid_encrypted_content(by_200),"matches message and 200 stream error")
+  let unrelated_400 = obj([("status_code",num(400L)),("provider_code",str("invalid_request_error")),("message",str("bad parameter"))])
+  let auth_401 = obj([("status_code",num(401L)),("provider_code",str("invalid_encrypted_content")),("message",str("encrypted_content could not be verified"))])
+  require_rc(!is_invalid_encrypted_content(unrelated_400) && !is_invalid_encrypted_content(auth_401),"ignores unrelated 400 and non-400/200")
+
+  // Old snapshots without stripped_reasoning_before / reasoning_strip_pending migrate cleanly to 0 / false.
+  let s = rc_session("openai_responses")
+  let snap = match snapshot(s) { SessionEvent::Snapshot(v) => v; _ => obj() }
+  let legacy = put(snap,"state",remove_keys(field(snap,"state"),["stripped_reasoning_before","reasoning_strip_pending"]))
+  let migrated = match migrate_snapshot(legacy) {
+    Ok(v) => v
+    Err(e) => { panic(e); initial_state() }
+  }
+  require_rc(migrated.stripped_reasoning_before==0L && !migrated.reasoning_strip_pending,"legacy snapshot defaults")
+}
+
+test "stripped_reasoning_before_remaps_across_context_applied" {
+  let mut s = rc_session("openai_responses")
+  let reasoning = obj([("type",str("reasoning")),("encrypted_content",str("stale-cipher"))])
+  let fresh = obj([("type",str("reasoning")),("encrypted_content",str("fresh-cipher"))])
+  // entries[0]=system, [1]=user1, [2]=assistant1(stale), [3]=user2, [4]=assistant2(fresh)
+  let entries = [
+    s.entries[0],
+    obj([("role",str("user")),("content",str("u1"))]),
+    obj([("role",str("assistant")),("assistant_text",str("a1")),("provider_context",arr([reasoning]))]),
+    obj([("role",str("user")),("content",str("u2"))]),
+    obj([("role",str("assistant")),("assistant_text",str("a2")),("provider_context",arr([fresh]))])
+  ]
+  s=SessionState::{..s,entries:entries,stripped_reasoning_before:3L}
+  let projected = project(s,true)
+  require_rc(items(projected[2],"provider_context").length()==0,"index 2 stripped")
+  require_rc(items(projected[4],"provider_context").length()==1,"index 4 preserved")
+  // ContextApplied keeping [2, 5) maps old [2..5) -> new [2..5); old index 2 stays stripped, old index 4 stays fresh.
+  let applied = obj([("new_generation",num(2L)),("purpose",str("Compaction")),("document",str("summary")),
+    ("kept_range",obj([("start",num(2L)),("end",num(5L))])),("carried_tools",arr([])),("applied_at_ms",num(10L))])
+  let next = fold(s,SessionEvent::ContextApplied(applied))
+  require_rc(next.stripped_reasoning_before==3L,"remapped boundary: "+next.stripped_reasoning_before.to_string())
+  let next_proj = project(next,true)
+  require_rc(items(next_proj[2],"provider_context").length()==0,"kept stale entry stays stripped")
+  require_rc(items(next_proj[4],"provider_context").length()==1,"kept fresh entry stays intact")
+}

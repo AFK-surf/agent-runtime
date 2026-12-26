@@ -29,7 +29,7 @@ fn result_entry(inv : json::Json) -> json::Json {
 }
 
 fn begin_step(s : SessionState,e : json::Json) -> SessionState {
-  let next = SessionState::{..s,active_step:e,overview:put(s.overview,"steps",num(count(s.overview,"steps")+1L))}
+  let next = SessionState::{..s,active_step:e,reasoning_strip_pending:false,overview:put(s.overview,"steps",num(count(s.overview,"steps")+1L))}
   if text(e,"purpose") != "Conversation" { return next }
   let entries = s.entries.copy()
   let pending : Array[json::Json] = []
@@ -89,13 +89,27 @@ fn begin_step(s : SessionState,e : json::Json) -> SessionState {
     pending_continuation:false,answered:false}
 }
 
+fn strip_reasoning_context(entry : json::Json) -> json::Json {
+  if text(entry,"role")!="assistant" { return entry }
+  let ctx = items(entry,"provider_context")
+  if ctx.length()==0 { return entry }
+  let kept : Array[json::Json] = []
+  let mut stripped = false
+  for item in ctx {
+    if text(item,"type")=="reasoning" { stripped=true } else { kept.push(item) }
+  }
+  if !stripped { return entry }
+  put(entry,"provider_context",arr(kept))
+}
+
 pub fn project(s : SessionState,images : Bool) -> Array[json::Json] {
   let out : Array[json::Json] = []
-  for entry in s.entries {
-    if !images && items(entry,"images").length()>0 {
-      let body = obj([("result",field(entry,"data")),("notice",str("Image omitted. This model accepts text only."))])
-      out.push(put(remove_keys(entry,["images"]),"data",body))
-    } else { out.push(entry) }
+  for i,entry in s.entries {
+    let cur = if i.to_int64()<s.stripped_reasoning_before { strip_reasoning_context(entry) } else { entry }
+    if !images && items(cur,"images").length()>0 {
+      let body = obj([("result",field(cur,"data")),("notice",str("Image omitted. This model accepts text only."))])
+      out.push(put(remove_keys(cur,["images"]),"data",body))
+    } else { out.push(cur) }
   }
   out
 }

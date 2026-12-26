@@ -29,10 +29,21 @@ pub fn endpoint(execution : json::Json) -> String {
 pub fn credentials(fs : FileSystem,execution : json::Json) -> Result[json::Json,String] {
   let auth = c::field(execution,"auth")
   let kind = c::text(auth,"kind")
-  let anthropic = c::text(execution,"protocol")=="anthropic_messages"
+  let proto = c::text(execution,"protocol")
+  let anthropic = proto=="anthropic_messages"
   let mut headers = execution.get("headers").unwrap_or(c::obj())
   if anthropic && headers.get("anthropic-version").is_none() {
     headers = c::put(headers,"anthropic-version",c::str("2023-06-01"))
+  }
+  if proto=="openai_responses" || proto=="openai_codex_responses" {
+    let sid = c::text(execution,"session_id")
+    if sid!="" && !has_header(headers,"session-id") {
+      headers = c::put(headers,"session-id",c::str(sid))
+    }
+    let rid = c::text(execution,"request_id")
+    if rid!="" && !has_header(headers,"x-client-request-id") {
+      headers = c::put(headers,"x-client-request-id",c::str(rid))
+    }
   }
   let value = match kind {
     "none" => ""

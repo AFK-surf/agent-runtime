@@ -1,0 +1,186 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+import "json"
+
+fn proto_params(protocol : String,base_url : String,headers : json::Json) -> json::Json {
+  let exec = c::put(c::put(c::put(c::field(config(),"execution"),"protocol",c::str(protocol)),"base_url",c::str(base_url)),"headers",headers)
+  c::put(config(),"execution",exec)
+}
+
+fn encrypted_answer(tool : String,args : json::Json,cipher : String,text : String) -> json::Json {
+  let base = if tool=="" {
+    c::obj([("assistant_text",c::str(text)),("provider_calls",c::arr([])),("usage",c::obj([("input_tokens",c::num(37L))]))])
+  } else {
+    c::put(answer(tool,args,60L),"assistant_text",c::str(text))
+  }
+  let reasoning = c::obj([("type",c::str("reasoning")),("id",c::str("rs_"+cipher)),("encrypted_content",c::str(cipher))])
+  c::put(base,"provider_context",c::arr([reasoning]))
+}
+
+fn invalid_encrypted_400(by_code : Bool) -> json::Json {
+  if by_code {
+    m::failure(400,"invalid_encrypted_content","req-400","The encrypted content for item rs_stale could not be verified.",json::Json::Null)
+  } else {
+    m::failure(400,"invalid_request_error","req-400","Item encrypted_content could not be decrypted on this backend.",json::Json::Null)
+  }
+}
+
+fn body_has_reasoning(v : Virtual,i : Int,cipher : String) -> Bool {
+  for item in c::items(c::field(v.models[i],"body"),"input") {
+    if c::text(item,"type")=="reasoning" && (cipher=="" || c::text(item,"encrypted_content")==cipher) { return true }
+  }
+  false
+}
+
+fn affinity_case() -> Result[Unit,String] {
+  for proto in ["openai_responses","openai_codex_responses"] {
+    let v = virtual()
+    let base_url = if proto=="openai_codex_responses" { "wss://example.com/responses" } else { "https://example.com" }
+    let r = runtime::open_session(v.ports(),proto_params(proto,base_url,c::obj([("X-Trace",c::str("1"))])),tools::registry(c::obj()))?
+    let sid = r.log.state.session_id
+    r.handle(input("prompt",1L))?
+    let req0 = v.models[0]
+    let hdr0 = c::field(c::field(req0,"execution"),"headers")
+    let body0 = c::field(req0,"body")
+    let step0 = c::text(req0,"id")
+    require(c::text(body0,"prompt_cache_key")==sid,proto+": prompt_cache_key == session_id")
+    require(c::text(hdr0,"session-id")==sid && c::text(hdr0,"x-client-request-id")==step0 && c::text(hdr0,"X-Trace")=="1",
+      proto+": session-id and x-client-request-id headers")
+    if proto=="openai_codex_responses" {
+      require(c::text(body0,"type")=="response.create" && body0.get("stream").is_none(),"codex ws frame preserved")
+    }
+    reply(r,Ok(answer("",c::obj(),0L)))?
+    r.handle(input("prompt",2L))?
+    let req1 = v.models[1]
+    let hdr1 = c::field(c::field(req1,"execution"),"headers")
+    let step1 = c::text(req1,"id")
+    require(step1!=step0 && c::text(hdr1,"x-client-request-id")==step1 && c::text(hdr1,"session-id")==sid,
+      proto+": unique x-client-request-id per step")
+    reply(r,Ok(answer("",c::obj(),0L)))?
+    r.log.close()
+
+    // Custom headers (case-insensitive) are not overwritten.
+    let vc = virtual()
+    let custom = c::obj([("Session-Id",c::str("custom-session")),("X-Client-Request-Id",c::str("custom-req"))])
+    let rc = runtime::open_session(vc.ports(),proto_params(proto,base_url,custom),tools::registry(c::obj()))?
+    rc.handle(input("prompt",1L))?
+    let hc = c::field(c::field(vc.models[0],"execution"),"headers")
+    require(c::text(hc,"Session-Id")=="custom-session" && hc.get("session-id").is_none() &&
+      c::text(hc,"X-Client-Request-Id")=="custom-req" && hc.get("x-client-request-id").is_none(),
+      proto+": custom affinity headers preserved")
+    reply(rc,Ok(answer("",c::obj(),0L)))?
+    rc.log.close()
+  }
+
+  // Anthropic and Chat Completions do not receive prompt_cache_key or Responses affinity headers.
+  for proto in ["anthropic_messages","openai_chat_completions"] {
+    let v = virtual()
+    let r = runtime::open_session(v.ports(),proto_params(proto,"https://example.com",c::obj([("X-Trace",c::str("1"))])),tools::registry(c::obj()))?
+    r.handle(input("prompt",1L))?
+    let req = v.models[0]
+    let hdr = c::field(c::field(req,"execution"),"headers")
+    let body = c::field(req,"body")
+    require(body.get("prompt_cache_key").is_none(),proto+": no prompt_cache_key")
+    require(!m::has_header(hdr,"session-id") && !m::has_header(hdr,"x-client-request-id") && c::text(hdr,"X-Trace")=="1",
+      proto+": no responses affinity headers")
+    reply(r,Ok(answer("",c::obj(),0L)))?
+    r.log.close()
+  }
+  Ok(())
+}
+
+fn self_heal_case(by_code : Bool) -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  let sid = r.log.state.session_id
+  r.handle(input("prompt",1L))?
+  require(v.models.length()==1,"step 1 started")
+  // Step 1 completes with encrypted reasoning + a tool invocation.
+  reply(r,Ok(encrypted_answer("shell.run",c::obj([("command",c::str("echo ok"))]),"stale-cipher","checking")))?
+  require(v.jobs.length()==1,"tool dispatched")
+  let inv = c::field(v.jobs[0],"inv")
+  r.tool_done(tools::terminal(inv,"Succeeded",c::obj([("exit_code",c::num(0L)),("tail",c::str("ok")),("path",c::str("/log"))]),r.ports.clock.now()))?
+  r.drive()?
+  require(v.models.length()==2,"step 2 started after tool result")
+  require(body_has_reasoning(v,1,"stale-cipher"),"step 2 replays encrypted reasoning")
+
+  // Upstream rejects step 2 with HTTP 400 invalid_encrypted_content.
+  reply(r,Err(invalid_encrypted_400(by_code)))?
+  require(v.models.length()==3 && !r.log.state.active_turn.is_null(),"automatically retried step 2 after stripping reasoning")
+  require(!body_has_reasoning(v,2,""),"retried request stripped stale reasoning")
+  let retry_wire = c::encode(c::field(v.models[2],"body"))
+  require(retry_wire.contains("checking") && retry_wire.contains("function_call") && retry_wire.contains("function_call_output") && retry_wire.contains("echo ok"),
+    "assistant text, tool call, and tool output preserved 100%")
+
+  // Retry succeeds with a fresh reasoning item.
+  reply(r,Ok(encrypted_answer("",c::obj(),"fresh-cipher","all good")))?
+  require(r.log.state.active_turn.is_null() && c::text(r.log.state.last_turn_outcome,"outcome")=="Finished","turn 1 finished")
+
+  // Next turn (Turn 2) must not replay stale-cipher and must keep fresh-cipher.
+  r.handle(input("prompt",2L))?
+  require(v.models.length()==4,"turn 2 started")
+  require(!body_has_reasoning(v,3,"stale-cipher"),"turn 2 does not replay invalidated reasoning")
+  require(body_has_reasoning(v,3,"fresh-cipher"),"turn 2 keeps fresh reasoning")
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  require(r.log.state.active_turn.is_null() && c::text(r.log.state.last_turn_outcome,"outcome")=="Finished","turn 2 finished without second 400")
+
+  // Deterministic replay after reopen preserves stripped boundary.
+  let before = c::hash(c::event_json(c::snapshot(r.log.state)))
+  let proj_before = c::hash(c::arr(c::project(r.log.state,true)))
+  r.log.close()
+  let reopened = open(v,sid)?
+  require(c::hash(c::event_json(c::snapshot(reopened.log.state)))==before,"reopened snapshot matches")
+  require(c::hash(c::arr(c::project(reopened.log.state,true)))==proj_before,"reopened projection matches")
+  reopened.log.close()
+  Ok(())
+}
+
+fn bounded_failure_case() -> Result[Unit,String] {
+  // Case A: stripping once and still getting 400 fails cleanly without looping.
+  let v1 = virtual()
+  let r1 = open(v1,"")?
+  r1.handle(input("prompt",1L))?
+  reply(r1,Ok(encrypted_answer("shell.run",c::obj([("command",c::str("ls"))]),"stale-1","run")))?
+  let inv = c::field(v1.jobs[0],"inv")
+  r1.tool_done(tools::terminal(inv,"Succeeded",c::obj([("exit_code",c::num(0L)),("tail",c::str("a")),("path",c::str("/log"))]),r1.ports.clock.now()))?
+  r1.drive()?
+  require(v1.models.length()==2,"step 2 started")
+  reply(r1,Err(invalid_encrypted_400(true)))?
+  require(v1.models.length()==3,"one bounded retry")
+  reply(r1,Err(invalid_encrypted_400(true)))?
+  require(v1.models.length()==3 && r1.log.state.active_turn.is_null() && c::text(r1.log.state.last_turn_outcome,"outcome")=="Failed",
+    "second 400 after strip fails turn without infinite loop")
+  r1.log.close()
+
+  // Case B: 400 invalid_encrypted_content when no reasoning item was sent fails immediately with zero retries.
+  let v2 = virtual()
+  let r2 = open(v2,"")?
+  r2.handle(input("prompt",1L))?
+  require(v2.models.length()==1 && !body_has_reasoning(v2,0,""),"no reasoning sent")
+  reply(r2,Err(invalid_encrypted_400(true)))?
+  require(v2.models.length()==1 && r2.log.state.active_turn.is_null() && c::text(r2.log.state.last_turn_outcome,"outcome")=="Failed",
+    "no retry when request carried no reasoning")
+  r2.log.close()
+
+  // Case C: non-Responses protocol never retries on invalid_encrypted_content.
+  let v3 = virtual()
+  let r3 = runtime::open_session(v3.ports(),proto_params("anthropic_messages","https://example.com",c::obj()),tools::registry(c::obj()))?
+  r3.handle(input("prompt",1L))?
+  reply(r3,Ok(encrypted_answer("shell.run",c::obj([("command",c::str("ls"))]),"ignored","run")))?
+  let inv3 = c::field(v3.jobs[0],"inv")
+  r3.tool_done(tools::terminal(inv3,"Succeeded",c::obj([("exit_code",c::num(0L)),("tail",c::str("a")),("path",c::str("/log"))]),r3.ports.clock.now()))?
+  r3.drive()?
+  reply(r3,Err(invalid_encrypted_400(true)))?
+  require(v3.models.length()==2 && r3.log.state.active_turn.is_null() && c::text(r3.log.state.last_turn_outcome,"outcome")=="Failed",
+    "anthropic does not retry invalid_encrypted_content")
+  r3.log.close()
+  Ok(())
+}
+
+test "responses_affinity_and_invalid_encrypted_content_recovery" {
+  for result in [affinity_case(),self_heal_case(true),self_heal_case(false),bounded_failure_case()] {
+    if result is Err(e) { panic(e) }
+  }
+}

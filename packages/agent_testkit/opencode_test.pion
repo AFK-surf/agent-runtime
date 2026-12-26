@@ -6,7 +6,7 @@ import "json"
 // An execution as the shell builds it for an OpenCode preset without a
 // configured `x-opencode-session`.
 fn opencode_params(headers : json::Json,standalone : Option[Bool]) -> json::Json {
-  let exec = c::put(c::put(c::field(config(),"execution"),"headers",headers),"default_opencode_session",c::flag(true))
+  let exec = c::put(c::put(c::put(c::field(config(),"execution"),"protocol",c::str("openai_chat_completions")),"headers",headers),"default_opencode_session",c::flag(true))
   let params = c::put(config(),"execution",exec)
   match standalone { Some(flag) => c::put(params,"standalone",c::flag(flag)); None => params }
 }
@@ -86,7 +86,8 @@ fn opencode_passthrough_case() -> Result[Unit,String] {
   // Executions without the preset mark (custom providers, explicit clients) pass through.
   let v = virtual()
   let plain = c::put(config(),"standalone",c::flag(true))
-  let r = runtime::open_session(v.ports(),c::put(plain,"execution",c::put(c::field(config(),"execution"),"headers",trace())),tools::registry(c::obj()))?
+  let chat_exec = c::put(c::put(c::field(config(),"execution"),"protocol",c::str("openai_chat_completions")),"headers",trace())
+  let r = runtime::open_session(v.ports(),c::put(plain,"execution",chat_exec),tools::registry(c::obj()))?
   r.handle(input("prompt",1L))?
   reply(r,Ok(answer("",c::obj(),0L)))?
   r.log.close()

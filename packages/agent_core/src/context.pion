@@ -91,8 +91,13 @@ fn apply_context(s : SessionState,e : json::Json) -> SessionState {
   let range = field(e,"kept_range")
   let start = count(range,"start",s.entries.length().to_int64())
   let end = count(range,"end",s.entries.length().to_int64())
+  let mut next_stripped = 0L
   if start>=1L && start<end && end<=s.entries.length().to_int64() {
     for i in start.to_int()..end.to_int() { entries.push(s.entries[i]) }
+    if s.stripped_reasoning_before>start {
+      let capped = if s.stripped_reasoning_before<end { s.stripped_reasoning_before } else { end }
+      next_stripped=2L+(capped-start)
+    }
   }
   let pending : Array[json::Json] = []
   let carried : Array[json::Json] = []
@@ -110,5 +115,6 @@ fn apply_context(s : SessionState,e : json::Json) -> SessionState {
     generation:count(e,"new_generation"),entries:entries,pending_tools:pending,
     auto_wait:json::Json::Null,context_attempts:0L,token_anchor:json::Json::Null,last_step_failure:json::Json::Null,
     consecutive_overflow_compactions:if s.overflow_pending { s.consecutive_overflow_compactions+1L } else { s.consecutive_overflow_compactions },
-    overflow_pending:false,consecutive_provider_failures:0L,consecutive_output_truncations:0L,pending_continuation:still_cut,answered:false}
+    overflow_pending:false,consecutive_provider_failures:0L,consecutive_output_truncations:0L,pending_continuation:still_cut,
+    stripped_reasoning_before:next_stripped,reasoning_strip_pending:false,answered:false}
 }

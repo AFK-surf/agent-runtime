@@ -840,3 +840,45 @@ test "chat_stream_records_empty_reasoning_content" {
   let mixed_ctx = c::items(completed(mixed),"provider_context")
   require(mixed_ctx.length()==1 && mixed_ctx[0].get_str("text")==Some("real"),"real reasoning kept once after empty delta")
 }
+
+test "responses_and_codex_prompt_cache_key_and_affinity_headers" {
+  let sys = c::obj([("role",c::str("system")),("content",c::str("stable"))])
+  let user = c::obj([("role",c::str("user")),("content",c::str("hi"))])
+  // Without session_id/prompt_cache_key, prompt_cache_key is omitted.
+  for proto in ["openai_responses","openai_codex_responses"] {
+    let plain = execution(proto)
+    require(wire(plain,[sys,user],"Conversation",false).get("prompt_cache_key").is_none(),"absent without session_id: "+proto)
+    let with_sid = c::put(plain,"session_id",c::str("01TESTSESSION0000000000001"))
+    let body = wire(with_sid,[sys,user],"Conversation",false)
+    require(c::text(body,"prompt_cache_key")=="01TESTSESSION0000000000001","session_id populates prompt_cache_key: "+proto)
+    let with_explicit = c::put(with_sid,"prompt_cache_key",c::str("explicit-key"))
+    require(c::text(wire(with_explicit,[sys,user],"Conversation",false),"prompt_cache_key")=="explicit-key","explicit prompt_cache_key wins: "+proto)
+  }
+  // Codex WebSocket response.create preserves prompt_cache_key.
+  let ws_exec = c::put(c::put(execution("openai_codex_responses"),"base_url",c::str("wss://example.com/responses")),"session_id",c::str("01TESTSESSION0000000000002"))
+  let ws_body = wire(ws_exec,[sys,user],"Conversation",false)
+  require(c::text(ws_body,"type")=="response.create" && ws_body.get("stream").is_none() &&
+    c::text(ws_body,"prompt_cache_key")=="01TESTSESSION0000000000002","codex ws preserves prompt_cache_key")
+  // Anthropic and Chat Completions never receive prompt_cache_key or Responses affinity headers.
+  let no_fs = FileSystem::{
+    open_read_nofollow:fn(_ : String) -> Result[String,String] { Err("unused") },
+    read:fn(_ : String,_ : Int64,_ : Int) -> Result[Bytes,String] { Err("unused") },
+    size:fn(_ : String) -> Result[Int64,String] { Err("unused") },
+    write:fn(_ : String,_ : Bytes,_ : Bool) -> Result[Unit,String] { Err("unused") },
+    list:fn(_ : String) -> Result[Array[json::Json],String] { Err("unused") }
+  }
+  for proto in ["anthropic_messages","openai_chat_completions"] {
+    let exec = c::put(c::put(c::put(execution(proto),"session_id",c::str("01TESTSESSION0000000000003")),"request_id",c::str("step-1")),"auth",c::obj([("kind",c::str("none"))]))
+    require(wire(exec,[sys,user],"Conversation",false).get("prompt_cache_key").is_none(),"no prompt_cache_key on "+proto)
+    let hdrs = credentials(no_fs,exec).unwrap_or(c::obj())
+    require(!has_header(hdrs,"session-id") && !has_header(hdrs,"x-client-request-id"),"no affinity headers on "+proto)
+  }
+  // Credentials adds session-id / x-client-request-id for Responses/Codex without overriding custom headers.
+  let resp_exec = c::put(c::put(c::put(execution("openai_responses"),"session_id",c::str("01TESTSESSION0000000000004")),"request_id",c::str("step-4")),"auth",c::obj([("kind",c::str("none"))]))
+  let hdrs = credentials(no_fs,resp_exec).unwrap_or(c::obj())
+  require(c::text(hdrs,"session-id")=="01TESTSESSION0000000000004" && c::text(hdrs,"x-client-request-id")=="step-4","responses affinity headers")
+  let custom = c::put(resp_exec,"headers",c::obj([("Session-Id",c::str("custom-sid")),("X-Client-Request-Id",c::str("custom-rid"))]))
+  let custom_hdrs = credentials(no_fs,custom).unwrap_or(c::obj())
+  require(c::text(custom_hdrs,"Session-Id")=="custom-sid" && custom_hdrs.get("session-id").is_none() &&
+    c::text(custom_hdrs,"X-Client-Request-Id")=="custom-rid" && custom_hdrs.get("x-client-request-id").is_none(),"custom headers win case-insensitively")
+}

@@ -218,7 +218,8 @@ AFK-surf/agent-runtime/
 5. `active_turn != None` 且存在 `consecutive_provider_failures > 0`：
    - 主对话连续溢出已触发的压缩次数达到 `context_config.overflow_compaction_limit`（默认 2，0 表示禁用溢出压缩）时，再次溢出直接 `FinishTurn("Failed", "context_overflow_persisted")`。仅溢出引发的 `ContextApplied` 递增 `consecutive_overflow_compactions`，含无文档降级。摘要重试不重复计数。每次 `TurnStarted`（包括以同三元组恢复未消费输入）、主对话 `StepCompleted`、新输入或模型变更均将计数和待处理标记清零，凭据刷新不清零。快照保存计数和待处理溢出标记 `overflow_pending`，旧快照分别默认为 0 和 false。
    - 若 `failure_reason == Context` → compaction 先尝试独立摘要 `StartStep(Compaction)`，若摘要本身超限或为 handoff 则无文档降级 `ApplyContext(doc=None)`
-   - 其余 `status_code == 400` → `FinishTurn(Failed)`。上下文溢出优先匹配，压缩后必须改变请求内容，禁止原样重发（`[RETRY-02]`）。
+   - 若当前协议为 `openai_responses` 或 `openai_codex_responses`、主对话或交接步骤返回 `status_code == 400`（或 200 流内错误）且 `provider_code == "invalid_encrypted_content"`（或报错详情同时含 `encrypted_content`/`encrypted content` 与 `could not be verified`/`could not be decrypted`/`invalid`），且当前代次仍存在未剥离的 `reasoning` `provider_context` 条目（索引 `>= stripped_reasoning_before`）：折叠 `StepFailed` 时将 `stripped_reasoning_before` 推进至 `entries.length` 并置 `reasoning_strip_pending = true`（仅主对话；交接则放行重试由 `ContextFailed` 进入下一次尝试）；`decide` 在不超 `provider_retry_limit` 时立刻重试该步，`project` 对索引 `< stripped_reasoning_before` 的 `assistant` 条目剥离 `type == "reasoning"` 项，完整保留 `assistant_text`、`invocations`、`tool` 结果与 `user` 消息。`stripped_reasoning_before` 跨回合持久生效（`ContextApplied` 保留区间时按偏移重映射，快照保存该字段与 `reasoning_strip_pending`，旧快照分别默认为 `0` 和 `false`），后续新步骤产生的 `reasoning` 项照常重放；若当前请求未携带或已无未剥离的 `reasoning` 项，不重试并直接失败，保证有界收敛。
+   - 其余 `status_code == 400` → `FinishTurn(Failed)`。上下文溢出与失效加密推理剥离优先匹配，修复后必须改变请求内容，禁止原样重发（`[RETRY-02]`）。
    - 若不可重试或达重试上限（默认 10 次）→ `FinishTurn(Failed)`
    - 否则按退避计划 `Park` 后 `StartStep`
 6. 存在待消费输入或待交付工具结果或显式 `compact` 请求：
@@ -280,9 +281,10 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
    - 图片直接走 `tool_result` 内的 `image` base64 块。
 2. **`openai_responses`**（`POST /responses` + SSE）：
    - 原样保留 `reasoning` item（含 `encrypted_content`）至 `provider_context`；
+   - 当 `execution` 提供非空 `prompt_cache_key` 或 `session_id` 且请求体未显式设置 `prompt_cache_key` 时写入 `"prompt_cache_key"`；HTTP 请求在调用方 `headers` 未按大小写无关规则显式覆盖时补入 `session-id`（当前 `session_id`，非空时）与 `x-client-request-id`（当前 `step_id` / `request_id`，非空时），仅作会话/请求亲和标识，不含凭据，也不作用于 `anthropic_messages` 与 `openai_chat_completions`；
    - 图片走 `function_call_output` 的 `input_image`。
 3. **`openai_codex_responses`**（ChatGPT Codex 订阅协议，支持 SSE 及 WebSocket beta）：
-   - 遵循协议限制：不发送协议不支持的 `max_output_tokens` 字段（仅用于本地输入预算）；
+   - 遵循协议限制：不发送协议不支持的 `max_output_tokens` 字段（仅用于本地输入预算）；复用 `openai_responses` 的 `prompt_cache_key`（WebSocket `response.create` 同步保留）与 `session-id`/`x-client-request-id` 亲和头；
    - 取消时立即关闭并丢弃未完成 response 所在连接，防止串读旧帧。
 4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama）：
    - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，仅在启用工具且明确配置布尔值时发送 `parallel_tool_calls`；

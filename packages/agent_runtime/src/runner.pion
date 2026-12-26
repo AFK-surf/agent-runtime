@@ -79,13 +79,32 @@ fn finish(r : Runner,outcome : String,detail : String) -> Result[Unit,String] {
 // Standalone hosts give OpenCode preset executions (marked by the shell when
 // the header is not configured) one gateway session per runtime session, so
 // every request (any purpose, after resume or retune) shares `mar-<session id>`.
-// Configured headers, other executions and `monoid-rpc/1` hosts pass through.
-fn resolve_step_headers(r : Runner,execution : json::Json) -> json::Json {
+// Responses and Codex executions also receive session/request affinity fields
+// (`session_id`, `session-id`, `x-client-request-id`) unless overridden.
+fn resolve_step_headers(r : Runner,execution : json::Json,step_id : String) -> json::Json {
   let id = r.log.state.session_id
-  if !c::enabled(r.options,"standalone") || !c::enabled(execution,"default_opencode_session") || id=="" { return execution }
-  let headers = match execution.get("headers") { Some(h) => if h.as_obj().is_some() { h } else { c::obj() }; None => c::obj() }
-  if m::has_header(headers,"x-opencode-session") { return execution }
-  c::put(execution,"headers",c::put(headers,"x-opencode-session",c::str("mar-"+id)))
+  let mut out = execution
+  let mut headers = match out.get("headers") { Some(h) => if h.as_obj().is_some() { h } else { c::obj() }; None => c::obj() }
+  let mut changed = false
+  if c::enabled(r.options,"standalone") && c::enabled(out,"default_opencode_session") && id!="" && !m::has_header(headers,"x-opencode-session") {
+    headers=c::put(headers,"x-opencode-session",c::str("mar-"+id))
+    changed=true
+  }
+  let proto = c::text(out,"protocol")
+  if proto=="openai_responses" || proto=="openai_codex_responses" {
+    if id!="" && out.get("session_id").is_none() {
+      out=c::put(out,"session_id",c::str(id))
+    }
+    if id!="" && !m::has_header(headers,"session-id") {
+      headers=c::put(headers,"session-id",c::str(id))
+      changed=true
+    }
+    if step_id!="" && !m::has_header(headers,"x-client-request-id") {
+      headers=c::put(headers,"x-client-request-id",c::str(step_id))
+      changed=true
+    }
+  }
+  if changed { c::put(out,"headers",headers) } else { out }
 }
 
 fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -> Result[Unit,String] {
@@ -119,7 +138,7 @@ fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -
   let wire_exec = if step_max_out!=max_out {
     c::put(r.execution,"limits",c::put(limits,"max_output_tokens",c::num(step_max_out)))
   } else { r.execution }
-  let wire_exec = resolve_step_headers(r,wire_exec)
+  let wire_exec = resolve_step_headers(r,wire_exec,step_id)
   r.step_execution=wire_exec
   let body = m::wire(wire_exec,entries,purpose,c::enabled(r.registry.policy,"text_only"))
   r.ports.model.start(c::obj([("id",c::str(step_id)),("execution",wire_exec),("body",body),("purpose",c::str(purpose))]))
@@ -356,7 +375,8 @@ fn context_done(r : Runner,step : json::Json,result : Result[json::Json,json::Js
   let failed = c::obj([("generation",c::num(s.generation)),("purpose",c::str(purpose)),("message",c::str("Context request failed")),
     ("failed_at_ms",c::num(r.ports.clock.now()))])
   events.push(c::SessionEvent::ContextFailed(failed))
-  let permanent = result is Err(e) && (!c::enabled(e,"retryable") || c::text(e,"failure_reason")=="context")
+  let recoverable_reasoning = purpose=="Handoff" && result is Err(e) && c::is_invalid_encrypted_content(e) && c::has_replayable_reasoning(s)
+  let permanent = result is Err(e) && !recoverable_reasoning && (!c::enabled(e,"retryable") || c::text(e,"failure_reason")=="context")
   if permanent || s.context_attempts+1L>=c::count(s.context_config,"context_attempt_limit",3L) { apply(r,purpose,"",events)?; return Ok(Some(false)) }
   r.log.commit(events)?
   Ok(None)

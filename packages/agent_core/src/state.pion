@@ -12,6 +12,8 @@ pub struct SessionState {
   pub overflow_pending : Bool
   pub consecutive_output_truncations : Int64
   pub pending_continuation : Bool
+  pub stripped_reasoning_before : Int64
+  pub reasoning_strip_pending : Bool
   pub context_attempts : Int64
   pub confirmation_attempts : Int64
   pub end_confirmation : Bool
@@ -54,6 +56,8 @@ pub fn initial_state() -> SessionState {
     overflow_pending: false,
     consecutive_output_truncations: 0L,
     pending_continuation: false,
+    stripped_reasoning_before: 0L,
+    reasoning_strip_pending: false,
     context_attempts: 0L,
     confirmation_attempts: 0L,
     end_confirmation: false,
@@ -97,6 +101,8 @@ pub fn snapshot(state : SessionState) -> SessionEvent {
     ("overflow_pending",flag(state.overflow_pending)),
     ("consecutive_output_truncations",num(state.consecutive_output_truncations)),
     ("pending_continuation",flag(state.pending_continuation)),
+    ("stripped_reasoning_before",num(state.stripped_reasoning_before)),
+    ("reasoning_strip_pending",flag(state.reasoning_strip_pending)),
     ("context_attempts",num(state.context_attempts)),
     ("confirmation_attempts",num(state.confirmation_attempts)),
     ("end_confirmation",flag(state.end_confirmation)),
@@ -155,6 +161,12 @@ pub fn migrate_snapshot(data : json::Json) -> Result[SessionState,String] {
     return Err("invalid snapshot consecutive_output_truncations")
   }
   if v.get("pending_continuation").is_some() && v.get_bool("pending_continuation").is_none() { return Err("invalid snapshot pending_continuation") }
+  if v.get("stripped_reasoning_before").is_some() && count(v,"stripped_reasoning_before",-1L)<0L {
+    return Err("invalid snapshot stripped_reasoning_before")
+  }
+  if v.get("reasoning_strip_pending").is_some() && v.get_bool("reasoning_strip_pending").is_none() {
+    return Err("invalid snapshot reasoning_strip_pending")
+  }
   if v.get("announced_tools").is_some() && field(v,"announced_tools").as_obj().is_none() { return Err("invalid snapshot announced_tools") }
   for key in ["known_tools","tool_states","stateful_tools","cumulative_usage","overview","initial_tools"] {
     if field(v,key).as_obj().is_none() { return Err("invalid snapshot " + key) }
@@ -171,6 +183,8 @@ pub fn migrate_snapshot(data : json::Json) -> Result[SessionState,String] {
     overflow_pending: enabled(v,"overflow_pending"),
     consecutive_output_truncations: count(v,"consecutive_output_truncations"),
     pending_continuation: enabled(v,"pending_continuation"),
+    stripped_reasoning_before: count(v,"stripped_reasoning_before"),
+    reasoning_strip_pending: enabled(v,"reasoning_strip_pending"),
     context_attempts: count(v,"context_attempts"),
     confirmation_attempts: count(v,"confirmation_attempts"),
     end_confirmation: enabled(v,"end_confirmation"),
@@ -258,10 +272,48 @@ pub fn is_output_truncated(reason : String) -> Bool {
   reason=="length" || reason=="max_tokens" || reason=="max_output_tokens"
 }
 
+fn lower_ascii(value : String) -> String {
+  let out = StringBuilder::new()
+  for i in 0..value.length() {
+    let b = value.code_unit_at(i)
+    let c = if b>=65 && b<=90 { b+32 } else { b }
+    out.write_byte(c.to_byte())
+  }
+  out.to_string()
+}
+
+/// Whether `err` is an upstream rejection of undecryptable/unverified
+/// Responses API `reasoning` `encrypted_content`.
+pub fn is_invalid_encrypted_content(err : json::Json) -> Bool {
+  let status = count(err,"status_code")
+  if status!=400L && status!=200L { return false }
+  let code = lower_ascii(text(err,"provider_code"))
+  if code=="invalid_encrypted_content" { return true }
+  let msg = lower_ascii(text(err,"message"))
+  let mentions_encrypted = msg.contains("encrypted_content") || msg.contains("encrypted content")
+  mentions_encrypted && (msg.contains("could not be verified") || msg.contains("could not be decrypted") || msg.contains("invalid"))
+}
+
+/// Whether the current Responses/Codex generation still contains unstripped
+/// `reasoning` `provider_context` items that would be replayed to the model.
+pub fn has_replayable_reasoning(s : SessionState) -> Bool {
+  let proto = text(s.selection,"protocol")
+  if proto!="openai_responses" && proto!="openai_codex_responses" { return false }
+  let start = if s.stripped_reasoning_before<0L { 0 } else { s.stripped_reasoning_before.to_int() }
+  for i in start..s.entries.length() {
+    let entry = s.entries[i]
+    if text(entry,"role")!="assistant" { continue }
+    for item in items(entry,"provider_context") {
+      if text(item,"type")=="reasoning" { return true }
+    }
+  }
+  false
+}
+
 fn complete(s : SessionState,e : json::Json) -> SessionState {
   let usage = field(e,"usage")
   let next = SessionState::{..s,active_step:json::Json::Null,cumulative_usage:add_usage(s.cumulative_usage,usage),
-    last_step_failure:json::Json::Null,consecutive_provider_failures:0L,consecutive_faults:0L}
+    last_step_failure:json::Json::Null,consecutive_provider_failures:0L,consecutive_faults:0L,reasoning_strip_pending:false}
   if text(e,"purpose") != "Conversation" { return next }
   let calls = items(e,"invocations")
   let pending = s.pending_tools.copy()
@@ -320,22 +372,29 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
         consecutive_output_truncations:0L,pending_continuation:false,answered:false,confirmed:false,acknowledged:false,confirmation_attempts:0L}
     }
     SessionEvent::TurnStarted(e) => SessionState::{..s,active_turn:e,consecutive_overflow_compactions:0L,overflow_pending:false,
-      consecutive_output_truncations:0L,pending_continuation:false,answered:false,confirmed:false,acknowledged:false,
+      consecutive_output_truncations:0L,pending_continuation:false,reasoning_strip_pending:false,answered:false,confirmed:false,acknowledged:false,
       confirmation_attempts:0L,last_step_failure:json::Json::Null,consecutive_provider_failures:0L}
     SessionEvent::TurnCancelRequested(_) => SessionState::{..s,active_turn:put(s.active_turn,"cancel_requested",flag(true))}
     SessionEvent::TurnFinished(e) => SessionState::{..s,active_turn:json::Json::Null,auto_wait:json::Json::Null,wait_deadline:json::Json::Null,
-      overflow_pending:false,consecutive_output_truncations:0L,pending_continuation:false,last_turn_outcome:e,answered:false,overview:put(s.overview,"turns",num(count(s.overview,"turns")+1L))}
+      overflow_pending:false,consecutive_output_truncations:0L,pending_continuation:false,reasoning_strip_pending:false,last_turn_outcome:e,answered:false,overview:put(s.overview,"turns",num(count(s.overview,"turns")+1L))}
     SessionEvent::StepStarted(e) => begin_step(s,e)
     SessionEvent::StepCompleted(e) => complete(s,e)
-    SessionEvent::StepInterrupted(e) => SessionState::{..s,active_step:json::Json::Null,cumulative_usage:add_usage(s.cumulative_usage,field(e,"usage"))}
-    SessionEvent::StepFailed(e) => SessionState::{..s,active_step:json::Json::Null,last_step_failure:e,
-      // Summary attempts have their own errors. Preserve the initiating cause
-      // until ContextApplied, including the no-document fallback.
-      overflow_pending:if text(e,"purpose","Conversation")=="Conversation" {
-        text(field(e,"error"),"failure_reason")=="context" && !enabled(s.active_step,"model_changed")
-      } else { s.overflow_pending },
-      cumulative_usage:add_usage(s.cumulative_usage,field(field(e,"error"),"usage")),
-      consecutive_provider_failures:s.consecutive_provider_failures+1L}
+    SessionEvent::StepInterrupted(e) => SessionState::{..s,active_step:json::Json::Null,reasoning_strip_pending:false,cumulative_usage:add_usage(s.cumulative_usage,field(e,"usage"))}
+    SessionEvent::StepFailed(e) => {
+      let purpose = text(e,"purpose","Conversation")
+      let err = field(e,"error")
+      let strip_reasoning = (purpose=="Conversation" || purpose=="Handoff") && is_invalid_encrypted_content(err) && has_replayable_reasoning(s)
+      SessionState::{..s,active_step:json::Json::Null,last_step_failure:e,
+        // Summary attempts have their own errors. Preserve the initiating cause
+        // until ContextApplied, including the no-document fallback.
+        overflow_pending:if purpose=="Conversation" {
+          text(err,"failure_reason")=="context" && !enabled(s.active_step,"model_changed")
+        } else { s.overflow_pending },
+        stripped_reasoning_before:if strip_reasoning { s.entries.length().to_int64() } else { s.stripped_reasoning_before },
+        reasoning_strip_pending:strip_reasoning && purpose=="Conversation",
+        cumulative_usage:add_usage(s.cumulative_usage,field(err,"usage")),
+        consecutive_provider_failures:s.consecutive_provider_failures+1L}
+    }
     SessionEvent::AutoWaitEnded(e) => SessionState::{..s,auto_wait:json::Json::Null,pending_tools:attach_live(s.pending_tools,items(e,"running"))}
     SessionEvent::ToolCancelRequested(e) => update_tool(s,e,true)
     SessionEvent::ToolResult(e) => {
@@ -347,7 +406,7 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
       next
     }
     SessionEvent::ContextFailed(e) => SessionState::{..s,context_attempts:s.context_attempts+1L,
-      last_step_failure:json::Json::Null,consecutive_provider_failures:0L,pending_notices:appended(s.pending_notices,e)}
+      last_step_failure:json::Json::Null,consecutive_provider_failures:0L,reasoning_strip_pending:false,pending_notices:appended(s.pending_notices,e)}
     SessionEvent::ContextApplied(e) => apply_context(s,e)
     SessionEvent::DeadlineReached(e) => {
       if text(e,"kind")=="ExplicitWait" { SessionState::{..s,wait_deadline:json::Json::Null} } else { s }

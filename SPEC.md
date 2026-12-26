@@ -175,6 +175,7 @@ AFK-surf/agent-runtime/
 - `at_ms` 为完成时间，`gen_ms` 为生成耗时。
 - `input_tokens` 是含缓存读取与写入的总输入，`cached_input_tokens` 仅计读取，`cache_write_tokens` 包含 5 分钟与 1 小时写入，`cache_write_long_tokens` 仅为其中的 1 小时写入。
 - `output_tokens` 已包含 `reasoning_tokens`。可选 `context_window` 表示上下文窗口，`context_tokens` 表示主对话占用，独立摘要不更新主锚点。
+- 可选 `service_tier: String` 为该次请求发出的服务档位，目前仅 `"priority"`（Codex Fast，见 §6.1）。取自该请求启动时的配置，不采用服务端返回值。标准档位、其他协议与旧事件缺省，累计用量不含此字段。
 
 ### 4.3 单一规范载荷与多模态图片（`[TOOL-13]`）
 - `ToolResult.data` 是工具文本与结构化数据的**唯一规范 JSON 载荷**（失败原因在 `data.error`），不得另存平行展示文本；Provider 与 UI 文案均由投影层从 `data` 派生。
@@ -250,6 +251,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
   "base_url": "https://api.anthropic.com",
   "model": "claude-opus-5-5",
   "thinking": { "mode": "effort | budget | fixed | off", "value": "high" },
+  "service_tier": "priority",
   "auth": { "kind": "none | api_key | bearer | key_file", "header": "x-api-key", "value": "...", "path": "..." },
   "headers": { "x-opencode-session": "{route}" },
   "limits": { "context_window": 200000, "max_output_tokens": 16384 },
@@ -264,8 +266,9 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
 ```
 - `auth.kind == "key_file"`：每次发请求前从 `path` 重读最新令牌（私有常规文件，Unix 权限 0600，各平台均不跟随链接），支持宿主登录续期和跨站借号时热更新令牌。文件轮换后旧的 `expires_at_ms` 不再有效，以服务端实际返回的 401 为准。其他凭据到期时在本地返回 401 `credential_expired`。独立模式和宿主协议均拒绝 Claude 订阅令牌与带 OAuth 标记的 `anthropic-beta` 请求头，包括匿名模式下的自定义请求头。
 - `context_window` 与 `max_output_tokens` 必须由宿主或目录显式确定；缺失则拒绝 selection，不做猜测性全局兜底（`[PROVIDER-02]`）。
+- 可选 `service_tier` 仅接受 `openai_codex_responses` 协议的 `"priority"`（Codex Fast），缺省为标准档位。其他值（含 `null`）或其他协议携带该字段时，`open` 与 `retune` 返回 `Invalid service tier`，已有配置不变。切回标准档位时在 `retune` 的 `execution` 中省略该字段，不沿用旧值。模型是否支持由宿主判断。
 
-每个请求使用启动时的不可变配置。仅持久化 `profile_id`、`protocol`、`model`、`thinking`、`limits`、`capabilities`、`execution_revision`。认证信息、请求头、凭据路径及 MCP 令牌仅存在内存中，禁止进入事件、快照、落盘文件或状态应答。只有宿主明确配置 `none` 时允许匿名请求。可选的 `expires_at_ms` 为凭据到期时间。宿主提前展开 `headers`，Runtime 按原值发送。认证头名按大小写无关规则去重，已有 `Bearer ` 前缀时不得重复添加。`limits.read_timeout_ms`（默认 300000）与 `limits.stream_idle_timeout_ms`（默认 90000）均为可选正整数，单位毫秒。独立配置可在顶层或 `[providers.<name>]` 设置同名字段，顶层优先。TCP 与 TLS 每次读取使用 `read_timeout_ms`。逐包解析的模型 SSE 在首个实际输出（非空文本、思考、工具调用等）后改用 `min(read_timeout_ms, stream_idle_timeout_ms)`。信封、用量、空角色块和心跳不触发切换，每次读取都会重新计时。MCP SSE 在收到进度通知后仍对每次读取使用完整的 `read_timeout_ms`（默认 300000），不受模型空闲时限影响。其他普通非模型 SSE 在首个事件后切换。响应头、非流式响应、整包解压的 gzip 响应与 WebSocket 保持原读取时限。`base_url` 为协议根地址，按协议追加 `/v1/messages`、`/responses`、`/chat/completions`，已有端点不重复追加（去掉尾部斜杠后，Anthropic 对 `/v1` 只追加 `/messages`，对 `/messages` 原样使用）。
+每个请求使用启动时的不可变配置。仅持久化 `profile_id`、`protocol`、`model`、`thinking`、`service_tier`、`limits`、`capabilities`、`execution_revision`。认证信息、请求头、凭据路径及 MCP 令牌仅存在内存中，禁止进入事件、快照、落盘文件或状态应答。只有宿主明确配置 `none` 时允许匿名请求。可选的 `expires_at_ms` 为凭据到期时间。宿主提前展开 `headers`，Runtime 按原值发送。认证头名按大小写无关规则去重，已有 `Bearer ` 前缀时不得重复添加。`limits.read_timeout_ms`（默认 300000）与 `limits.stream_idle_timeout_ms`（默认 90000）均为可选正整数，单位毫秒。独立配置可在顶层或 `[providers.<name>]` 设置同名字段，顶层优先。TCP 与 TLS 每次读取使用 `read_timeout_ms`。逐包解析的模型 SSE 在首个实际输出（非空文本、思考、工具调用等）后改用 `min(read_timeout_ms, stream_idle_timeout_ms)`。信封、用量、空角色块和心跳不触发切换，每次读取都会重新计时。MCP SSE 在收到进度通知后仍对每次读取使用完整的 `read_timeout_ms`（默认 300000），不受模型空闲时限影响。其他普通非模型 SSE 在首个事件后切换。响应头、非流式响应、整包解压的 gzip 响应与 WebSocket 保持原读取时限。`base_url` 为协议根地址，按协议追加 `/v1/messages`、`/responses`、`/chat/completions`，已有端点不重复追加（去掉尾部斜杠后，Anthropic 对 `/v1` 只追加 `/messages`，对 `/messages` 原样使用）。
 
 `retune` 指明 `reason`。仅续期 `credential_refresh` 保持 Token Anchor 与当前代次，换模型或账号 `model_change` 使旧锚点失效。新会话的 `config_revision` 为 1。异步 `retune` 在 `ConfigUpdated` 持久化并递增版本后确认，只作用于后续请求。
 
@@ -285,6 +288,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
    - 图片走 `function_call_output` 的 `input_image`。
 3. **`openai_codex_responses`**（ChatGPT Codex 订阅协议，支持 SSE 及 WebSocket beta）：
    - 遵循协议限制：不发送协议不支持的 `max_output_tokens` 字段（仅用于本地输入预算）；复用 `openai_responses` 的 `prompt_cache_key`（WebSocket `response.create` 同步保留）与 `session-id`/`x-client-request-id` 亲和头；
+   - 配置了 `service_tier` 时，对话、压缩与交接请求均在 SSE 请求体或 WebSocket `response.create` 顶层写入同值 `"service_tier"`，缺省时不发送；
    - 取消时立即关闭并丢弃未完成 response 所在连接，防止串读旧帧。
 4. **`openai_chat_completions`**（OpenAI / DeepSeek / Qwen / OpenRouter / OpenCode Go / 本地 Ollama）：
    - 严格按 `capabilities` 显式开关控制 `single_system_message`、`supports_developer_role`、`parallel_tool_calls`，仅在启用工具且明确配置布尔值时发送 `parallel_tool_calls`；

@@ -55,6 +55,23 @@ test "contracts_context_and_prefix" {
   require(event_json(snapshot(restored)).eq(snapshot_data),"snapshot roundtrip")
 }
 
+test "contracts_codex_service_tier" {
+  let limits = obj([("context_window",num(16000L)),("max_output_tokens",num(2000L))])
+  let standard = obj([("protocol",str("openai_codex_responses")),("model",str("model")),("limits",limits),
+    ("auth",obj([("kind",str("bearer")),("value",str("private-token"))]))])
+  let fast = put(standard,"service_tier",str("priority"))
+  require(selection(fast) is Ok(kept) && text(kept,"service_tier")=="priority" && kept.get("auth").is_none(),"explicit tier persists")
+  require(selection(standard) is Ok(kept) && kept.get("service_tier").is_none(),"absent tier stays absent")
+  for value in [json::Json::Null,str(""),str("fast"),str("Priority"),str("default"),str("flex"),str("ultrafast"),
+    flag(true),num(1L),arr([str("priority")])] {
+    require(selection(put(standard,"service_tier",value)) is Err("Invalid service tier"),"rejects "+encode(value))
+  }
+  for protocol in ["anthropic_messages","openai_responses","openai_chat_completions"] {
+    require(selection(put(fast,"protocol",str(protocol))) is Err("Invalid service tier"),"rejects tier on "+protocol)
+    require(selection(put(standard,"protocol",str(protocol))).is_ok(),"accepts no tier on "+protocol)
+  }
+}
+
 test "contracts_host_receipts" {
   let params = obj([("host_turn_id",str("turn")),("request_id",str("r")),("input_id",num(7L)),
     ("content_hash",str(crypto::sha256_hex("hello".to_bytes()))),("text",str("hello"))])

@@ -350,7 +350,8 @@ pub fn meter(raw : json::Json,execution : json::Json,step : json::Json,now : Int
     cache_write_long_tokens: c::count(c::field(raw,"cache_creation"),"ephemeral_1h_input_tokens"),
     output_tokens:output,reasoning_tokens: c::count(out_details,"reasoning_tokens"),
     context_tokens:if purpose is c::Purpose::Conversation { Some(input+output) } else { None },
-    context_window: c::field(execution,"limits").get_i64("context_window"),gen_ms:now-c::count(step,"started_at_ms")})
+    context_window: c::field(execution,"limits").get_i64("context_window"),service_tier: c::service_tier(execution),
+    gen_ms:now-c::count(step,"started_at_ms")})
 }
 
 fn safe_detail(message : String,headers : json::Json,execution : json::Json) -> String {

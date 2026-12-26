@@ -270,6 +270,48 @@ test "loopback_busy_status_steer_cancel" (w : World) {
   }
 }
 
+/// Serves one Codex request and checks the tier it was sent with and metered at.
+fn tier_turn(w : World,f : Fixture,purpose : String,tier : String) -> Result[Unit,String] {
+  let (fd,_,body) = take_request(w,f)?
+  respond(w,fd,"text/event-stream",transcript("openai_codex_responses"))
+  let usage = c::field(until(w,f,0L,"usage")?,"usage")
+  let _ = until(w,f,0L,"turn_ended")?
+  if c::text(usage,"purpose")!=purpose { return Err("expected "+purpose+" "+c::encode(usage)) }
+  for value in [body,usage] {
+    if c::text(value,"service_tier")!=tier || value.get("service_tier").is_some()!=(tier!="") { return Err("wrong tier "+c::encode(value)) }
+  }
+  Ok(())
+}
+
+fn service_tier(w : World,f : Fixture) -> Result[Unit,String] {
+  let opts = config(f,"openai_codex_responses")
+  let standard = c::field(opts,"execution")
+  rpc_send(w,f,1L,"open",c::put(opts,"execution",c::put(standard,"service_tier",c::str("fast"))))?
+  let refused = next(w,f)?
+  if c::text(c::field(refused,"error"),"message")!="Invalid service tier" { return Err("unknown tier accepted "+c::encode(refused)) }
+  rpc_send(w,f,2L,"open",c::put(opts,"execution",c::put(standard,"service_tier",c::str("priority"))))?
+  let _ = until(w,f,2L,"")?
+  rpc_send(w,f,3L,"prompt",input(1L))?
+  tier_turn(w,f,"conversation","priority")?
+  rpc_send(w,f,4L,"compact",c::obj())?
+  tier_turn(w,f,"compaction","priority")?
+  rpc_send(w,f,5L,"retune",c::obj([("execution",standard),("reason",c::str("model_change"))]))?
+  let _ = until(w,f,5L,"")?
+  rpc_send(w,f,6L,"prompt",input(2L))?
+  tier_turn(w,f,"conversation","")
+}
+
+test "loopback_codex_service_tier" (w : World) {
+  match fixture(w,"monoid-rpc") {
+    Ok(f) => {
+      let result = service_tier(w,f)
+      cleanup(w,f)
+      if result is Err(e) { panic(e) }
+    }
+    Err(e) => panic(e)
+  }
+}
+
 fn rotated_key(w : World,f : Fixture) -> Result[Unit,String] {
   let path = f.dir+"/access"
   fs::write_atomic(w,path,"original\n".to_bytes())?

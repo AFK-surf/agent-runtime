@@ -1,0 +1,82 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+import "json"
+
+fn tier_of(value : json::Json) -> String {
+  if value.get("service_tier").is_none() { "absent" } else { c::text(value,"service_tier","invalid") }
+}
+
+fn tiers(values : Array[json::Json]) -> String {
+  let out : Array[String] = []
+  for value in values { out.push(c::text(value,"purpose")+"="+tier_of(value)) }
+  out.join(" ")
+}
+
+fn service_tier_case(base_url : String) -> Result[Unit,String] {
+  let v = virtual()
+  let auth = c::obj([("kind",c::str("bearer")),("value",c::str("private-token"))])
+  let standard = c::put(c::field(proto_params("openai_codex_responses",base_url,c::obj()),"execution"),"auth",auth)
+  let fast = c::put(standard,"service_tier",c::str("priority"))
+  let change = fn(execution : json::Json,reason : String) -> json::Json { c::obj([("execution",execution),("reason",c::str(reason))]) }
+  let done = answer("",c::obj(),0L)
+  let r = runtime::open_session(v.ports(),c::put(config(),"execution",fast),tools::registry(c::obj()))?
+  let id = r.log.state.session_id
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(done))?
+  r.handle(c::Request::{id:c::num(2L),method:"compact",params:c::obj()})?
+  reply(r,Ok(done))?
+  r.handle(c::Request::{id:c::num(3L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+  reply(r,Ok(answer("handoff",c::obj([("document",c::str("next steps"))]),0L)))?
+  // The request in flight keeps its tier. The switch applies to the next one.
+  r.handle(input("prompt",4L))?
+  let _ = r.retune(change(standard,"model_change"),r.registry)?
+  reply(r,Ok(done))?
+  r.handle(input("prompt",5L))?
+  reply(r,Ok(done))?
+  let sent : Array[json::Json] = []
+  for job in v.models { sent.push(c::put(c::field(job,"body"),"purpose",c::field(job,"purpose"))) }
+  let metered : Array[json::Json] = []
+  for message in v.messages { if c::text(message,"event")=="usage" { metered.push(c::field(message,"usage")) } }
+  require(tiers(sent)=="Conversation=priority Compaction=priority Handoff=priority Conversation=priority Conversation=absent",
+    base_url+": sent "+tiers(sent))
+  require(tiers(metered)=="conversation=priority compaction=priority handoff=priority conversation=priority conversation=absent",
+    base_url+": metered "+tiers(metered))
+  let created = c::field(logged(r,"SessionCreated")[0],"selection")
+  let updated = c::field(logged(r,"ConfigUpdated")[0],"selection")
+  require(tier_of(created)=="priority" && tier_of(updated)=="absent","persisted selection")
+
+  // A refused binding leaves the previous one in place.
+  let seq = r.log.seq
+  for bad in [c::put(standard,"service_tier",c::str("fast")),c::put(standard,"service_tier",json::Json::Null),
+    c::put(fast,"protocol",c::str("openai_responses"))] {
+    require(r.retune(change(bad,"model_change"),r.registry) is Err("Invalid service tier"),"retune refused")
+    let u = virtual()
+    let opened = runtime::open_session(u.ports(),c::put(config(),"execution",bad),tools::registry(c::obj()))
+    require(opened is Err("Invalid service tier") && u.files.keys().length()==0,"open refused")
+  }
+  require(r.log.seq==seq && r.execution.eq(standard),"binding unchanged")
+
+  // A failed request records its tier too.
+  let _ = r.retune(change(fast,"credential_refresh"),r.registry)?
+  r.handle(input("prompt",6L))?
+  reply(r,Err(m::failure(400,"bad","","bad",c::obj([("input_tokens",c::num(5L))]))))?
+  require(tier_of(c::field(c::field(logged(r,"StepFailed")[0],"error"),"usage"))=="priority","failed usage")
+  r.log.close()
+  let resumed = runtime::open_session(v.ports(),c::put(c::put(config(),"session_id",c::str(id)),"execution",standard),tools::registry(c::obj()))?
+  require(tier_of(resumed.log.state.selection)=="absent","resume replaces the persisted tier")
+  resumed.handle(input("prompt",7L))?
+  require(tier_of(c::field(v.models[v.models.length()-1],"body"))=="absent","resumed request")
+  resumed.log.close()
+  for path in v.files.keys() {
+    require(!v.files.get(path).unwrap_or(Bytes::new(0)).to_string().contains("private-token"),"no credential in "+path)
+  }
+  Ok(())
+}
+
+test "service_tier_follows_the_binding" {
+  for base_url in ["https://example.com","wss://example.com/responses"] {
+    if service_tier_case(base_url) is Err(e) { panic(e) }
+  }
+}

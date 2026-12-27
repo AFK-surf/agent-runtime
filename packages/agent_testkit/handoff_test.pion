@@ -24,3 +24,79 @@ fn handoff_budget_case() -> Result[Unit,String] {
 test "runtime_handoff_output_budget" {
   if handoff_budget_case() is Err(e) { panic(e) }
 }
+
+fn handoff_xml_leak_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = runtime::open_session(v.ports(),config(),tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.handle(c::Request::{id:c::num(2L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+  require(v.models.length()==2 && c::text(v.models[1],"purpose")=="Handoff","handoff started")
+  let leaked = c::encode(c::obj([
+    ("tool",c::str("handoff<arg_key>action</arg_key><arg_value>handoff")),
+    ("arguments",c::obj([("document",c::str("summary doc"))]))
+  ]))
+  reply(r,Ok(raw_call("call",leaked,false)))?
+  require(r.log.state.generation==2L,"handoff applied despite leaked XML in tool")
+  let applied = logged(r,"ContextApplied")
+  require(applied.length()==1 && c::text(applied[0],"document")=="summary doc","handoff document preserved")
+  r.log.close()
+  Ok(())
+}
+
+test "runtime_handoff_repairs_xml_leaked_tool_name" {
+  if handoff_xml_leak_case() is Err(e) { panic(e) }
+}
+
+fn handoff_blocked_and_long_action_case() -> Result[Unit,String] {
+  // Blocked handoff calls (normal and XML-leaked) are never repaired or adopted.
+  let normal = c::encode(c::obj([
+    ("tool",c::str("handoff")),
+    ("action",c::str("handoff")),
+    ("arguments",c::obj([("document",c::str("secret doc"))]))
+  ]))
+  let leaked = c::encode(c::obj([
+    ("tool",c::str("handoff<arg_key>action</arg_key><arg_value>handoff")),
+    ("arguments",c::obj([("document",c::str("secret doc"))]))
+  ]))
+  for payload in [normal,leaked] {
+    let v = virtual()
+    let r = runtime::open_session(v.ports(),config(),tools::registry(c::obj()))?
+    r.handle(input("prompt",1L))?
+    reply(r,Ok(answer("",c::obj(),0L)))?
+    r.handle(c::Request::{id:c::num(2L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+    reply(r,Ok(raw_call("call",payload,true)))?
+    require(r.log.state.generation==1L,"blocked handoff does not advance generation")
+    require(logged(r,"ContextApplied").length()==0,"blocked handoff does not apply context")
+    r.log.close()
+  }
+
+  // Leaked action at 80 and 81 code points (ASCII and multi-byte UTF-8) succeeds.
+  let s80 = StringBuilder::new()
+  for _ in 0..80 { s80.write_string("a") }
+  let s81 = StringBuilder::new()
+  for _ in 0..81 { s81.write_string("a") }
+  let mb81 = StringBuilder::new()
+  for _ in 0..81 { mb81.write_string("中") }
+  for act in [s80.to_string(),s81.to_string(),mb81.to_string()] {
+    let v = virtual()
+    let r = runtime::open_session(v.ports(),config(),tools::registry(c::obj()))?
+    r.handle(input("prompt",1L))?
+    reply(r,Ok(answer("",c::obj(),0L)))?
+    r.handle(c::Request::{id:c::num(2L),method:"compact",params:c::obj([("strategy",c::str("handoff"))])})?
+    let payload = c::encode(c::obj([
+      ("tool",c::str("handoff<arg_key>action</arg_key><arg_value>"+act)),
+      ("arguments",c::obj([("document",c::str("clamped doc"))]))
+    ]))
+    reply(r,Ok(raw_call("call",payload,false)))?
+    require(r.log.state.generation==2L,"handoff with 80/81-char leaked action applied")
+    let applied = logged(r,"ContextApplied")
+    require(applied.length()==1 && c::text(applied[0],"document")=="clamped doc","clamped handoff document preserved")
+    r.log.close()
+  }
+  Ok(())
+}
+
+test "runtime_handoff_respects_blocked_and_clamps_leaked_action" {
+  if handoff_blocked_and_long_action_case() is Err(e) { panic(e) }
+}

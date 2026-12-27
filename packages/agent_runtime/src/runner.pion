@@ -198,6 +198,43 @@ fn repair_tool_key(r : Runner,args : json::Json) -> json::Json {
   c::put(c::remove_keys(args,[key]),"tool",c::str(tool))
 }
 
+/// Some OpenAI-compatible servers' XML tool-call parsers swallow a following
+/// `<arg_key>...</arg_key><arg_value>...` fragment into `tool` when the model
+/// drops `</arg_value>`. When the full name is not already registered and the
+/// leading name (or its canonical form) is a registered tool, strip the leaked
+/// suffix back to that name and, if `action` is missing, null or blank and the
+/// leaked key is `action`, restore it.
+fn repair_tool_xml_leak(r : Runner,args : json::Json) -> json::Json {
+  if args.as_obj().is_none() { return args }
+  let raw = c::text(args,"tool")
+  if raw=="" || r.registry.definitions.get(raw).is_some() || r.registry.definitions.get(canonical_tool_name(raw)).is_some() { return args }
+  if c::split_leaked_tool_xml(raw) is Some((head,leaked_action)) {
+    let canon = canonical_tool_name(head)
+    if r.registry.definitions.get(canon).is_none() { return args }
+    let mut next = c::put(args,"tool",c::str(canon))
+    if leaked_action is Some(act) {
+      let fill = match next.get("action") {
+        None => true
+        Some(v) => v.is_null() || (v.as_str() is Some(s) && s.trim()=="")
+      }
+      if fill { next=c::put(next,"action",c::str(act)) }
+    }
+    return next
+  }
+  args
+}
+
+/// Clamp a trimmed action string to at most 80 UTF-8 code points (via a
+/// UTF-8-safe 80-byte prefix when over 80 code points).
+fn clamp_action_text(raw : String) -> String {
+  let trimmed = raw.trim()
+  let mut chars = 0
+  for i in 0..trimmed.length() {
+    if (trimmed.code_unit_at(i) & 192)!=128 { chars+=1 }
+  }
+  if chars>80 { c::prefix(trimmed,80) } else { trimmed }
+}
+
 /// Map a native provider tool name (`shell_run`, `file_read`, ...) to its
 /// canonical catalog name. Every other name is returned unchanged.
 pub fn canonical_tool_name(name : String) -> String { m::canonical_name(name) }
@@ -319,7 +356,8 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
     let mut supported = name=="call"
     if !blocked {
       if supported {
-        args=canonical_envelope(repair_tool_key(r,args))
+        args=repair_tool_xml_leak(r,repair_tool_key(r,args))
+        args=canonical_envelope(args)
         args=lift_shell_wait(normalize_call_action(r,args))
       }
       else if r.registry.definitions.get(canonical_tool_name(name)).is_some() && decoded is Ok(value) && value.as_obj().is_some() {
@@ -362,8 +400,19 @@ fn context_done(r : Runner,step : json::Json,result : Result[json::Json,json::Js
   if result is Ok(value) {
     let calls = c::items(value,"provider_calls")
     if purpose=="Compaction" && calls.length()==0 { doc=c::text(value,"assistant_text").trim() }
-    if purpose=="Handoff" && calls.length()==1 && c::text(calls[0],"name")=="call" {
-      let args = c::decode(c::text(calls[0],"arguments")).unwrap_or(c::obj())
+    if purpose=="Handoff" && calls.length()==1 && c::text(calls[0],"name")=="call" && !c::enabled(calls[0],"blocked") {
+      let mut args = c::decode(c::text(calls[0],"arguments")).unwrap_or(c::obj())
+      if c::split_leaked_tool_xml(c::text(args,"tool")) is Some((head,leaked_action)) && head=="handoff" {
+        args=c::put(args,"tool",c::str(head))
+        let fill = match args.get("action") {
+          None => true
+          Some(v) => v.is_null() || (v.as_str() is Some(s) && s.trim()=="")
+        }
+        if fill {
+          let act = clamp_action_text(leaked_action.unwrap_or("handoff"))
+          args=c::put(args,"action",c::str(if act=="" { "handoff" } else { act }))
+        }
+      }
       if c::parse_call(args) is Ok(call) && call.tool=="handoff" {
         doc=c::text(call.arguments,"document").trim()
       }

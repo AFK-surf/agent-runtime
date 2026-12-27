@@ -226,3 +226,44 @@ test "tool_repair_file_edit_batches" {
   let twin = obj([("old_string", str("a")), ("old_text", str("z")), ("new", str("b"))])
   cr_require(repair_builtin_tool_args("file.edit", obj([("path", str("x")), ("edits", arr([twin]))])) is Invalid, "ambiguous hunk aliases rejected")
 }
+
+test "split_leaked_tool_xml_variants" {
+  // Real failure samples from XML tool-call parsers dropping </arg_value>
+  match split_leaked_tool_xml("stillfail.chat_history<arg_key>action</arg_key><arg_value>read") {
+    Some((head, act)) => cr_require(head == "stillfail.chat_history" && act == Some("read"), "chat_history leaked action")
+    None => panic("expected split for chat_history")
+  }
+  match split_leaked_tool_xml("stillfail.skill_read<arg_key>action</arg_key><arg_value>read") {
+    Some((head, act)) => cr_require(head == "stillfail.skill_read" && act == Some("read"), "skill_read leaked action")
+    None => panic("expected split for skill_read")
+  }
+  match split_leaked_tool_xml("tool.help<arg_key>action<arg_key>inspect") {
+    Some((head, act)) => cr_require(head == "tool.help" && act == Some("inspect"), "double arg_key action")
+    None => panic("expected split for double arg_key action")
+  }
+  match split_leaked_tool_xml("tool.help<arg_key>to<arg_key>inspect") {
+    Some((head, act)) => cr_require(head == "tool.help" && act.is_none(), "non-action leaked key drops suffix without forging action")
+    None => panic("expected split for non-action leaked key")
+  }
+  // Closing tags, extra leaked pairs, and whitespace
+  match split_leaked_tool_xml("stillfail.chat_history</arg_value><arg_key>action</arg_key><arg_value>read</arg_value><arg_key>wait</arg_key><arg_value>10") {
+    Some((head, act)) => cr_require(head == "stillfail.chat_history" && act == Some("read"), "strips closing tag and trailing pair")
+    None => panic("expected split with closing tag")
+  }
+  match split_leaked_tool_xml("tool.help<arg_key>action<arg_value>inspect</tool_call>") {
+    Some((head, act)) => cr_require(head == "tool.help" && act == Some("inspect"), "missing </arg_key> and trailing </tool_call>")
+    None => panic("expected split for missing </arg_key>")
+  }
+  match split_leaked_tool_xml("tool.help<arg_key>action</arg_key>inspect") {
+    Some((head, act)) => cr_require(head == "tool.help" && act == Some("inspect"), "missing <arg_value>")
+    None => panic("expected split for missing <arg_value>")
+  }
+  // Normal tool names, delimiter-less fragments, and empty prefixes are never modified
+  cr_require(split_leaked_tool_xml("stillfail.chat_history").is_none(), "normal tool name untouched")
+  cr_require(split_leaked_tool_xml("file.list").is_none(), "builtin tool name untouched")
+  cr_require(split_leaked_tool_xml("mcp.demo.lookup<arg_key>v2").is_none(), "delimiter-less fragment untouched")
+  cr_require(split_leaked_tool_xml("tool.help<arg_key>").is_none(), "trailing arg_key untouched")
+  cr_require(split_leaked_tool_xml("tool.help<arg_key></arg_key>").is_none(), "empty key name untouched")
+  cr_require(split_leaked_tool_xml("<arg_key>action</arg_key><arg_value>read").is_none(), "empty prefix ignored")
+  cr_require(split_leaked_tool_xml("   <arg_key>action</arg_key><arg_value>read").is_none(), "blank prefix ignored")
+}

@@ -467,6 +467,193 @@ test "runner_normalizes_call_envelope" {
   if call_envelope_case() is Err(e) { panic(e) }
 }
 
+fn call_xml_leak_case() -> Result[Unit,String] {
+  let run_with_mcp = fn(arguments : String,blocked : Bool) -> Result[(Array[json::Json],String),String] {
+    let v = virtual()
+    let reg = tools::registry(c::obj())
+    reg.register("stillfail.chat_history","Read chat history",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("stillfail"))]))
+    reg.register("stillfail.skill_read","Read a skill file",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("stillfail"))]))
+    let r = runtime::open_session(v.ports(),config(),reg)?
+    r.handle(input("prompt",1L))?
+    reply(r,Ok(raw_call("call",arguments,blocked)))?
+    let invs : Array[json::Json] = []
+    for e in r.log.state.entries { for inv in c::items(e,"invocations") { invs.push(inv) } }
+    let transcript = c::encode(c::arr(c::project(r.log.state,true)))
+    r.log.close()
+    Ok((invs,transcript))
+  }
+
+  // Real sample 1: stillfail.chat_history<arg_key>action</arg_key><arg_value>read
+  let s1 = c::encode(c::obj([
+    ("tool",c::str("stillfail.chat_history<arg_key>action</arg_key><arg_value>read")),
+    ("arguments",c::obj([("to",c::str("C0123456789/1700000000.000100")),("limit",c::num(100L))]))
+  ]))
+  let (invs1,_) = run_with_mcp(s1,false)?
+  require(invs1.length()==1 && c::text(invs1[0],"error")=="","sample 1 accepted: "+c::encode(invs1[0]))
+  require(c::text(invs1[0],"tool")=="stillfail.chat_history" && c::text(invs1[0],"action")=="read","sample 1 tool+action restored")
+  require(c::text(c::field(invs1[0],"arguments"),"to")=="C0123456789/1700000000.000100","sample 1 arguments preserved")
+
+  // Real sample 2: stillfail.skill_read<arg_key>action</arg_key><arg_value>read
+  let s2 = c::encode(c::obj([
+    ("tool",c::str("stillfail.skill_read<arg_key>action</arg_key><arg_value>read")),
+    ("arguments",c::obj([("name",c::str("people")),("file",c::str("example.md"))]))
+  ]))
+  let (invs2,_) = run_with_mcp(s2,false)?
+  require(invs2.length()==1 && c::text(invs2[0],"error")=="","sample 2 accepted")
+  require(c::text(invs2[0],"tool")=="stillfail.skill_read" && c::text(invs2[0],"action")=="read","sample 2 tool+action restored")
+
+  // Real sample 3: tool.help<arg_key>action<arg_key>inspect
+  let s3 = c::encode(c::obj([
+    ("tool",c::str("tool.help<arg_key>action<arg_key>inspect")),
+    ("arguments",c::obj([("tool",c::str("stillfail.chat_history"))]))
+  ]))
+  let (invs3,_) = run_with_mcp(s3,false)?
+  require(invs3.length()==1 && c::text(invs3[0],"error")=="","sample 3 accepted")
+  require(c::text(invs3[0],"tool")=="tool.help" && c::text(invs3[0],"action")=="inspect","sample 3 tool+action restored")
+
+  // Real sample 4: tool.help<arg_key>to<arg_key>inspect (non-action leaked key -> auto_action)
+  let s4 = c::encode(c::obj([
+    ("tool",c::str("tool.help<arg_key>to<arg_key>inspect")),
+    ("arguments",c::obj([("tool",c::str("stillfail.chat_history"))]))
+  ]))
+  let (invs4,_) = run_with_mcp(s4,false)?
+  require(invs4.length()==1 && c::text(invs4[0],"error")=="","sample 4 accepted")
+  require(c::text(invs4[0],"tool")=="tool.help" && c::text(invs4[0],"action")=="tool.help stillfail.chat_history","sample 4 tool restored and auto_action filled")
+
+  // Native wire name with XML leak maps to canonical name
+  let s5 = c::encode(c::obj([
+    ("tool",c::str("file_list<arg_key>action</arg_key><arg_value>list dir")),
+    ("arguments",c::obj([("path",c::str(".")),("limit",c::num(10L))]))
+  ]))
+  let (invs5,_) = run_with_mcp(s5,false)?
+  require(invs5.length()==1 && c::text(invs5[0],"error")=="","native wire name leak accepted")
+  require(c::text(invs5[0],"tool")=="file.list" && c::text(invs5[0],"action")=="list dir","native wire name canonicalized")
+
+  // Existing explicit action is preserved (never overwritten by leaked value)
+  let s6 = c::encode(c::obj([
+    ("tool",c::str("tool.help<arg_key>action</arg_key><arg_value>leaked")),
+    ("action",c::str("keep me")),
+    ("arguments",c::obj([("tool",c::str("wait"))]))
+  ]))
+  let (invs6,_) = run_with_mcp(s6,false)?
+  require(invs6.length()==1 && c::text(invs6[0],"error")=="","explicit action accepted")
+  require(c::text(invs6[0],"tool")=="tool.help" && c::text(invs6[0],"action")=="keep me","explicit action preserved")
+
+  // Unregistered tool with XML leak is NOT repaired; strict parse_call error kept
+  let s7 = c::encode(c::obj([
+    ("tool",c::str("unknown.tool<arg_key>action</arg_key><arg_value>read")),
+    ("arguments",c::obj())
+  ]))
+  let (invs7,t7) = run_with_mcp(s7,false)?
+  require(invs7.length()==1 && c::text(invs7[0],"error").contains("missing \"action\""),"unregistered tool still rejected")
+  require(t7.contains("raw_arguments"),"unregistered tool keeps raw_arguments")
+
+  // Credential-blocked calls are never normalized
+  let (invs8,_) = run_with_mcp(s1,true)?
+  require(invs8.length()==1 && c::text(invs8[0],"error").contains("configured credential"),"blocked XML leak not normalized")
+  require(c::text(invs8[0],"tool").contains("<arg_key>"),"blocked XML leak left untouched")
+
+  // Null and blank action values are replaced by the leaked action
+  let s_null = c::encode(c::obj([
+    ("tool",c::str("stillfail.chat_history<arg_key>action</arg_key><arg_value>read")),
+    ("action",json::Json::Null),
+    ("arguments",c::obj([("to",c::str("C0123456789/1700000000.000100"))]))
+  ]))
+  let (invs_null,_) = run_with_mcp(s_null,false)?
+  require(invs_null.length()==1 && c::text(invs_null[0],"error")=="","null action repaired")
+  require(c::text(invs_null[0],"tool")=="stillfail.chat_history" && c::text(invs_null[0],"action")=="read","null action restored from leak")
+
+  let s_blank = c::encode(c::obj([
+    ("tool",c::str("stillfail.skill_read<arg_key>action</arg_key><arg_value>read")),
+    ("action",c::str("   ")),
+    ("arguments",c::obj([("name",c::str("people"))]))
+  ]))
+  let (invs_blank,_) = run_with_mcp(s_blank,false)?
+  require(invs_blank.length()==1 && c::text(invs_blank[0],"error")=="","blank action repaired")
+  require(c::text(invs_blank[0],"tool")=="stillfail.skill_read" && c::text(invs_blank[0],"action")=="read","blank action restored from leak")
+
+  // Non-string action stays rejected by parse_call (not overwritten)
+  let s_non_str = c::encode(c::obj([
+    ("tool",c::str("stillfail.chat_history<arg_key>action</arg_key><arg_value>read")),
+    ("action",c::num(123L)),
+    ("arguments",c::obj([("to",c::str("C0123456789/1700000000.000100"))]))
+  ]))
+  let (invs_non_str,_) = run_with_mcp(s_non_str,false)?
+  require(invs_non_str.length()==1 && c::text(invs_non_str[0],"error").contains("invalid \"action\" length"),"non-string action still rejected")
+
+  // Leaked action over 80 code points is truncated on a UTF-8 boundary
+  let long_act = StringBuilder::new()
+  for _ in 0..90 { long_act.write_string("中") }
+  let cut_act = StringBuilder::new()
+  for _ in 0..26 { cut_act.write_string("中") }
+  let s_long = c::encode(c::obj([
+    ("tool",c::str("stillfail.chat_history<arg_key>action</arg_key><arg_value>"+long_act.to_string())),
+    ("arguments",c::obj([("to",c::str("C0123456789/1700000000.000100"))]))
+  ]))
+  let (invs_long,_) = run_with_mcp(s_long,false)?
+  require(invs_long.length()==1 && c::text(invs_long[0],"error")=="","long leaked action accepted")
+  require(c::text(invs_long[0],"action")==cut_act.to_string(),"long leaked action clamped to UTF-8 80-byte prefix")
+
+  // Exact registered tool name takes priority over XML prefix stripping, and
+  // delimiter-less <arg_key> fragments are never stripped.
+  let v_exact = virtual()
+  let reg_exact = tools::registry(c::obj())
+  reg_exact.register("mcp.demo.lookup","Base lookup",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("demo"))]))
+  reg_exact.register("mcp.demo.lookup<arg_key>v2","Exact v2 lookup",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("demo"))]))
+  reg_exact.register("mcp.demo.lookup<arg_key>action</arg_key><arg_value>v2","Exact tag lookup",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("demo"))]))
+  let r_exact = runtime::open_session(v_exact.ports(),config(),reg_exact)?
+  r_exact.handle(input("prompt",1L))?
+  let exact_call = c::encode(c::obj([
+    ("tool",c::str("mcp.demo.lookup<arg_key>action</arg_key><arg_value>v2")),
+    ("action",c::str("run exact")),
+    ("arguments",c::obj())
+  ]))
+  reply(r_exact,Ok(raw_call("call",exact_call,false)))?
+  let exact_invs : Array[json::Json] = []
+  for e in r_exact.log.state.entries { for inv in c::items(e,"invocations") { exact_invs.push(inv) } }
+  require(exact_invs.length()==1 && c::text(exact_invs[0],"error")=="","exact registered name runs")
+  require(c::text(exact_invs[0],"tool")=="mcp.demo.lookup<arg_key>action</arg_key><arg_value>v2","exact registered name not stripped")
+  r_exact.log.close()
+
+  // Delimiter-less fragment when only base tool is registered is not stripped
+  let v_frag = virtual()
+  let reg_frag = tools::registry(c::obj())
+  reg_frag.register("mcp.demo.lookup","Base lookup",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("demo"))]))
+  let r_frag = runtime::open_session(v_frag.ports(),config(),reg_frag)?
+  r_frag.handle(input("prompt",1L))?
+  let frag_call = c::encode(c::obj([
+    ("tool",c::str("mcp.demo.lookup<arg_key>v2")),
+    ("arguments",c::obj())
+  ]))
+  reply(r_frag,Ok(raw_call("call",frag_call,false)))?
+  let frag_invs : Array[json::Json] = []
+  for e in r_frag.log.state.entries { for inv in c::items(e,"invocations") { frag_invs.push(inv) } }
+  require(frag_invs.length()==1 && c::text(frag_invs[0],"error").contains("missing \"action\""),"delimiter-less fragment not stripped")
+  r_frag.log.close()
+
+  // Next-turn wire replay carries clean tool & action with no <arg_key> or raw_arguments
+  let v_rep = virtual()
+  let reg_rep = tools::registry(c::obj())
+  reg_rep.register("stillfail.chat_history","Read chat history",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("stillfail"))]))
+  let r_rep = runtime::open_session(v_rep.ports(),config(),reg_rep)?
+  r_rep.handle(input("prompt",1L))?
+  reply(r_rep,Ok(raw_call("call",s1,false)))?
+  let entries = c::project(r_rep.log.state,true)
+  let exec = c::field(config(),"execution")
+  for protocol in ["openai_chat_completions","anthropic_messages","openai_responses"] {
+    let wire = c::encode(m::wire(c::put(exec,"protocol",c::str(protocol)),entries,"Conversation",false))
+    require(!wire.contains("<arg_key>"),"wire replay has no leaked xml: "+protocol)
+    require(!wire.contains("raw_arguments"),"wire replay has no raw_arguments: "+protocol)
+    require(wire.contains("stillfail.chat_history") && wire.contains("read"),"wire replay keeps repaired tool and action: "+protocol)
+  }
+  r_rep.log.close()
+  Ok(())
+}
+
+test "runner_repairs_xml_leaked_tool_names" {
+  if call_xml_leak_case() is Err(e) { panic(e) }
+}
+
 /// Run one provider call and return the projected transcript plus the wire
 /// requests the next step would send under each provider protocol.
 fn replay_wires(name : String,arguments : String,blocked : Bool) -> Result[(String,Array[String]),String] {

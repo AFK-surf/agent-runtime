@@ -12,6 +12,48 @@ pub struct Call {
   pub wait_ms : Option[Int64]
 }
 
+/// Some OpenAI-compatible XML tool-call parsers (e.g. GLM-style
+/// `<arg_key>...</arg_key><arg_value>...`) fail to split a missing closing
+/// `</arg_value>` tag after `tool`, so the `tool` value swallows the next
+/// parameter fragment (such as `<arg_key>action</arg_key><arg_value>read`,
+/// `<arg_key>action<arg_key>inspect`, or `<arg_key>to<arg_key>inspect`).
+/// Extract the leading tool name and, when the leaked key is `action`, its
+/// non-empty value. Returns `None` when `raw` does not contain `<arg_key>`
+/// followed by a key-value tag delimiter (`</arg_key>`, `<arg_value>`, or a
+/// second `<arg_key>`) after a non-empty tool prefix.
+pub fn split_leaked_tool_xml(raw : String) -> Option[(String,Option[String])] {
+  let idx = raw.index_of("<arg_key>")
+  if idx<=0 { return None }
+  let mut head = raw.slice(0,idx).trim()
+  if head.ends_with("</arg_value>") {
+    head=head.slice(0,head.length()-12).trim()
+  }
+  if head=="" { return None }
+  let after = raw.slice(idx+9,raw.length())
+  let mut sep = -1
+  let mut sep_len = 0
+  for tag in ["</arg_key>","<arg_value>","<arg_key>"] {
+    let pos = after.index_of(tag)
+    if pos>=0 && (sep<0 || pos<sep) {
+      sep=pos
+      sep_len=tag.length()
+    }
+  }
+  if sep<=0 { return None }
+  let key = after.slice(0,sep).trim()
+  if key!="action" { return Some((head,None)) }
+  let mut rest = after.slice(sep+sep_len,after.length()).trim()
+  if rest.starts_with("<arg_value>") {
+    rest=rest.slice(11,rest.length()).trim()
+  }
+  for stop in ["</arg_value>","<arg_key>","</tool_call>"] {
+    let pos = rest.index_of(stop)
+    if pos>=0 { rest=rest.slice(0,pos) }
+  }
+  rest=rest.trim()
+  if rest=="" { Some((head,None)) } else { Some((head,Some(rest))) }
+}
+
 pub fn parse_call(value : json::Json) -> Result[Call,String] {
   let name = text(value,"tool")
   let action = text(value,"action").trim()

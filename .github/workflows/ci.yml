@@ -77,6 +77,9 @@ jobs:
             pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-${{ hashFiles('pion.lock') }}-
             pion-cas-linux-x64-v1-${{ hashFiles('TOOLCHAIN') }}-
 
+      - name: Test update feed publishing and retries
+        run: python3 -B .github/scripts/test_publish_feeds.py
+
       - name: Run locked workspace and CLI checks
         run: bash scripts/check.sh
 

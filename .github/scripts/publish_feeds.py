@@ -49,7 +49,7 @@ def public_base(config):
 
 def read_manifest(url):
     try:
-        with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=10) as response:
+        with urlopen(Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "mar-release/1.0"}), timeout=10) as response:
             if response.status != 200 or urlsplit(response.url).scheme != "https":
                 raise ValueError("Expected an HTTP 200 manifest over HTTPS")
             body = response.read(MANIFEST_LIMIT + 1)

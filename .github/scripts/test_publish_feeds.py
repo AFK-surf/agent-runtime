@@ -170,12 +170,13 @@ class PublishFeedsTest(unittest.TestCase):
         url = "https://updates.example.com/latest-linux-x86_64.json"
         for code in (404, 503):
             with self.subTest(code=code):
-                with patch.object(feeds, "urlopen", side_effect=HTTPError(url, code, "", None, None)):
+                with patch.object(feeds, "urlopen", side_effect=HTTPError(url, code, "", None, None)) as open_manifest:
                     if code == 404:
                         self.assertIsNone(feeds.read_manifest(url))
                     else:
                         with self.assertRaisesRegex(ValueError, "HTTP 503"):
                             feeds.read_manifest(url)
+                    self.assertEqual(open_manifest.call_args.args[0].get_header("User-agent"), "mar-release/1.0")
 
 
 if __name__ == "__main__":

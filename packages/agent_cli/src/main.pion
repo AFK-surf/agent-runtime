@@ -4,6 +4,8 @@ import "agent_store" as store
 import "json"
 import "os"
 import "fs"
+import "updater"
+import "updater_sys"
 
 let VERSION : String = pkg_version()
 
@@ -70,6 +72,135 @@ fn inspect(w : World,argv : Array[String]) -> Result[Unit,String] {
   Ok(())
 }
 
+let FEED_KIND : String = "mar"
+let UPDATE_VERSION : String = pkg_version()
+
+fn require_https(url : String) -> Result[Unit,String] {
+  if !url.starts_with("https://") { return Err("update feed URL must use HTTPS") }
+  if url.contains("\0") { return Err("update feed URL contains NUL") }
+  Ok(())
+}
+
+fn feed_dir(url : String) -> String {
+  let mut i = url.length()
+  while i > 0 && (url.code_unit_at(i - 1) & 0xFF) != 47 { i = i - 1 }
+  if i == 0 { url } else { url.slice(0, i) }
+}
+
+fn default_feed_url(base : String, platform : String) -> String {
+  if base == "" || platform == "" { "" } else { base + "/latest-" + platform + ".json" }
+}
+
+fn target() -> String {
+  match updater_sys::getenv("MAR_UPDATE_TARGET") {
+    Some(v) if v.length() > 0 => v
+    _ => {
+      let os_name = updater_sys::os_name()
+      if release_platform != "" { release_platform } else {
+        let arch = updater_sys::getenv("MAR_UPDATE_ARCH").unwrap_or("")
+        if arch == "" { os_name } else { os_name + "-" + arch }
+      }
+    }
+  }
+}
+
+fn install_staged(staged : String, exe : String, expected_sha256 : String, expected_size : Int64, expected_version : String) -> Result[Unit,String] {
+  if expected_size >= 0L && updater_sys::file_size(staged) != expected_size { return Err("update artifact size mismatch") }
+  let digest = match updater_sys::file_sha256(staged) {
+    Some(v) => v
+    None => return Err("could not hash update artifact")
+  }
+  if digest != expected_sha256 { return Err("update artifact SHA-256 mismatch") }
+  if !updater_sys::set_exec(staged) { return Err("could not mark update executable") }
+  match updater_sys::probe_version(staged, expected_version) {
+    Err(e) => Err("new update failed version probe: " + e)
+    Ok(_) => {
+      if updater_sys::os_name() == "windows" {
+        let bak = exe + ".old-" + updater_sys::random_hex(8)
+        if !updater_sys::rename_retry(exe, bak) { return Err("could not move installed mar aside") }
+        if !updater_sys::rename_retry(staged, exe) {
+          let _ = updater_sys::rename_retry(bak, exe)
+          return Err("could not install staged mar")
+        }
+        let _ = updater_sys::rm_rf(bak)
+        Ok(())
+      } else {
+        updater_sys::atomic_swap(exe, staged)
+      }
+    }
+  }
+}
+
+fn update_impl(w : World, check : Bool) -> Result[Unit,String] {
+  if release_public_key == "" { return Err("update signing public key is not configured") }
+  let feed_url = match updater_sys::getenv("MAR_UPDATE_FEED_URL") {
+    Some(v) if v != "" => v
+    _ => default_feed_url(release_feed_base, release_platform)
+  }
+  if feed_url == "" { return Err("MAR_UPDATE_FEED_URL is not configured") }
+  require_https(feed_url)?
+  let ring = match updater::KeyRing::from_base64_keys([release_public_key]) {
+    Ok(v) => v
+    Err(_) => return Err("built-in update public key is invalid")
+  }
+  let exe = updater_sys::pid_exe_path(updater_sys::pid()).unwrap_or("")
+  if exe == "" { return Err("could not determine installed mar path") }
+  let current_os = updater_sys::os_version()
+  let feed_path = exe + ".feed-" + updater_sys::random_hex(8)
+  match updater_sys::http_download(feed_url, feed_path, user_agent="mar/" + UPDATE_VERSION) {
+    Err(e) => { let _ = updater_sys::rm_rf(feed_path + ".part"); return Err("downloading update feed failed: " + e) }
+    Ok(_) => ()
+  }
+  let feed = match updater_sys::read_file_text(feed_path) {
+    Some(v) => v
+    None => { let _ = updater_sys::rm_rf(feed_path); return Err("downloaded feed could not be read") }
+  }
+  let _ = updater_sys::rm_rf(feed_path)
+  let _ = updater_sys::rm_rf(feed_path + ".part")
+  let policy = updater::VerifyPolicy::new(
+    FEED_KIND,
+    UPDATE_VERSION,
+    current_build=0L,
+    expected_channel="stable",
+    target=target(),
+    current_os=current_os,
+    now_unix=updater_sys::wall_unix(),
+    require_expiry=false,
+  )
+  let decision = match updater::verify_desktop_feed(feed, ring, policy) {
+    Ok(v) => v
+    Err(_) => return Err("update feed signature or policy verification failed")
+  }
+  match decision {
+    updater::UpdateDecision::UpToDate => { io_println(w, "mar is up to date"); Ok(()) }
+    updater::UpdateDecision::UpdateAvailable(offer) => {
+      if check { io_println(w, "update available: " + offer.version); return Ok(()) }
+      let file = match updater::safe_feed_basename(offer.download_file) {
+        Some(v) => v
+        None => return Err("update artifact path is unsafe")
+      }
+      let staged = exe + ".new-" + updater_sys::random_hex(8)
+      let url = feed_dir(feed_url) + file
+      require_https(url)?
+      match updater_sys::http_download(url, staged, offer.download_size, user_agent="mar/" + UPDATE_VERSION) {
+        Err(e) => { let _ = updater_sys::rm_rf(staged); let _ = updater_sys::rm_rf(staged + ".part"); return Err("downloading update artifact failed: " + e) }
+        Ok(_) => ()
+      }
+      match install_staged(staged, exe, offer.download_sha256, offer.download_size, offer.version) {
+        Err(e) => { let _ = updater_sys::rm_rf(staged); let _ = updater_sys::rm_rf(staged + ".part"); return Err(e) }
+        Ok(_) => { let _ = updater_sys::rm_rf(staged); let _ = updater_sys::rm_rf(staged + ".part"); io_println(w, "updated mar to " + offer.version); Ok(()) }
+      }
+
+    }
+  }
+}
+
+pub fn run_update(w : World, check : Bool) -> Result[Unit,String] {
+  let managed = updater_sys::detect_managed_env()
+  if !managed.allows_self_update() { return Err("self-update is disabled for managed install " + managed.name()) }
+  update_impl(w, check)
+}
+
 pub fn main(w : World) -> Int {
   let argv = world_args(w)
   let cmd = if argv.length()>1 { argv[1] } else { "" }
@@ -78,6 +209,11 @@ pub fn main(w : World) -> Int {
     return 2
   }
   if cmd=="run" && argv.length()==2 { return rpc(w,true) }
+  if cmd=="update" || cmd=="upgrade" {
+    let check = argv.length()==3 && argv[2]=="--check"
+    if argv.length()>3 || (argv.length()==3 && !check) { note(w,"usage: mar update [--check]"); return 2 }
+    return match run_update(w, check) { Ok(_) => 0; Err(e) => { note(w,e); 1 } }
+  }
   match cmd {
     "--version" => { io_println(w,(if is_mar(argv[0]) { "mar " } else { "agent-runtime " })+VERSION+" (protocol=monoid-rpc/1)"); 0 }
     "monoid-rpc" => rpc(w,false)

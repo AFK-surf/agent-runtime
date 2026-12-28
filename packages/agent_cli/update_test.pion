@@ -1,0 +1,116 @@
+import "proc"
+test "default feed URL uses the configured platform" {
+  if default_feed_url("https://updates.example.com/mar", "linux-x86_64") != "https://updates.example.com/mar/latest-linux-x86_64.json" { panic("default feed URL naming") }
+  if default_feed_url("", "linux-x86_64") != "" { panic("empty feed base was accepted") }
+}
+
+test "update requires HTTPS" {
+  if require_https("http://updates.example.com/latest.json") is Ok(_) { panic("HTTP update URL was accepted") }
+  if require_https("https://updates.example.com/latest.json") is Err(_) { panic("HTTPS update URL was rejected") }
+}
+
+test "update rejects an empty trusted keyring" {
+  if updater::KeyRing::from_base64_keys([]) is Ok(_) { panic("empty keyring was accepted") }
+}
+
+test "update rejects malformed trusted keys" {
+  if updater::KeyRing::from_base64_keys(["not-a-key"]) is Ok(_) { panic("malformed key was accepted") }
+}
+
+test "update rejects traversal artifact names" {
+  if updater::safe_feed_basename("../mar") is Some(_) { panic("traversal artifact was accepted") }
+  if updater::safe_feed_basename("mar/../../bin") is Some(_) { panic("nested traversal artifact was accepted") }
+  if updater::safe_feed_basename("mar-1.2.3.tar.gz") is None { panic("safe artifact was rejected") }
+}
+
+test "update rejects a failed staged version probe" {
+  if updater_sys::probe_version("/bin/false", "1.2.3") is Ok(_) { panic("failed staged probe was accepted") }
+}
+
+test "update rejects a mismatched staged version probe" {
+  if updater_sys::probe_version("/bin/sh", "1.2.3") is Ok(_) { panic("mismatched staged probe was accepted") }
+}
+
+test "update managed environment blocks package installs" {
+  if updater_sys::ManagedEnv::Homebrew.allows_self_update() { panic("package-managed install allowed self-update") }
+  if !updater_sys::ManagedEnv::SelfManaged.allows_self_update() { panic("self-managed install was blocked") }
+}
+
+test "staged install rejects SHA mismatch without changing the old file" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let suffix = if updater_sys::os_name() == "windows" { ".exe" } else { "" }
+  let old = root + "/mar-update-old-" + updater_sys::random_hex(8) + suffix
+  let staged = root + "/mar-update-staged-" + updater_sys::random_hex(8) + suffix
+  let bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let old_bytes = "old-mar-binary".to_bytes()
+  if bytes.length() == 0 || !updater_sys::write_file_atomic(old, old_bytes) || !updater_sys::write_file_atomic(staged, bytes) { panic("could not create staged fixture") }
+  let before = updater_sys::read_file_bytes(old).unwrap_or(Bytes::new(0))
+  if install_staged(staged, old, "0000000000000000000000000000000000000000000000000000000000000000", -1L, UPDATE_VERSION) is Ok(_) { panic("SHA mismatch was accepted") }
+  if updater_sys::read_file_bytes(old).unwrap_or(Bytes::new(0)) != before { panic("old file changed after SHA mismatch") }
+  let _ = updater_sys::rm_rf(old); let _ = updater_sys::rm_rf(staged)
+}
+
+test "staged install rejects size mismatch without changing the old file" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let suffix = if updater_sys::os_name() == "windows" { ".exe" } else { "" }
+  let old = root + "/mar-update-old-" + updater_sys::random_hex(8) + suffix
+  let staged = root + "/mar-update-staged-" + updater_sys::random_hex(8) + suffix
+  let bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let sha = updater_sys::file_sha256(source).unwrap_or("")
+  let old_bytes = "old-mar-binary".to_bytes()
+  if bytes.length() == 0 || !updater_sys::write_file_atomic(old, old_bytes) || !updater_sys::write_file_atomic(staged, bytes) { panic("could not create staged fixture") }
+  let before = updater_sys::read_file_bytes(old).unwrap_or(Bytes::new(0))
+  if install_staged(staged, old, sha, 1L, UPDATE_VERSION) is Ok(_) { panic("size mismatch was accepted") }
+  if updater_sys::read_file_bytes(old).unwrap_or(Bytes::new(0)) != before { panic("old file changed after size mismatch") }
+  let _ = updater_sys::rm_rf(old); let _ = updater_sys::rm_rf(staged)
+}
+
+test "staged install rejects a version mismatch without changing the old file" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let suffix = if updater_sys::os_name() == "windows" { ".exe" } else { "" }
+  let old = root + "/mar-update-old-" + updater_sys::random_hex(8) + suffix
+  let staged = root + "/mar-update-staged-" + updater_sys::random_hex(8) + suffix
+  let bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let sha = updater_sys::file_sha256(source).unwrap_or("")
+  let size = updater_sys::file_size(source)
+  let old_bytes = "old-mar-binary".to_bytes()
+  if bytes.length() == 0 || !updater_sys::write_file_atomic(old, old_bytes) || !updater_sys::write_file_atomic(staged, bytes) { panic("could not create staged fixture") }
+  let before = updater_sys::read_file_bytes(old).unwrap_or(Bytes::new(0))
+  if install_staged(staged, old, sha, size, "0.0.0") is Ok(_) { panic("version mismatch was accepted") }
+  if updater_sys::read_file_bytes(old).unwrap_or(Bytes::new(0)) != before { panic("old file changed after version mismatch") }
+  let _ = updater_sys::rm_rf(old); let _ = updater_sys::rm_rf(staged)
+}
+
+test "staged install swaps a valid mar binary" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let suffix = if updater_sys::os_name() == "windows" { ".exe" } else { "" }
+  let old = root + "/mar-update-old-" + updater_sys::random_hex(8) + suffix
+  let staged = root + "/mar-update-staged-" + updater_sys::random_hex(8) + suffix
+  let bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let sha = updater_sys::file_sha256(source).unwrap_or("")
+  let size = updater_sys::file_size(source)
+  let old_bytes = "old-mar-binary".to_bytes()
+  if bytes.length() == 0 || !updater_sys::write_file_atomic(old, old_bytes) || !updater_sys::write_file_atomic(staged, bytes) { panic("could not create staged fixture") }
+  if install_staged(staged, old, sha, size, UPDATE_VERSION) is Err(_) { panic("valid staged binary was rejected") }
+  if updater_sys::file_sha256(old).unwrap_or("") != sha { panic("swapped binary does not match staged binary") }
+  let _ = updater_sys::rm_rf(old); let _ = updater_sys::rm_rf(staged)
+}
+
+test "mar update command reports usage and fails closed" (w : World) {
+  let bin = env_get(w, "PION_TEST_BIN").unwrap_or("")
+  if bin == "" { panic("test binary path is not configured") }
+  let opts = proc::SpawnOptions::{..proc::spawn_options(), stdin:proc::Stdio::Null, stdout:proc::Stdio::Pipe, stderr:proc::Stdio::Pipe}
+  let bad = match proc::output(w, [bin, "update", "--bad-flag"], opts, proc::output_options()) { Ok(v) => v; Err(_) => panic("could not run mar update bad flag") }
+  if bad.status.code().unwrap_or(0) != 2 || !bad.stderr.to_string().contains("usage:") { panic("bad update flag did not report usage") }
+  let check = match proc::output(w, [bin, "update", "--check"], opts, proc::output_options()) { Ok(v) => v; Err(_) => panic("could not run mar update check") }
+  let err = check.stderr.to_string()
+  if check.status.code().unwrap_or(0) != 1 || !err.contains("update signing public key is not configured") || err.contains("see mar --help") { panic("update check did not fail closed") }
+}

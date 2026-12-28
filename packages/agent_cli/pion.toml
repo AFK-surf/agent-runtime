@@ -11,6 +11,8 @@ agent_store = { path = "../agent_store" }
 agent_runtime = { path = "../agent_runtime" }
 agent_shell = { path = "../agent_shell" }
 json = { workspace = true }
+updater = { workspace = true }
+updater_sys = { workspace = true }
 os = { std = true }
 net = { std = true }
 fs = { std = true }

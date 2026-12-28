@@ -84,20 +84,30 @@ jobs:
       matrix:
         include:
           - platform: darwin-arm64
+            feed_os: macos
+            feed_arch: aarch64
             runner: macos-15
             cas: darwin-arm64
           - platform: linux-x64
+            feed_os: linux
+            feed_arch: x86_64
             runner: ubuntu-24.04
             cas: linux-x64
             target: amd64_sysv-musl
           - platform: linux-arm64
+            feed_os: linux
+            feed_arch: aarch64
             runner: ubuntu-24.04-arm
             cas: linux-arm64
             target: arm64-musl
           - platform: windows-x64
+            feed_os: windows
+            feed_arch: x86_64
             runner: windows-2025
             cas: windows-x64
           - platform: windows-arm64
+            feed_os: windows
+            feed_arch: aarch64
             runner: windows-11-arm
             cas: windows-arm64
     runs-on: ${{ matrix.runner }}
@@ -177,7 +187,19 @@ jobs:
 
       - name: Build and check mar.exe
         if: runner.os == 'Windows'
+        env:
+          RELEASE_PUBLIC_KEY: ${{ vars.PION_RELEASE_PUBKEY }}
+          RELEASE_FEED_BASE: ${{ vars.PION_RELEASE_FEED_BASE }}
         run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("packages/agent_cli/src/release_config.pion")
+          import os
+          s = p.read_text().replace('let release_platform : String = ""', 'let release_platform : String = "${{ matrix.feed_os }}-${{ matrix.feed_arch }}"')
+          if os.environ.get("RELEASE_PUBLIC_KEY"): s = s.replace('let release_public_key : String = ""', 'let release_public_key : String = "' + os.environ["RELEASE_PUBLIC_KEY"] + '"')
+          if os.environ.get("RELEASE_FEED_BASE"): s = s.replace('let release_feed_base : String = ""', 'let release_feed_base : String = "' + os.environ["RELEASE_FEED_BASE"] + '"')
+          p.write_text(s)
+          PY
           mkdir -p dist/bin
           pionc build --release --strip --locked packages/agent_cli -o dist/bin/mar.exe
           test "$(./dist/bin/mar.exe --version | tr -d '\r')" = "mar ${TAG#v} (protocol=monoid-rpc/1)"
@@ -200,12 +222,25 @@ jobs:
           } finally { $image.Dispose() }
           $version = & "$env:RUNNER_TEMP/mar/mar.exe" --version
           if ($LASTEXITCODE -ne 0 -or $version -cne "mar $($env:TAG.Substring(1)) (protocol=monoid-rpc/1)") { throw "Unexpected version $version" }
+          New-Item -ItemType Directory -Force -Path raw | Out-Null
+          Copy-Item dist/bin/mar.exe raw/mar-${{ matrix.feed_os }}-${{ matrix.feed_arch }}.exe
 
       - name: Build and check mar
         if: runner.os != 'Windows'
         env:
+          RELEASE_PUBLIC_KEY: ${{ vars.PION_RELEASE_PUBKEY }}
+          RELEASE_FEED_BASE: ${{ vars.PION_RELEASE_FEED_BASE }}
           TARGET: ${{ matrix.target }}
         run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path("packages/agent_cli/src/release_config.pion")
+          s = p.read_text().replace('let release_platform : String = ""', 'let release_platform : String = "${{ matrix.feed_os }}-${{ matrix.feed_arch }}"')
+          if os.environ.get("RELEASE_PUBLIC_KEY"): s = s.replace('let release_public_key : String = ""', 'let release_public_key : String = "' + os.environ["RELEASE_PUBLIC_KEY"] + '"')
+          if os.environ.get("RELEASE_FEED_BASE"): s = s.replace('let release_feed_base : String = ""', 'let release_feed_base : String = "' + os.environ["RELEASE_FEED_BASE"] + '"')
+          p.write_text(s)
+          PY
           eval "$(sh scripts/ensure-pionc.sh --env)"
           if [ "$PION_BUILD_SHA" != "$(cat TOOLCHAIN)" ]; then echo "Expected the pinned Pion toolchain" >&2; exit 1; fi
           mkdir -p dist/bin
@@ -218,6 +253,8 @@ jobs:
             sh scripts/check-cli-links.sh dist/bin/mar
           fi
           ./dist/bin/mar --version | grep -Fx "mar ${TAG#v} (protocol=monoid-rpc/1)"
+          mkdir -p raw
+          cp dist/bin/mar raw/mar-${{ matrix.feed_os }}-${{ matrix.feed_arch }}
 
       - name: Package
         if: runner.os != 'Windows'
@@ -231,6 +268,13 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-${{ matrix.platform }}
+          path: raw/*
           if-no-files-found: error
           retention-days: 7
 
@@ -318,10 +362,22 @@ jobs:
       - name: Record job start time
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify-tag.outputs.sha }}
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           name: release-assets
           path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: raw-*
+          path: raw
+          merge-multiple: true
 
       - name: Create or update the GitHub Release
         run: |
@@ -330,6 +386,42 @@ jobs:
           else
             gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
           fi
+
+      - name: Publish signed static update manifests
+        env:
+          PION_RELEASE_ED25519_SEED: ${{ secrets.PION_RELEASE_ED25519_SEED }}
+          PION_RELEASE_CONFIG: ${{ vars.PION_RELEASE_CONFIG }}
+          PION_RELEASE_PUBKEY: ${{ vars.PION_RELEASE_PUBKEY }}
+          PION_RELEASE_INITIAL: ${{ vars.PION_RELEASE_INITIAL }}
+        run: |
+          if [ -z "$PION_RELEASE_ED25519_SEED" ] || [ -z "$PION_RELEASE_CONFIG" ] || [ -z "$PION_RELEASE_PUBKEY" ]; then
+            echo "::notice title=Static update feed skipped::signing key, public key, or release config is not configured"
+            exit 0
+          fi
+          eval "$(sh scripts/ensure-pionc.sh --env)"
+          printf '%s\n' "$PION_RELEASE_CONFIG" > "$RUNNER_TEMP/release.json"
+          python3 - "$RUNNER_TEMP/release.json" <<'PY'
+          import json, sys
+          p = json.load(open(sys.argv[1]))
+          if p.get("kind") != "mar" or p.get("channel") != "stable" or p.get("allow_http") is True:
+              raise SystemExit("release config must set kind=mar and HTTPS-only publishing")
+          PY
+          git clone --filter=blob:none https://github.com/AFK-surf/pion-native.git "$RUNNER_TEMP/pion-native"
+          git -C "$RUNNER_TEMP/pion-native" checkout --detach de6f5dc4c086db51a6612f6213382a3849529b23
+          pionc build --release --locked "$RUNNER_TEMP/pion-native/packages/pion_release" -o "$RUNNER_TEMP/pion-release"
+          build=$(git rev-list --count "${{ needs.verify-tag.outputs.sha }}")
+          for raw in raw/*; do
+            [ -f "$raw" ] || continue
+            name=$(basename "$raw")
+            platform=${name#mar-}
+            platform=${platform%.exe}
+            os=${platform%%-*}
+            arch=${platform#*-}
+            printf '{"version":"%s","build":%s,"file":"%s"}\n' "${TAG#v}" "$build" "$name" > "$RUNNER_TEMP/build-$platform.json"
+            args=(publish "$RUNNER_TEMP/release.json" "$os" "$arch" "$RUNNER_TEMP/build-$platform.json" --archive "$raw" --expected-pubkey "$PION_RELEASE_PUBKEY")
+            [ "$PION_RELEASE_INITIAL" = true ] && args+=(--initial)
+            PION_RELEASE_ED25519_SEED="$PION_RELEASE_ED25519_SEED" "$RUNNER_TEMP/pion-release" "${args[@]}"
+          done
 
       - name: Warn if job exceeded 60s budget
         if: always()

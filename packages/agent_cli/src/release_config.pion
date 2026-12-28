@@ -1,0 +1,4 @@
+// Release builds may replace these values at build time. Empty defaults fail closed.
+let release_public_key : String = ""
+let release_feed_base : String = ""
+let release_platform : String = ""

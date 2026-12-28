@@ -6,8 +6,10 @@ members = ["packages/agent_core", "packages/agent_store", "packages/agent_model"
 # Keep external packages and terminal dependencies in pion.lock.
 # Pinned to pion-tui 628ea507's rev for nominal type compatibility in mar_tui.
 json = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/json" }
+updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/updater" }
+updater_sys = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c5bf12240f6700e95c8d534b04377ff769c4c647", subdir = "packages/updater_sys" }
 uuid = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/uuid" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/crypto" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/crypto" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/base64" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/url" }
 http1 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/http1" }
@@ -26,9 +28,9 @@ app = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b
 input = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/input" }
 widgets = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/widgets" }
 tuitest = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/tuitest" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/tls13" }
-webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/webpki_roots" }
-pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "b7b26d0779dcc7efac9b3aac46962dcabb6c5f48", subdir = "packages/pion_auth" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/tls13" }
+webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/webpki_roots" }
+pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "ed792e96d80553018914c232282aa5899ddc93a4", subdir = "packages/pion_auth" }
 
 [native]
-allow_deps = ["crypto_accel", "tty"]
+allow_deps = ["crypto_accel", "tty", "updater_sys"]

@@ -209,7 +209,7 @@ test "standalone_provider_capabilities" (w : World) {
       let _ = fs::remove_all(w,dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }
 
@@ -372,7 +372,7 @@ test "opencode_presets_headers_environment_and_protection" (w : World) {
       let _ = fs::remove_all(w,dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }
 

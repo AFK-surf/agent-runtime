@@ -316,7 +316,7 @@ test "oauth_four_providers_login_refresh_and_copilot_exchange" (w : World) {
       let _ = fs::remove_all(w, dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }
 
@@ -327,7 +327,7 @@ test "oauth_import_codex_cli_auth_and_real_loopback_http" (w : World) {
       let _ = fs::remove_all(w, dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }
 
@@ -380,7 +380,7 @@ test "codex_cli_import_preserves_jwt_exp_without_immediate_refresh" (w : World) 
       let _ = fs::remove_all(w, dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }
 
@@ -440,6 +440,6 @@ test "oauth_refresh_rereads_under_lock_skips_stale_double_refresh" (w : World) {
       let _ = fs::remove_all(w, dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }

@@ -68,6 +68,6 @@ test "opencode_session_header_from_config_to_model_port" (w : World) {
       let _ = fs::remove_all(w,dir)
       if result is Err(e) { panic(e) }
     }
-    Err(e) => panic(e)
+    Err(e) => panic(e.to_string())
   }
 }

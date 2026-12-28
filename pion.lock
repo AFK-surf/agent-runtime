@@ -242,6 +242,6 @@ subdir = "packages/widgets"
 [[package]]
 name = "zstd"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "rev:be8b36c5da37a14d6da730afa6694f20276e3104"
+rev = "be8b36c5da37a14d6da730afa6694f20276e3104"
 subdir = "packages/zstd"

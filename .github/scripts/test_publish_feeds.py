@@ -89,6 +89,8 @@ class PublishFeedsTest(unittest.TestCase):
         def publish(command, **kwargs):
             platform = f"{command[3]}-{command[4]}"
             self.assertIn("--initial", command)
+            self.assertNotIn("--delta-mode", command)
+            self.assertNotIn("--delta-deadline-sec", command)
             with lock:
                 attempts.append(platform)
                 should_fail = len(attempts) == 3
@@ -227,7 +229,10 @@ class PublishFeedsTest(unittest.TestCase):
                 self.env[feeds.PREVIOUS_KEY] = self.previous_key
                 self.publish()
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][-2:], ["--prev-pubkey", self.previous_key])
+        prev_idx = calls[0].index("--prev-pubkey")
+        self.assertEqual(calls[0][prev_idx:prev_idx + 2], ["--prev-pubkey", self.previous_key])
+        delta_idx = calls[0].index("--delta-mode")
+        self.assertEqual(calls[0][delta_idx:delta_idx + 4], ["--delta-mode", "binary", "--delta-deadline-sec", "15"])
         self.assertNotIn("--initial", calls[0])
 
     def test_github_channel_url_matches_publisher(self):

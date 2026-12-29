@@ -104,8 +104,15 @@ fn target() -> String {
   }
 }
 
-fn install_staged(staged : String, exe : String, expected_sha256 : String, expected_size : Int64, expected_version : String) -> Result[Unit,String] {
-  if expected_size >= 0L && updater_sys::file_size(staged) != expected_size { return Err("update artifact size mismatch") }
+fn verify_and_probe_staged(
+  staged : String,
+  expected_sha256 : String,
+  expected_size : Int64,
+  expected_version : String,
+) -> Result[Unit,String] {
+  if expected_size >= 0L && updater_sys::file_size(staged) != expected_size {
+    return Err("update artifact size mismatch")
+  }
   let digest = match updater_sys::file_sha256(staged) {
     Some(v) => v
     None => return Err("could not hash update artifact")
@@ -114,21 +121,246 @@ fn install_staged(staged : String, exe : String, expected_sha256 : String, expec
   if !updater_sys::set_exec(staged) { return Err("could not mark update executable") }
   match updater_sys::probe_version(staged, expected_version) {
     Err(e) => Err("new update failed version probe: " + e)
-    Ok(_) => {
-      if updater_sys::os_name() == "windows" {
-        let bak = exe + ".old-" + updater_sys::random_hex(8)
-        if !updater_sys::rename_retry(exe, bak) { return Err("could not move installed mar aside") }
-        if !updater_sys::rename_retry(staged, exe) {
-          let _ = updater_sys::rename_retry(bak, exe)
-          return Err("could not install staged mar")
-        }
-        let _ = updater_sys::rm_rf(bak)
-        Ok(())
-      } else {
-        updater_sys::atomic_swap(exe, staged)
-      }
-    }
+    Ok(_) => Ok(())
   }
+}
+
+fn swap_windows_with(
+  exe : String,
+  staged : String,
+  bak : String,
+  rename_fn : (String, String) -> Bool,
+  rm_fn : (String) -> Bool,
+) -> Result[Unit,String] {
+  if !rename_fn(exe, bak) { return Err("could not move installed mar aside") }
+  if !rename_fn(staged, exe) {
+    if !rename_fn(bak, exe) {
+      return Err("could not install staged mar and could not restore backup at " + bak)
+    }
+    return Err("could not install staged mar")
+  }
+  let _ = rm_fn(bak)
+  Ok(())
+}
+
+fn swap_staged_exe(exe : String, staged : String) -> Result[Unit,String] {
+  if updater_sys::os_name() == "windows" {
+    let bak = exe + ".old-" + updater_sys::random_hex(8)
+    swap_windows_with(
+      exe,
+      staged,
+      bak,
+      fn(src : String, dst : String) -> Bool { updater_sys::rename_retry(src, dst) },
+      fn(path : String) -> Bool { updater_sys::rm_rf(path) },
+    )
+  } else {
+    updater_sys::atomic_swap(exe, staged)
+  }
+}
+
+fn install_staged(staged : String, exe : String, expected_sha256 : String, expected_size : Int64, expected_version : String) -> Result[Unit,String] {
+  verify_and_probe_staged(staged, expected_sha256, expected_size, expected_version)?
+  swap_staged_exe(exe, staged)
+}
+
+fn cleanup_temp(path : String) -> Unit {
+  let _ = updater_sys::rm_rf(path)
+  let _ = updater_sys::rm_rf(path + ".part")
+}
+
+fn update_policy(current_os : String, now_unix : Int64, current_build : Int64 = release_build) -> updater::VerifyPolicy {
+  updater::VerifyPolicy::new(
+    FEED_KIND,
+    UPDATE_VERSION,
+    current_build=current_build,
+    expected_channel="stable",
+    target=target(),
+    current_os=current_os,
+    now_unix=now_unix,
+    require_expiry=false,
+    allow_delta=current_build > 0L,
+  )
+}
+
+fn stage_delta_file(
+  exe : String,
+  delta_path : String,
+  staged : String,
+  expected_delta_sha256 : String,
+  expected_delta_size : Int64,
+  expected_target_sha256 : String,
+  expected_target_size : Int64,
+) -> Result[Unit,String] {
+  if expected_delta_size < 0L || updater_sys::file_size(delta_path) != expected_delta_size {
+    return Err("delta artifact size mismatch")
+  }
+  let digest = match updater_sys::file_sha256(delta_path) {
+    Some(v) => v
+    None => return Err("could not hash delta artifact")
+  }
+  if digest != expected_delta_sha256 { return Err("delta artifact SHA-256 mismatch") }
+  let old_bytes = match updater_sys::read_file_bytes(exe) {
+    Some(v) => v
+    None => return Err("could not read installed mar binary")
+  }
+  let delta_bytes = match updater_sys::read_file_bytes(delta_path) {
+    Some(v) => v
+    None => return Err("could not read delta artifact")
+  }
+  let patched = match updater::apply_delta_bytes(
+    old_bytes,
+    delta_bytes,
+    expected_made_size=expected_target_size,
+    expected_made_sha256=expected_target_sha256,
+  ) {
+    Ok(v) => v
+    Err(_) => return Err("applying delta artifact failed")
+  }
+  if !updater_sys::write_file_atomic(staged, patched) {
+    cleanup_temp(staged)
+    return Err("could not write patched update artifact")
+  }
+  Ok(())
+}
+
+fn apply_delta_install(
+  exe : String,
+  delta_path : String,
+  staged : String,
+  expected_delta_sha256 : String,
+  expected_delta_size : Int64,
+  expected_target_sha256 : String,
+  expected_target_size : Int64,
+  expected_version : String,
+) -> Result[Unit,String] {
+  let result = match stage_delta_file(
+    exe,
+    delta_path,
+    staged,
+    expected_delta_sha256,
+    expected_delta_size,
+    expected_target_sha256,
+    expected_target_size,
+  ) {
+    Err(e) => Err(e)
+    Ok(_) => install_staged(staged, exe, expected_target_sha256, expected_target_size, expected_version)
+  }
+  cleanup_temp(delta_path)
+  cleanup_temp(staged)
+  result
+}
+
+fn prepare_full_staged(
+  feed_url : String,
+  exe : String,
+  file_name : String,
+  expected_sha256 : String,
+  expected_size : Int64,
+  expected_version : String,
+  download : (String, String, Int64) -> Result[Unit,String],
+) -> Result[String,String] {
+  let file = match updater::safe_feed_basename(file_name) {
+    Some(v) => v
+    None => return Err("update artifact path is unsafe")
+  }
+  let url = feed_dir(feed_url) + file
+  require_https(url)?
+  let staged = exe + ".new-" + updater_sys::random_hex(8)
+  match download(url, staged, expected_size) {
+    Err(e) => { cleanup_temp(staged); return Err("downloading update artifact failed: " + e) }
+    Ok(_) => ()
+  }
+  match verify_and_probe_staged(staged, expected_sha256, expected_size, expected_version) {
+    Err(e) => { cleanup_temp(staged); Err(e) }
+    Ok(_) => Ok(staged)
+  }
+}
+
+fn prepare_delta_staged(
+  feed_url : String,
+  exe : String,
+  offer : updater::SelectedArtifact,
+  download : (String, String, Int64) -> Result[Unit,String],
+) -> Result[String,String] {
+  let file = match updater::safe_feed_basename(offer.download_file) {
+    Some(v) => v
+    None => return Err("delta artifact path is unsafe")
+  }
+  let delta_url = feed_dir(feed_url) + file
+  require_https(delta_url)?
+  let delta_path = exe + ".delta-" + updater_sys::random_hex(8)
+  let staged = exe + ".new-" + updater_sys::random_hex(8)
+  match download(delta_url, delta_path, offer.download_size) {
+    Err(e) => {
+      cleanup_temp(delta_path)
+      cleanup_temp(staged)
+      return Err("downloading delta artifact failed: " + e)
+    }
+    Ok(_) => ()
+  }
+  let staged_res = stage_delta_file(
+    exe,
+    delta_path,
+    staged,
+    offer.download_sha256,
+    offer.download_size,
+    offer.target_sha256,
+    offer.target_size,
+  )
+  cleanup_temp(delta_path)
+  match staged_res {
+    Err(e) => { cleanup_temp(staged); return Err(e) }
+    Ok(_) => ()
+  }
+  match verify_and_probe_staged(staged, offer.target_sha256, offer.target_size, offer.version) {
+    Err(e) => { cleanup_temp(staged); Err(e) }
+    Ok(_) => Ok(staged)
+  }
+}
+
+fn install_offer_with_swap(
+  feed_url : String,
+  exe : String,
+  offer : updater::SelectedArtifact,
+  download : (String, String, Int64) -> Result[Unit,String],
+  swap_fn : (String, String) -> Result[Unit,String],
+) -> Result[Unit,String] {
+  let staged = if offer.is_delta {
+    match prepare_delta_staged(feed_url, exe, offer, download) {
+      Ok(s) => s
+      Err(_) => prepare_full_staged(
+        feed_url,
+        exe,
+        offer.full_file,
+        offer.full_sha256,
+        offer.full_size,
+        offer.version,
+        download,
+      )?
+    }
+  } else {
+    prepare_full_staged(
+      feed_url,
+      exe,
+      offer.download_file,
+      offer.download_sha256,
+      offer.download_size,
+      offer.version,
+      download,
+    )?
+  }
+  let result = swap_fn(exe, staged)
+  cleanup_temp(staged)
+  result
+}
+
+fn install_offer_with(
+  feed_url : String,
+  exe : String,
+  offer : updater::SelectedArtifact,
+  download : (String, String, Int64) -> Result[Unit,String],
+) -> Result[Unit,String] {
+  install_offer_with_swap(feed_url, exe, offer, download, swap_staged_exe)
 }
 
 fn update_impl(w : World, check : Bool) -> Result[Unit,String] {
@@ -148,25 +380,15 @@ fn update_impl(w : World, check : Bool) -> Result[Unit,String] {
   let current_os = updater_sys::os_version()
   let feed_path = exe + ".feed-" + updater_sys::random_hex(8)
   match updater_sys::http_download(feed_url, feed_path, user_agent="mar/" + UPDATE_VERSION) {
-    Err(e) => { let _ = updater_sys::rm_rf(feed_path + ".part"); return Err("downloading update feed failed: " + e) }
+    Err(e) => { cleanup_temp(feed_path); return Err("downloading update feed failed: " + e) }
     Ok(_) => ()
   }
   let feed = match updater_sys::read_file_text(feed_path) {
     Some(v) => v
-    None => { let _ = updater_sys::rm_rf(feed_path); return Err("downloaded feed could not be read") }
+    None => { cleanup_temp(feed_path); return Err("downloaded feed could not be read") }
   }
-  let _ = updater_sys::rm_rf(feed_path)
-  let _ = updater_sys::rm_rf(feed_path + ".part")
-  let policy = updater::VerifyPolicy::new(
-    FEED_KIND,
-    UPDATE_VERSION,
-    current_build=0L,
-    expected_channel="stable",
-    target=target(),
-    current_os=current_os,
-    now_unix=updater_sys::wall_unix(),
-    require_expiry=false,
-  )
+  cleanup_temp(feed_path)
+  let policy = update_policy(current_os, updater_sys::wall_unix())
   let decision = match updater::verify_desktop_feed(feed, ring, policy) {
     Ok(v) => v
     Err(_) => return Err("update feed signature or policy verification failed")
@@ -175,22 +397,12 @@ fn update_impl(w : World, check : Bool) -> Result[Unit,String] {
     updater::UpdateDecision::UpToDate => { io_println(w, "mar is up to date"); Ok(()) }
     updater::UpdateDecision::UpdateAvailable(offer) => {
       if check { io_println(w, "update available: " + offer.version); return Ok(()) }
-      let file = match updater::safe_feed_basename(offer.download_file) {
-        Some(v) => v
-        None => return Err("update artifact path is unsafe")
+      let download = fn(url : String, dest : String, expected_size : Int64) -> Result[Unit,String] {
+        updater_sys::http_download(url, dest, expected_size, user_agent="mar/" + UPDATE_VERSION)
       }
-      let staged = exe + ".new-" + updater_sys::random_hex(8)
-      let url = feed_dir(feed_url) + file
-      require_https(url)?
-      match updater_sys::http_download(url, staged, offer.download_size, user_agent="mar/" + UPDATE_VERSION) {
-        Err(e) => { let _ = updater_sys::rm_rf(staged); let _ = updater_sys::rm_rf(staged + ".part"); return Err("downloading update artifact failed: " + e) }
-        Ok(_) => ()
-      }
-      match install_staged(staged, exe, offer.download_sha256, offer.download_size, offer.version) {
-        Err(e) => { let _ = updater_sys::rm_rf(staged); let _ = updater_sys::rm_rf(staged + ".part"); return Err(e) }
-        Ok(_) => { let _ = updater_sys::rm_rf(staged); let _ = updater_sys::rm_rf(staged + ".part"); io_println(w, "updated mar to " + offer.version); Ok(()) }
-      }
-
+      install_offer_with(feed_url, exe, offer, download)?
+      io_println(w, "updated mar to " + offer.version)
+      Ok(())
     }
   }
 }

@@ -430,8 +430,8 @@ jobs:
             echo "::error::The pinned Pion release toolchain is unavailable."
             exit 1
           fi
-          git clone --depth 1 --branch pion_release-v0.1.4 https://github.com/AFK-surf/pion-native.git "$RUNNER_TEMP/pion-native"
-          test "$(git -C "$RUNNER_TEMP/pion-native" rev-parse HEAD)" = 643d027b190a3d4a780f11c1b3368512f9946284
+          git clone --depth 1 --branch pion_release-v0.2.0 https://github.com/AFK-surf/pion-native.git "$RUNNER_TEMP/pion-native"
+          test "$(git -C "$RUNNER_TEMP/pion-native" rev-parse HEAD)" = 2e27f904886ad2a6556d3ee5471c7ad0294cc1b9
           pionc build --release --locked "$RUNNER_TEMP/pion-native/packages/pion_release" -o "$RUNNER_TEMP/pion-release"
           build=$(git rev-list --count HEAD)
           python3 .github/scripts/publish_feeds.py publish "$RUNNER_TEMP/pion-release" raw "$TAG" "$build"

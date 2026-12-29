@@ -114,3 +114,426 @@ test "mar update command reports usage and fails closed" (w : World) {
   let err = check.stderr.to_string()
   if check.status.code().unwrap_or(0) != 1 || !err.contains("update signing public key is not configured") || err.contains("see mar --help") { panic("update check did not fail closed") }
 }
+
+fn require_only_file(dir : String, expected_name : String, context : String) -> Unit {
+  let entries = updater_sys::list_dir(dir)
+  if entries.length() != 1 || entries[0] != expected_name {
+    panic(context + ": unexpected temp files remained")
+  }
+}
+
+fn make_delta_offer(
+  delta_file : String,
+  delta_sha256 : String,
+  delta_size : Int64,
+  target_sha256 : String,
+  target_size : Int64,
+  full_file : String,
+  full_sha256 : String,
+  full_size : Int64,
+  version : String,
+) -> updater::SelectedArtifact {
+  updater::SelectedArtifact::{
+    kind: FEED_KIND,
+    channel: "stable",
+    target: "linux-x86_64",
+    version: version,
+    build: 42L,
+    published_at: 0L,
+    download_file: delta_file,
+    download_sha256: delta_sha256,
+    download_size: delta_size,
+    target_sha256: target_sha256,
+    target_size: target_size,
+    is_delta: true,
+    from_version: UPDATE_VERSION,
+    from_build: 41L,
+    full_file: full_file,
+    full_sha256: full_sha256,
+    full_size: full_size,
+    raw: Some(updater::RawArtifact::{ sha256: target_sha256, size: target_size }),
+  }
+}
+
+test "update policy enables delta only for positive release builds" {
+  let dev = update_policy("", 0L)
+  if dev.current_build != 0L || dev.allow_delta { panic("dev build enabled delta") }
+  let rel = update_policy("", 0L, 41L)
+  if rel.current_build != 41L || !rel.allow_delta { panic("release build did not enable delta") }
+}
+
+test "signed manifest with raw and deltas selects delta and retains full fallback" {
+  let pubkey = "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+  let manifest = "{\"file\":\"mar-42-linux-x86_64\",\"version\":\"9.9.9\",\"versionCode\":42,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"size\":1024,\"raw\":{\"size\":1024,\"sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"deltas\":[{\"from_build\":41,\"file\":\"mar-41-to-42-linux-x86_64.delta\",\"size\":128,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}],\"signed\":{\"key\":\"65b60673d6ed884b\",\"release\":\"eyJidWlsZCI6NDIsImNoYW5uZWwiOiJzdGFibGUiLCJkZWx0YXMiOlt7ImZpbGUiOiJtYXItNDEtdG8tNDItbGludXgteDg2XzY0LmRlbHRhIiwiZnJvbV9idWlsZCI6NDEsInNoYTI1NiI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIiLCJzaXplIjoxMjh9XSwiZmlsZSI6Im1hci00Mi1saW51eC14ODZfNjQiLCJraW5kIjoibWFyIiwicmF3Ijp7InNoYTI1NiI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJzaXplIjoxMDI0fSwic2hhMjU2IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsInNpemUiOjEwMjQsInZlcnNpb24iOiI5LjkuOSJ9\",\"signature\":\"SD2q7hc7wK05/NSqtYWRPydHbJethLzdBiQyKFxsVKQPLDHJcIUKVGdUCqHlpOs8JHrbrkGRT63LD7Y4PaQ/Cw==\"}}"
+  let ring = match updater::KeyRing::from_base64_keys([pubkey]) {
+    Ok(v) => v
+    Err(_) => panic("valid test public key was rejected")
+  }
+  let full_decision = match updater::verify_desktop_feed(manifest, ring, update_policy("", 0L, 0L)) {
+    Ok(v) => v
+    Err(_) => panic("valid signed manifest was rejected without delta")
+  }
+  match full_decision {
+    updater::UpdateDecision::UpdateAvailable(offer) => {
+      if offer.is_delta || offer.download_file != "mar-42-linux-x86_64" {
+        panic("zero build should select full artifact")
+      }
+    }
+    updater::UpdateDecision::UpToDate => panic("expected update available without delta")
+  }
+  let delta_decision = match updater::verify_desktop_feed(manifest, ring, update_policy("", 0L, 41L)) {
+    Ok(v) => v
+    Err(_) => panic("valid signed manifest was rejected with delta")
+  }
+  match delta_decision {
+    updater::UpdateDecision::UpdateAvailable(offer) => {
+      if !offer.is_delta { panic("matching current_build did not select delta") }
+      if offer.download_file != "mar-41-to-42-linux-x86_64.delta" || offer.download_size != 128L {
+        panic("delta download metadata mismatch")
+      }
+      if offer.target_size != 1024L || offer.full_file != "mar-42-linux-x86_64" || offer.full_size != 1024L {
+        panic("delta target or full fallback metadata mismatch")
+      }
+    }
+    updater::UpdateDecision::UpToDate => panic("expected update available with delta")
+  }
+}
+
+test "delta apply reconstructs valid SFDELTA1 target and installs cleanly" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let dir = root + "/mar-delta-ok-" + updater_sys::random_hex(8)
+  if !updater_sys::mkdir_p(dir) { panic("could not create delta test dir") }
+  let exe_name = if updater_sys::os_name() == "windows" { "mar.exe" } else { "mar" }
+  let exe = dir + "/" + exe_name
+  let new_bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let new_sha = updater_sys::file_sha256(source).unwrap_or("")
+  let new_size = updater_sys::file_size(source)
+  let old_bytes = "old-mar-binary-content-for-delta".to_bytes()
+  if new_bytes.length() == 0 || !updater_sys::write_file_atomic(exe, old_bytes) {
+    let _ = updater_sys::rm_rf(dir)
+    panic("could not create delta fixture")
+  }
+  let delta_bytes = match updater::encode_verified_delta_bytes(old_bytes, new_bytes) {
+    Ok(v) => v
+    Err(_) => { let _ = updater_sys::rm_rf(dir); panic("could not encode SFDELTA1 delta") }
+  }
+  let delta_sha = updater::artifact_sha256_hex(delta_bytes)
+  let delta_size = delta_bytes.length().to_int64()
+  let offer = make_delta_offer(
+    "mar-41-to-42.delta",
+    delta_sha,
+    delta_size,
+    new_sha,
+    new_size,
+    "mar-42",
+    new_sha,
+    new_size,
+    UPDATE_VERSION,
+  )
+  let feed_url = "https://updates.example.com/mar/latest-linux-x86_64.json"
+  let urls : Array[String] = []
+  let res = install_offer_with(feed_url, exe, offer, fn(url : String, dest : String, _sz : Int64) -> Result[Unit,String] {
+    urls.push(url)
+    if url != "https://updates.example.com/mar/mar-41-to-42.delta" {
+      return Err("unexpected full fallback")
+    }
+    if !updater_sys::write_file_atomic(dest, delta_bytes) {
+      return Err("failed to write delta fixture")
+    }
+    Ok(())
+  })
+  if res is Err(e) { let _ = updater_sys::rm_rf(dir); panic("valid delta install failed: " + e) }
+  if urls.length() != 1 || urls[0] != "https://updates.example.com/mar/mar-41-to-42.delta" {
+    let _ = updater_sys::rm_rf(dir)
+    panic("delta install did not fetch only the delta URL")
+  }
+  if updater_sys::file_sha256(exe).unwrap_or("") != new_sha {
+    let _ = updater_sys::rm_rf(dir)
+    panic("installed binary SHA-256 does not match reconstructed target")
+  }
+  require_only_file(dir, exe_name, "delta success")
+  let _ = updater_sys::rm_rf(dir)
+}
+
+test "delta apply rejects invalid size, hash, payload, and target without leaving temps" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let dir = root + "/mar-delta-err-" + updater_sys::random_hex(8)
+  if !updater_sys::mkdir_p(dir) { panic("could not create negative delta test dir") }
+  let exe_name = if updater_sys::os_name() == "windows" { "mar.exe" } else { "mar" }
+  let exe = dir + "/" + exe_name
+  let new_bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let new_sha = updater_sys::file_sha256(source).unwrap_or("")
+  let new_size = updater_sys::file_size(source)
+  let old_bytes = "old-mar-binary-negative-cases".to_bytes()
+  if new_bytes.length() == 0 || !updater_sys::write_file_atomic(exe, old_bytes) {
+    let _ = updater_sys::rm_rf(dir)
+    panic("could not create negative delta fixture")
+  }
+  let delta_bytes = match updater::encode_verified_delta_bytes(old_bytes, new_bytes) {
+    Ok(v) => v
+    Err(_) => { let _ = updater_sys::rm_rf(dir); panic("could not encode SFDELTA1 delta") }
+  }
+  let delta_sha = updater::artifact_sha256_hex(delta_bytes)
+  let delta_size = delta_bytes.length().to_int64()
+  let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+
+  // 1. Delta size mismatch
+  let d1 = exe + ".delta-size"
+  let s1 = exe + ".new-size"
+  if !updater_sys::write_file_atomic(d1, delta_bytes) { let _ = updater_sys::rm_rf(dir); panic("write d1") }
+  if apply_delta_install(exe, d1, s1, delta_sha, delta_size + 1L, new_sha, new_size, UPDATE_VERSION) is Ok(_) {
+    let _ = updater_sys::rm_rf(dir); panic("delta size mismatch was accepted")
+  }
+  require_only_file(dir, exe_name, "delta size mismatch")
+
+  // 2. Delta SHA-256 mismatch
+  let d2 = exe + ".delta-sha"
+  let s2 = exe + ".new-sha"
+  if !updater_sys::write_file_atomic(d2, delta_bytes) { let _ = updater_sys::rm_rf(dir); panic("write d2") }
+  if apply_delta_install(exe, d2, s2, bad_sha, delta_size, new_sha, new_size, UPDATE_VERSION) is Ok(_) {
+    let _ = updater_sys::rm_rf(dir); panic("delta SHA-256 mismatch was accepted")
+  }
+  require_only_file(dir, exe_name, "delta SHA-256 mismatch")
+
+  // 3. Corrupted SFDELTA1 payload with matching size and SHA-256
+  let corrupt = "SFDELTA1-corrupted-payload-bytes".to_bytes()
+  let corrupt_sha = updater::artifact_sha256_hex(corrupt)
+  let d3 = exe + ".delta-corrupt"
+  let s3 = exe + ".new-corrupt"
+  if !updater_sys::write_file_atomic(d3, corrupt) { let _ = updater_sys::rm_rf(dir); panic("write d3") }
+  if apply_delta_install(exe, d3, s3, corrupt_sha, corrupt.length().to_int64(), new_sha, new_size, UPDATE_VERSION) is Ok(_) {
+    let _ = updater_sys::rm_rf(dir); panic("corrupt SFDELTA1 payload was accepted")
+  }
+  require_only_file(dir, exe_name, "corrupt SFDELTA1")
+
+  // 4. Target SHA-256 mismatch
+  let d4 = exe + ".delta-target"
+  let s4 = exe + ".new-target"
+  if !updater_sys::write_file_atomic(d4, delta_bytes) { let _ = updater_sys::rm_rf(dir); panic("write d4") }
+  if apply_delta_install(exe, d4, s4, delta_sha, delta_size, bad_sha, new_size, UPDATE_VERSION) is Ok(_) {
+    let _ = updater_sys::rm_rf(dir); panic("target SHA-256 mismatch was accepted")
+  }
+  require_only_file(dir, exe_name, "target SHA-256 mismatch")
+
+  if updater_sys::read_file_bytes(exe).unwrap_or(Bytes::new(0)) != old_bytes {
+    let _ = updater_sys::rm_rf(dir)
+    panic("old binary changed after failed delta attempts")
+  }
+  let _ = updater_sys::rm_rf(dir)
+}
+
+test "delta install falls back to full artifact on delta failure" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let dir = root + "/mar-delta-fb-" + updater_sys::random_hex(8)
+  if !updater_sys::mkdir_p(dir) { panic("could not create fallback test dir") }
+  let exe_name = if updater_sys::os_name() == "windows" { "mar.exe" } else { "mar" }
+  let exe = dir + "/" + exe_name
+  let new_bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let new_sha = updater_sys::file_sha256(source).unwrap_or("")
+  let new_size = updater_sys::file_size(source)
+  let old_bytes = "old-mar-binary-fallback-test".to_bytes()
+  if new_bytes.length() == 0 || !updater_sys::write_file_atomic(exe, old_bytes) {
+    let _ = updater_sys::rm_rf(dir)
+    panic("could not create fallback fixture")
+  }
+  let corrupt = "SFDELTA1-broken-for-fallback".to_bytes()
+  let corrupt_sha = updater::artifact_sha256_hex(corrupt)
+  let offer = make_delta_offer(
+    "mar-41-to-42.delta",
+    corrupt_sha,
+    corrupt.length().to_int64(),
+    new_sha,
+    new_size,
+    "mar-42-full",
+    new_sha,
+    new_size,
+    UPDATE_VERSION,
+  )
+  let feed_url = "https://updates.example.com/mar/latest-linux-x86_64.json"
+  let delta_url = "https://updates.example.com/mar/mar-41-to-42.delta"
+  let full_url = "https://updates.example.com/mar/mar-42-full"
+
+  // Case 1: Delta download error (with leftover .part file) triggers full fallback and cleans .part
+  let urls1 : Array[String] = []
+  let res1 = install_offer_with(feed_url, exe, offer, fn(url : String, dest : String, _sz : Int64) -> Result[Unit,String] {
+    urls1.push(url)
+    if url == delta_url {
+      let _ = updater_sys::write_file_atomic(dest + ".part", "partial-delta".to_bytes())
+      return Err("simulated delta 404")
+    }
+    if url == full_url {
+      if !updater_sys::write_file_atomic(dest, new_bytes) { return Err("write full failed") }
+      return Ok(())
+    }
+    Err("unexpected url: " + url)
+  })
+  if res1 is Err(e) { let _ = updater_sys::rm_rf(dir); panic("fallback after delta download error failed: " + e) }
+  if urls1.length() != 2 || urls1[0] != delta_url || urls1[1] != full_url {
+    let _ = updater_sys::rm_rf(dir)
+    panic("fallback after delta download error did not request delta then full")
+  }
+  if updater_sys::file_sha256(exe).unwrap_or("") != new_sha {
+    let _ = updater_sys::rm_rf(dir)
+    panic("binary after download-error fallback does not match full artifact")
+  }
+  require_only_file(dir, exe_name, "fallback after download error")
+
+  // Case 2: Corrupt delta apply error triggers full fallback
+  if !updater_sys::write_file_atomic(exe, old_bytes) { let _ = updater_sys::rm_rf(dir); panic("reset exe") }
+  let urls2 : Array[String] = []
+  let res2 = install_offer_with(feed_url, exe, offer, fn(url : String, dest : String, _sz : Int64) -> Result[Unit,String] {
+    urls2.push(url)
+    if url == delta_url {
+      if !updater_sys::write_file_atomic(dest, corrupt) { return Err("write corrupt delta failed") }
+      return Ok(())
+    }
+    if url == full_url {
+      if !updater_sys::write_file_atomic(dest, new_bytes) { return Err("write full failed") }
+      return Ok(())
+    }
+    Err("unexpected url: " + url)
+  })
+  if res2 is Err(e) { let _ = updater_sys::rm_rf(dir); panic("fallback after corrupt delta failed: " + e) }
+  if urls2.length() != 2 || urls2[0] != delta_url || urls2[1] != full_url {
+    let _ = updater_sys::rm_rf(dir)
+    panic("fallback after corrupt delta did not request delta then full")
+  }
+  if updater_sys::file_sha256(exe).unwrap_or("") != new_sha {
+    let _ = updater_sys::rm_rf(dir)
+    panic("binary after corrupt-delta fallback does not match full artifact")
+  }
+  require_only_file(dir, exe_name, "fallback after corrupt delta")
+  let _ = updater_sys::rm_rf(dir)
+}
+
+test "windows swap preserves backup path when rollback fails and restores when rollback succeeds" {
+  let exe = "/tmp/mar.exe"
+  let staged = "/tmp/mar.exe.new-1234"
+  let bak = "/tmp/mar.exe.old-5678"
+
+  // Case 1: exe->bak ok, staged->exe fails, bak->exe restore succeeds
+  let removed1 : Array[String] = []
+  let restored1 : Array[String] = []
+  let res1 = swap_windows_with(
+    exe,
+    staged,
+    bak,
+    fn(src : String, dst : String) -> Bool {
+      if src == exe && dst == bak { return true }
+      if src == staged && dst == exe { return false }
+      if src == bak && dst == exe { restored1.push(dst); return true }
+      false
+    },
+    fn(path : String) -> Bool { removed1.push(path); true },
+  )
+  match res1 {
+    Err(e) => {
+      if e != "could not install staged mar" { panic("unexpected rollback-ok error: " + e) }
+    }
+    Ok(_) => panic("swap succeeded when staged->exe failed")
+  }
+  if restored1.length() != 1 || removed1.length() != 0 {
+    panic("rollback-ok case did not restore exe cleanly without deleting backup")
+  }
+
+  // Case 2: exe->bak ok, staged->exe fails, bak->exe restore also fails -> keep bak and report path
+  let removed2 : Array[String] = []
+  let res2 = swap_windows_with(
+    exe,
+    staged,
+    bak,
+    fn(src : String, dst : String) -> Bool {
+      if src == exe && dst == bak { return true }
+      false
+    },
+    fn(path : String) -> Bool { removed2.push(path); true },
+  )
+  match res2 {
+    Err(e) => {
+      if !e.contains("could not restore backup at ") || !e.contains(bak) {
+        panic("rollback-failed error did not report backup path: " + e)
+      }
+    }
+    Ok(_) => panic("swap succeeded when both staged->exe and bak->exe failed")
+  }
+  if removed2.length() != 0 {
+    panic("rollback-failed case must not delete backup file")
+  }
+}
+
+test "swap failure after verified delta does not trigger full fallback download" (w : World) {
+  let source = updater_sys::getenv("PION_TEST_BIN_agent_cli").unwrap_or("")
+  if source == "" { panic("test binary path is not configured") }
+  let root = updater_sys::getenv("TEMP").unwrap_or("/tmp")
+  let dir = root + "/mar-delta-swaperr-" + updater_sys::random_hex(8)
+  if !updater_sys::mkdir_p(dir) { panic("could not create swap-error test dir") }
+  let exe_name = if updater_sys::os_name() == "windows" { "mar.exe" } else { "mar" }
+  let exe = dir + "/" + exe_name
+  let new_bytes = updater_sys::read_file_bytes(source).unwrap_or(Bytes::new(0))
+  let new_sha = updater_sys::file_sha256(source).unwrap_or("")
+  let new_size = updater_sys::file_size(source)
+  let old_bytes = "old-mar-binary-swap-fail-test".to_bytes()
+  if new_bytes.length() == 0 || !updater_sys::write_file_atomic(exe, old_bytes) {
+    let _ = updater_sys::rm_rf(dir)
+    panic("could not create swap-error fixture")
+  }
+  let delta_bytes = match updater::encode_verified_delta_bytes(old_bytes, new_bytes) {
+    Ok(v) => v
+    Err(_) => { let _ = updater_sys::rm_rf(dir); panic("could not encode SFDELTA1 delta") }
+  }
+  let delta_sha = updater::artifact_sha256_hex(delta_bytes)
+  let delta_size = delta_bytes.length().to_int64()
+  let offer = make_delta_offer(
+    "mar-41-to-42.delta",
+    delta_sha,
+    delta_size,
+    new_sha,
+    new_size,
+    "mar-42-full",
+    new_sha,
+    new_size,
+    UPDATE_VERSION,
+  )
+  let feed_url = "https://updates.example.com/mar/latest-linux-x86_64.json"
+  let delta_url = "https://updates.example.com/mar/mar-41-to-42.delta"
+  let urls : Array[String] = []
+  let res = install_offer_with_swap(
+    feed_url,
+    exe,
+    offer,
+    fn(url : String, dest : String, _sz : Int64) -> Result[Unit,String] {
+      urls.push(url)
+      if url != delta_url { return Err("unexpected full download after swap failure") }
+      if !updater_sys::write_file_atomic(dest, delta_bytes) { return Err("write delta failed") }
+      Ok(())
+    },
+    fn(_exe : String, _staged : String) -> Result[Unit,String] {
+      Err("simulated swap failure")
+    },
+  )
+  match res {
+    Err(e) => {
+      if e != "simulated swap failure" {
+        let _ = updater_sys::rm_rf(dir)
+        panic("swap error was not preserved: " + e)
+      }
+    }
+    Ok(_) => { let _ = updater_sys::rm_rf(dir); panic("swap failure was accepted") }
+  }
+  if urls.length() != 1 || urls[0] != delta_url {
+    let _ = updater_sys::rm_rf(dir)
+    panic("swap failure triggered unexpected extra download")
+  }
+  if updater_sys::read_file_bytes(exe).unwrap_or(Bytes::new(0)) != old_bytes {
+    let _ = updater_sys::rm_rf(dir)
+    panic("exe changed on simulated swap failure")
+  }
+  require_only_file(dir, exe_name, "swap failure after verified delta")
+  let _ = updater_sys::rm_rf(dir)
+}

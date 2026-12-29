@@ -29,6 +29,7 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       sha: ${{ steps.tag.outputs.sha }}
+      build: ${{ steps.tag.outputs.build }}
       publish: ${{ steps.tag.outputs.publish }}
     steps:
       - name: Record job start time
@@ -61,12 +62,21 @@ jobs:
             sha="$GITHUB_SHA"
             echo "::notice title=Dry run::$tag does not exist; building $sha"
           fi
+          if ! git rev-parse -q --verify "$sha^{commit}" >/dev/null; then
+            echo "::error title=Invalid commit::'$sha' is not a commit"
+            exit 1
+          fi
+          build="$(git rev-list --count "$sha")"
+          if ! printf '%s\n' "$build" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "::error title=Invalid build number::'$build' computed for $sha"
+            exit 1
+          fi
           version="$(git show "$sha:packages/agent_cli/pion.toml" | sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' | head -n 1)"
           if [ "v$version" != "$tag" ]; then
             echo "::error title=Version mismatch::$tag does not match packages/agent_cli/pion.toml version $version"
             exit 1
           fi
-          { echo "tag=$tag"; echo "sha=$sha"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
+          { echo "tag=$tag"; echo "sha=$sha"; echo "build=$build"; echo "publish=$publish"; } >> "$GITHUB_OUTPUT"
 
       - name: Warn if job exceeded 60s budget
         if: always()
@@ -190,14 +200,25 @@ jobs:
         env:
           RELEASE_PUBLIC_KEY: ${{ vars.PION_RELEASE_PUBKEY }}
           RELEASE_FEED_BASE: ${{ vars.PION_RELEASE_FEED_BASE }}
+          RELEASE_BUILD: ${{ needs.verify-tag.outputs.build }}
         run: |
           python - <<'PY'
           from pathlib import Path
-          p = Path("packages/agent_cli/src/release_config.pion")
           import os
+          p = Path("packages/agent_cli/src/release_config.pion")
           s = p.read_text().replace('let release_platform : String = ""', 'let release_platform : String = "${{ matrix.feed_os }}-${{ matrix.feed_arch }}"')
           if os.environ.get("RELEASE_PUBLIC_KEY"): s = s.replace('let release_public_key : String = ""', 'let release_public_key : String = "' + os.environ["RELEASE_PUBLIC_KEY"] + '"')
           if os.environ.get("RELEASE_FEED_BASE"): s = s.replace('let release_feed_base : String = ""', 'let release_feed_base : String = "' + os.environ["RELEASE_FEED_BASE"] + '"')
+          build = os.environ["RELEASE_BUILD"]
+          assert build.isdigit() and int(build) > 0, f"invalid RELEASE_BUILD: {build!r}"
+          if 'release_build' in s:
+            needle = 'let release_build : Int64 = 0L'
+            replacement = f'let release_build : Int64 = {build}L'
+            assert needle in s, "missing release_build placeholder in release_config.pion"
+            s = s.replace(needle, replacement, 1)
+            assert replacement in s and needle not in s, "failed to inject release_build"
+          else:
+            print("::notice::Skipping release_build injection for legacy tag without release_build placeholder")
           p.write_text(s)
           PY
           mkdir -p dist/bin
@@ -230,6 +251,7 @@ jobs:
         env:
           RELEASE_PUBLIC_KEY: ${{ vars.PION_RELEASE_PUBKEY }}
           RELEASE_FEED_BASE: ${{ vars.PION_RELEASE_FEED_BASE }}
+          RELEASE_BUILD: ${{ needs.verify-tag.outputs.build }}
           TARGET: ${{ matrix.target }}
         run: |
           python3 - <<'PY'
@@ -239,6 +261,16 @@ jobs:
           s = p.read_text().replace('let release_platform : String = ""', 'let release_platform : String = "${{ matrix.feed_os }}-${{ matrix.feed_arch }}"')
           if os.environ.get("RELEASE_PUBLIC_KEY"): s = s.replace('let release_public_key : String = ""', 'let release_public_key : String = "' + os.environ["RELEASE_PUBLIC_KEY"] + '"')
           if os.environ.get("RELEASE_FEED_BASE"): s = s.replace('let release_feed_base : String = ""', 'let release_feed_base : String = "' + os.environ["RELEASE_FEED_BASE"] + '"')
+          build = os.environ["RELEASE_BUILD"]
+          assert build.isdigit() and int(build) > 0, f"invalid RELEASE_BUILD: {build!r}"
+          if 'release_build' in s:
+            needle = 'let release_build : Int64 = 0L'
+            replacement = f'let release_build : Int64 = {build}L'
+            assert needle in s, "missing release_build placeholder in release_config.pion"
+            s = s.replace(needle, replacement, 1)
+            assert replacement in s and needle not in s, "failed to inject release_build"
+          else:
+            print("::notice::Skipping release_build injection for legacy tag without release_build placeholder")
           p.write_text(s)
           PY
           eval "$(sh scripts/ensure-pionc.sh --env)"
@@ -425,6 +457,7 @@ jobs:
           PION_RELEASE_CONFIG: ${{ vars.PION_RELEASE_CONFIG }}
           PION_RELEASE_PUBKEY: ${{ vars.PION_RELEASE_PUBKEY }}
           PION_RELEASE_PREV_PUBKEY: ${{ vars.PION_RELEASE_PREV_PUBKEY }}
+          RELEASE_BUILD: ${{ needs.verify-tag.outputs.build }}
         run: |
           if [ "${{ steps.pion.outputs.toolchain-hit }}" != true ]; then
             echo "::error::The pinned Pion release toolchain is unavailable."
@@ -433,8 +466,7 @@ jobs:
           git clone --depth 1 --branch pion_release-v0.2.0 https://github.com/AFK-surf/pion-native.git "$RUNNER_TEMP/pion-native"
           test "$(git -C "$RUNNER_TEMP/pion-native" rev-parse HEAD)" = 2e27f904886ad2a6556d3ee5471c7ad0294cc1b9
           pionc build --release --locked "$RUNNER_TEMP/pion-native/packages/pion_release" -o "$RUNNER_TEMP/pion-release"
-          build=$(git rev-list --count HEAD)
-          python3 .github/scripts/publish_feeds.py publish "$RUNNER_TEMP/pion-release" raw "$TAG" "$build"
+          python3 .github/scripts/publish_feeds.py publish "$RUNNER_TEMP/pion-release" raw "$TAG" "$RELEASE_BUILD"
 
       - name: Warn if job exceeded 60s budget
         if: always()

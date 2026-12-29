@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -213,9 +214,10 @@ def publish_feeds(publisher, raw, tag, build, env):
         ensure_github_release(config, env)
     version = tag.removeprefix("v")
     with TemporaryDirectory() as directory:
-        config_path = Path(directory) / "release.json"
+        scratch = Path(directory)
+        config_path = scratch / "release.json"
         config_path.write_text(json.dumps(config), encoding="utf-8")
-        metadata = Path(directory) / "build.json"
+        pending = []
         for archive in archives:
             platform = archive.name.removeprefix("mar-").removesuffix(".exe")
             os_name, arch = platform.split("-", 1)
@@ -237,15 +239,36 @@ def publish_feeds(publisher, raw, tag, build, env):
                         continue
             except (OSError, KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"{platform}: {error}") from error
+            pending.append((platform, os_name, arch, archive, body is None))
 
+        if not pending:
+            return
+
+        def publish_one(item):
+            platform, os_name, arch, archive, is_initial = item
+            metadata = scratch / f"build-{platform}.json"
             metadata.write_text(json.dumps({"version": version, "build": build, "file": archive.name}), encoding="utf-8")
             command = [str(publisher), "publish", str(config_path), os_name, arch, str(metadata),
                        "--archive", str(archive), "--expected-pubkey", expected]
             if previous:
                 command.extend(["--prev-pubkey", previous])
-            if body is None:
+            if is_initial:
                 command.append("--initial")
             subprocess.run(command, env=env, check=True)
+
+        failures = []
+        with ThreadPoolExecutor(max_workers=min(5, len(pending))) as executor:
+            futures = {executor.submit(publish_one, item): item[0] for item in pending}
+            for future in as_completed(futures):
+                platform = futures[future]
+                try:
+                    future.result()
+                except subprocess.CalledProcessError as error:
+                    failures.append(f"{platform}: publisher failed (exit {error.returncode})")
+                except Exception as error:
+                    failures.append(f"{platform}: {error}")
+        if failures:
+            raise ValueError("failed for " + "; ".join(sorted(failures)))
 
 
 def main():

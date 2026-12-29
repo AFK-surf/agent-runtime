@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -42,11 +43,12 @@ class PublishFeedsTest(unittest.TestCase):
                       file=f"{platform}-{build}-{archive.name}", size=len(artifact),
                       sha256=hashlib.sha256(artifact).hexdigest())
         payload = json.dumps(signed, separators=(",", ":"), sort_keys=True).encode()
-        payload_path = self.root / "payload"
-        payload_path.write_bytes(payload)
-        signature = subprocess.check_output(
-            ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.root / key_name, "-in", payload_path],
-        )
+        with TemporaryDirectory() as directory:
+            payload_path = Path(directory) / "payload"
+            payload_path.write_bytes(payload)
+            signature = subprocess.check_output(
+                ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", self.root / key_name, "-in", payload_path],
+            )
         key = self.public_key if key_name == "current" else self.previous_key
         manifest = {field: signed[field] for field in ("file", "version", "sha256", "size")}
         manifest.update(versionCode=build, signed={
@@ -76,19 +78,28 @@ class PublishFeedsTest(unittest.TestCase):
                         feeds.configured(env)
 
     def test_retry_after_third_platform_fails(self):
-        for name in ("linux-aarch64", "linux-x86_64", "macos-aarch64", "windows-aarch64.exe", "windows-x86_64.exe"):
+        platforms = ("linux-aarch64", "linux-x86_64", "macos-aarch64", "windows-aarch64.exe", "windows-x86_64.exe")
+        for name in platforms:
             self.archive(f"mar-{name}")
         live = {}
         attempts = []
+        failed = []
+        lock = threading.Lock()
 
         def publish(command, **kwargs):
             platform = f"{command[3]}-{command[4]}"
             self.assertIn("--initial", command)
-            attempts.append(platform)
-            if len(attempts) == 3:
+            with lock:
+                attempts.append(platform)
+                should_fail = len(attempts) == 3
+                if should_fail:
+                    failed.append(platform)
+            if should_fail:
                 raise subprocess.CalledProcessError(1, command)
             archive = Path(command[command.index("--archive") + 1])
-            live[f"latest-{platform}.json"] = self.manifest(archive)
+            manifest = self.manifest(archive)
+            with lock:
+                live[f"latest-{platform}.json"] = manifest
 
         real_run = subprocess.run
 
@@ -99,12 +110,76 @@ class PublishFeedsTest(unittest.TestCase):
 
         with patch.object(feeds, "read_manifest", side_effect=lambda url: live.get(url.rsplit("/", 1)[1])):
             with patch.object(feeds.subprocess, "run", side_effect=dispatch):
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaises(ValueError) as caught:
                     self.publish()
-                self.assertEqual(attempts, ["linux-aarch64", "linux-x86_64", "macos-aarch64"])
+                self.assertEqual(len(attempts), 5)
+                self.assertEqual(len(failed), 1)
+                self.assertIn(failed[0], str(caught.exception))
+                self.assertEqual(len(live), 4)
                 self.publish()
-        self.assertEqual(attempts[3:], ["macos-aarch64", "windows-aarch64", "windows-x86_64"])
+        self.assertEqual(attempts[5:], failed)
         self.assertEqual(len(live), 5)
+
+    def test_publishes_platforms_concurrently_with_isolated_metadata(self):
+        platforms = ("linux-aarch64", "linux-x86_64", "macos-aarch64", "windows-aarch64.exe", "windows-x86_64.exe")
+        for name in platforms:
+            self.archive(f"mar-{name}")
+        barrier = threading.Barrier(len(platforms), timeout=5)
+        metadata_paths = {}
+        metadata_contents = {}
+        lock = threading.Lock()
+        real_run = subprocess.run
+
+        def dispatch(command, **kwargs):
+            if command[0] != "pion-release":
+                return real_run(command, **kwargs)
+            platform = f"{command[3]}-{command[4]}"
+            metadata_path = Path(command[5])
+            barrier.wait()
+            payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+            with lock:
+                metadata_paths[platform] = metadata_path
+                metadata_contents[platform] = payload
+
+        with patch.object(feeds, "read_manifest", return_value=None):
+            with patch.object(feeds.subprocess, "run", side_effect=dispatch):
+                self.publish()
+
+        expected_platforms = {name.removesuffix(".exe") for name in platforms}
+        self.assertEqual(set(metadata_paths), expected_platforms)
+        self.assertEqual(len({str(p) for p in metadata_paths.values()}), len(platforms))
+        for name in platforms:
+            platform = name.removesuffix(".exe")
+            self.assertEqual(metadata_paths[platform].name, f"build-{platform}.json")
+            self.assertEqual(metadata_contents[platform], {
+                "version": "1.2.3",
+                "build": 42,
+                "file": f"mar-{name}",
+            })
+
+    def test_concurrent_platform_failure_fails_closed_and_reports_platform(self):
+        platforms = ("linux-aarch64", "linux-x86_64", "macos-aarch64", "windows-aarch64.exe", "windows-x86_64.exe")
+        for name in platforms:
+            self.archive(f"mar-{name}")
+        attempted = set()
+        lock = threading.Lock()
+        real_run = subprocess.run
+
+        def dispatch(command, **kwargs):
+            if command[0] != "pion-release":
+                return real_run(command, **kwargs)
+            platform = f"{command[3]}-{command[4]}"
+            with lock:
+                attempted.add(platform)
+            if platform == "macos-aarch64":
+                raise subprocess.CalledProcessError(1, command)
+
+        with patch.object(feeds, "read_manifest", return_value=None):
+            with patch.object(feeds.subprocess, "run", side_effect=dispatch):
+                with self.assertRaisesRegex(ValueError, r"macos-aarch64.*exit 1"):
+                    self.publish()
+
+        self.assertEqual(attempted, {name.removesuffix(".exe") for name in platforms})
 
     def test_reject_same_build_with_different_bytes(self):
         archive = self.archive("mar-linux-x86_64")
@@ -295,21 +370,28 @@ class PublishFeedsTest(unittest.TestCase):
         self.assertEqual(methods, ["GET", "POST", "GET"])
 
     def test_ensure_github_release_runs_before_publisher(self):
-        archive = self.archive("mar-linux-x86_64")
+        platforms = ("linux-aarch64", "linux-x86_64", "macos-aarch64", "windows-aarch64.exe", "windows-x86_64.exe")
+        for name in platforms:
+            self.archive(f"mar-{name}")
         config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")
         self.env["PION_RELEASE_CONFIG"] = json.dumps(config)
         self.env["GH_TOKEN"] = "tok"
         events = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(len(platforms), timeout=5)
 
         def fake_ensure(cfg, env):
-            events.append("ensure")
+            with lock:
+                events.append("ensure")
             self.assertEqual(cfg, config)
 
         real_run = subprocess.run
 
         def dispatch(command, **kwargs):
             if command[0] == "pion-release":
-                events.append("publish")
+                barrier.wait()
+                with lock:
+                    events.append("publish")
                 return
             return real_run(command, **kwargs)
 
@@ -317,7 +399,7 @@ class PublishFeedsTest(unittest.TestCase):
             with patch.object(feeds, "read_manifest", return_value=None):
                 with patch.object(feeds.subprocess, "run", side_effect=dispatch):
                     self.publish()
-        self.assertEqual(events, ["ensure", "publish"])
+        self.assertEqual(events, ["ensure", *(["publish"] * len(platforms))])
 
     def test_ensure_github_release_requires_gh_token(self):
         config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")

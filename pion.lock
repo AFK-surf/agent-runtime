@@ -186,8 +186,8 @@ subdir = "packages/updater"
 [[package]]
 name = "updater_sys"
 git = "https://github.com/AFK-surf/pion-native.git"
-ref = "rev:c5bf12240f6700e95c8d534b04377ff769c4c647"
-rev = "c5bf12240f6700e95c8d534b04377ff769c4c647"
+ref = "rev:c8af97cc436ff6c22abd8a1bc24e968e5cd6204e"
+rev = "c8af97cc436ff6c22abd8a1bc24e968e5cd6204e"
 subdir = "packages/updater_sys"
 
 [[package]]

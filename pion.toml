@@ -7,7 +7,7 @@ members = ["packages/agent_core", "packages/agent_store", "packages/agent_model"
 # Pinned to pion-tui 628ea507's rev for nominal type compatibility in mar_tui.
 json = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/json" }
 updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/updater" }
-updater_sys = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c5bf12240f6700e95c8d534b04377ff769c4c647", subdir = "packages/updater_sys" }
+updater_sys = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c8af97cc436ff6c22abd8a1bc24e968e5cd6204e", subdir = "packages/updater_sys" }
 uuid = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/uuid" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/crypto" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/base64" }

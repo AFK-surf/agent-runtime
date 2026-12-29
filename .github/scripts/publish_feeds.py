@@ -254,6 +254,8 @@ def publish_feeds(publisher, raw, tag, build, env):
                 command.extend(["--prev-pubkey", previous])
             if is_initial:
                 command.append("--initial")
+            else:
+                command.extend(["--delta-mode", "binary", "--delta-deadline-sec", "15"])
             subprocess.run(command, env=env, check=True)
 
         failures = []

@@ -1,6 +1,6 @@
 [package]
 name = "agent_cli"
-version = "0.1.21"
+version = "0.1.23"
 license = "MIT"
 
 [dependencies]

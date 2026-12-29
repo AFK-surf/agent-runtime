@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import itertools
 import json
 from pathlib import Path
@@ -177,6 +178,151 @@ class PublishFeedsTest(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "HTTP 503"):
                             feeds.read_manifest(url)
                     self.assertEqual(open_manifest.call_args.args[0].get_header("User-agent"), "mar-release/1.0")
+
+    def fake_response(self, url, status, payload):
+        class Response:
+            def __init__(self):
+                self.url = url
+                self.status = status
+
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return Response()
+
+    def test_ensure_github_release_creates_prerelease_on_404(self):
+        config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")
+        env = {"GH_TOKEN": "tok", "GITHUB_SHA": "abc123"}
+        requests = []
+
+        def fake_open(req, timeout=10):
+            requests.append(req)
+            if req.get_method() == "GET":
+                raise HTTPError(req.full_url, 404, "Not Found", None, io.BytesIO(b'{"message":"Not Found"}'))
+            return self.fake_response(req.full_url, 201, {"draft": False, "immutable": False})
+
+        with patch.object(feeds, "urlopen", side_effect=fake_open):
+            feeds.ensure_github_release(config, env)
+
+        self.assertEqual(len(requests), 2)
+        get_req, post_req = requests
+        self.assertEqual(get_req.full_url, "https://api.github.com/repos/example/cli/releases/tags/latest-stable")
+        self.assertEqual(get_req.get_method(), "GET")
+        self.assertEqual(get_req.get_header("Authorization"), "Bearer tok")
+        self.assertEqual(get_req.get_header("User-agent"), "mar-release/1.0")
+        self.assertEqual(post_req.full_url, "https://api.github.com/repos/example/cli/releases")
+        self.assertEqual(post_req.get_method(), "POST")
+        self.assertEqual(post_req.get_header("Authorization"), "Bearer tok")
+        self.assertEqual(post_req.get_header("User-agent"), "mar-release/1.0")
+        self.assertEqual(json.loads(post_req.data.decode("utf-8")), {
+            "tag_name": "latest-stable",
+            "name": "latest-stable",
+            "prerelease": True,
+            "draft": False,
+            "make_latest": "false",
+            "target_commitish": "abc123",
+        })
+
+    def test_ensure_github_release_reuses_existing_release(self):
+        config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable", release_tag="stable-v2")
+        env = {"GH_TOKEN": "tok"}
+        requests = []
+
+        def fake_open(req, timeout=10):
+            requests.append(req)
+            return self.fake_response(req.full_url, 200, {"draft": False, "immutable": False})
+
+        with patch.object(feeds, "urlopen", side_effect=fake_open):
+            feeds.ensure_github_release(config, env)
+
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].full_url, "https://api.github.com/repos/example/cli/releases/tags/stable-v2")
+        self.assertEqual(requests[0].get_method(), "GET")
+
+    def test_ensure_github_release_rejects_draft_and_immutable(self):
+        config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")
+        env = {"GH_TOKEN": "tok"}
+        for payload, error in (
+            ({"draft": True, "immutable": False}, "draft"),
+            ({"draft": False, "immutable": True}, "immutable"),
+        ):
+            with self.subTest(payload=payload):
+                with patch.object(feeds, "urlopen", return_value=self.fake_response(
+                    "https://api.github.com/repos/example/cli/releases/tags/latest-stable", 200, payload,
+                )):
+                    with self.assertRaisesRegex(ValueError, error):
+                        feeds.ensure_github_release(config, env)
+
+    def test_ensure_github_release_retries_after_422_already_exists(self):
+        config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")
+        env = {"GH_TOKEN": "tok"}
+        methods = []
+
+        def fake_open(req, timeout=10):
+            methods.append(req.get_method())
+            if len(methods) == 1:
+                raise HTTPError(req.full_url, 404, "Not Found", None, io.BytesIO(b"{}"))
+            if len(methods) == 2:
+                body = json.dumps({"errors": [{"code": "already_exists"}]}).encode("utf-8")
+                raise HTTPError(req.full_url, 422, "Unprocessable", None, io.BytesIO(body))
+            return self.fake_response(req.full_url, 200, {"draft": False, "immutable": False})
+
+        with patch.object(feeds, "urlopen", side_effect=fake_open):
+            feeds.ensure_github_release(config, env)
+        self.assertEqual(methods, ["GET", "POST", "GET"])
+
+        # Re-GET after 422 returning immutable must fail closed.
+        methods.clear()
+
+        def fake_open_immutable(req, timeout=10):
+            methods.append(req.get_method())
+            if len(methods) == 1:
+                raise HTTPError(req.full_url, 404, "Not Found", None, io.BytesIO(b"{}"))
+            if len(methods) == 2:
+                body = json.dumps({"errors": [{"code": "already_exists"}]}).encode("utf-8")
+                raise HTTPError(req.full_url, 422, "Unprocessable", None, io.BytesIO(body))
+            return self.fake_response(req.full_url, 200, {"draft": False, "immutable": True})
+
+        with patch.object(feeds, "urlopen", side_effect=fake_open_immutable):
+            with self.assertRaisesRegex(ValueError, "immutable"):
+                feeds.ensure_github_release(config, env)
+        self.assertEqual(methods, ["GET", "POST", "GET"])
+
+    def test_ensure_github_release_runs_before_publisher(self):
+        archive = self.archive("mar-linux-x86_64")
+        config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")
+        self.env["PION_RELEASE_CONFIG"] = json.dumps(config)
+        self.env["GH_TOKEN"] = "tok"
+        events = []
+
+        def fake_ensure(cfg, env):
+            events.append("ensure")
+            self.assertEqual(cfg, config)
+
+        real_run = subprocess.run
+
+        def dispatch(command, **kwargs):
+            if command[0] == "pion-release":
+                events.append("publish")
+                return
+            return real_run(command, **kwargs)
+
+        with patch.object(feeds, "ensure_github_release", side_effect=fake_ensure):
+            with patch.object(feeds, "read_manifest", return_value=None):
+                with patch.object(feeds.subprocess, "run", side_effect=dispatch):
+                    self.publish()
+        self.assertEqual(events, ["ensure", "publish"])
+
+    def test_ensure_github_release_requires_gh_token(self):
+        config = dict(backend="github", owner="example", repo="cli", kind="mar", channel="stable")
+        with self.assertRaisesRegex(ValueError, "GH_TOKEN"):
+            feeds.ensure_github_release(config, {})
 
 
 if __name__ == "__main__":

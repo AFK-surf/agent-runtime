@@ -4,33 +4,33 @@ members = ["packages/agent_core", "packages/agent_store", "packages/agent_model"
 [workspace.dependencies]
 # Standard library dependencies use { std = true } and follow TOOLCHAIN.
 # Keep external packages and terminal dependencies in pion.lock.
-# Pinned to pion-tui 628ea507's rev for nominal type compatibility in mar_tui.
+# Pinned to pion-tui 2c63cd3a's rev for nominal type compatibility in mar_tui.
 json = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/json" }
-updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/updater" }
+updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/updater" }
 updater_sys = { git = "https://github.com/AFK-surf/pion-native.git", rev = "c8af97cc436ff6c22abd8a1bc24e968e5cd6204e", subdir = "packages/updater_sys" }
-uuid = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/uuid" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/crypto" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/base64" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/url" }
-http1 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/http1" }
+uuid = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/uuid" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/crypto" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/base64" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/url" }
+http1 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/http1" }
 sse = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/sse" }
-websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/websocket" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/websocket" }
 zstd = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "be8b36c5da37a14d6da730afa6694f20276e3104", subdir = "packages/zstd" }
 glob = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/glob" }
-regex = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/regex" }
-flate = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/flate" }
+regex = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/regex" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/flate" }
 toml = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/toml" }
 markdown = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/markdown" }
 highlight = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/highlight" }
 cellbuf = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/cellbuf" }
 diff = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "c0d083591233b644110a32d47e8d51d6008a9580", subdir = "packages/diff" }
-app = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/app" }
-input = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/input" }
-widgets = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/widgets" }
-tuitest = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "628ea507df1166b4b54deaee8589cbf511c059ca", subdir = "packages/tuitest" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/tls13" }
+app = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "2c63cd3a9819a2d1fef2129e918462c5eedb2003", subdir = "packages/app" }
+input = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "2c63cd3a9819a2d1fef2129e918462c5eedb2003", subdir = "packages/input" }
+widgets = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "2c63cd3a9819a2d1fef2129e918462c5eedb2003", subdir = "packages/widgets" }
+tuitest = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "2c63cd3a9819a2d1fef2129e918462c5eedb2003", subdir = "packages/tuitest" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/tls13" }
 webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/webpki_roots" }
-pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "ed792e96d80553018914c232282aa5899ddc93a4", subdir = "packages/pion_auth" }
+pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "07286ae772504b3b2668de5536d0d0d9fded069b", subdir = "packages/pion_auth" }
 
 [native]
 allow_deps = ["crypto_accel", "tty", "updater_sys"]

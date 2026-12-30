@@ -29,7 +29,7 @@
 ## 2. 技术栈、代码归属与包边界
 
 ### 2.1 技术栈与已核实的 Pion 底座
-采用 **100% 纯 Pion** 实现（零 LLVM、2–5s 增量编译、原生跨 macOS/Linux/Windows 5 端单二进制，纯核兼容 `#verify` + `pionc extract-lean`）。
+采用 **100% 纯 Pion** 实现（零 LLVM、2–5s 增量编译、原生跨 macOS/Linux/Windows 5 端单二进制，纯核可用 `pionc extract-lean` 提取）。
 
 基于 `AFK-surf/pion` 与 `AFK-surf/pion-packages` 现行源码核实，底座复用清单如下：
 
@@ -47,7 +47,7 @@
 ```text
 AFK-surf/agent-runtime/
 ├── packages/
-│   ├── agent_core/        # 零 IO、零 World 纯计算核（满足 #verify 约束）
+│   ├── agent_core/        # 零 IO、零 World 纯计算核（确定性）
 │   │   ├── event_id.pion      # 16 位 event_id（Verhoeff + session-bound SHA-256）
 │   │   ├── events.pion        # SessionEvent schema 与纯内存逐级 migration
 │   │   ├── state.pion         # SessionState、纯 fold 与 snapshot migration
@@ -232,8 +232,8 @@ AFK-surf/agent-runtime/
    - 否则 `FinishTurn(Finished)`
 8. 空闲无事 → `Park(until=None)`
 
-### 5.3 `#verify` 纯核编码约定
-`agent_core` 遵守 Pion `#verify` 规则：无闭包参数、无 `World`、无 `Float`/`Double` 逻辑判断（全用 `Int64` 毫秒与 token 计数）、无 `physical_equal`。未来可直接通过 `pionc extract-lean` 对核心不变量（前缀单调性、工具不重放、call/result 1:1 配对、turn 终态收敛）提取 Lean 4 证明。
+### 5.3 纯核编码约定
+`agent_core` 遵守以下约定：无闭包参数、无 `World`、无 `Float`/`Double` 逻辑判断（全用 `Int64` 毫秒与 token 计数）、无 `physical_equal`。未来可直接通过 `pionc extract-lean` 对核心不变量（前缀单调性、工具不重放、call/result 1:1 配对、turn 终态收敛）提取 Lean 4 证明。
 
 ---
 
@@ -543,4 +543,4 @@ sequenceDiagram
    - 在同一个功能 PR 中接入 Node 和 Pion 双引擎驱动、进程托管器双向热交接、全部供应商与本地模型路由、OAuth 凭据下发和客户端枚举。
    - **完成定义（DoD）**：宿主真实聊天选该运行时完成端到端任务 + 进行中 turn 执行 Node↔Pion 双向热交接不断流 + 全量双端 parity/CI 绿 + 异构评审通过。
 3. **Milestone 3：规模性能达标与扩展能力**
-   - 跑满 Section 11.2 的 4 项规模性能门槛（10k 虚拟、32 MiB zstd、100k 启动、131k 随机查询）；按需补齐薄 ACP 适配与 `agent_core` `#verify` Lean 4 关键不变量提取证明。
+   - 跑满 Section 11.2 的 4 项规模性能门槛（10k 虚拟、32 MiB zstd、100k 启动、131k 随机查询）；按需补齐薄 ACP 适配与 `agent_core` Lean 4 关键不变量提取证明。

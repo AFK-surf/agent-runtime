@@ -3,8 +3,8 @@
 ## Authority
 - `SPEC.md` is the single source of truth for behavioral contracts (`[CORE-*]`, `[PERSIST-*]`, `[EVENT-*]`, `[STATE-*]`, `[DECISION-*]`, `[PROVIDER-*]`, `[CONTEXT-*]`, `[TOOL-*]`, `[MCP-*]`, `[WAIT-*]`, `[HOST-*]`, `[SHELL-*]`, `[TESTKIT-*]`, `[PERF-*]`). Any contract change must update `SPEC.md` in the same PR.
 
-## Package Boundaries & `#verify` Purity
-- `packages/agent_core`: **zero I/O, zero `World`, zero closures, zero `Float`/`Double` logic**. Use `Int64` milliseconds and token counts so the pure core remains compatible with Pion `#verify` and `pionc extract-lean`.
+## Package Boundaries & Core Purity
+- `packages/agent_core`: **zero I/O, zero `World`, zero closures, zero `Float`/`Double` logic**. Use `Int64` milliseconds and token counts so the pure core stays deterministic and easy to reason about in Lean (`pionc extract-lean`).
 - `packages/agent_store`, `packages/agent_model`, `packages/agent_tools`, `packages/agent_runtime`: library packages must never bind global ports, register process signals, or mutate process-wide environment. All external side effects sit behind the 6 testkit ports (`ModelPort`, `Clock`, `IdGen`, `FileSystem`, `StoreIo`, `ProcessSpawner`).
 - `packages/agent_shell`: standalone configuration, private Unix IPC and reusable clients. Bind only the requested local socket. Leave process signals and environment ownership to the host.
 - `packages/mar_tui`: use `pion-tui` for the terminal lifecycle, composer, rendering and VT replay. Keep the foreground update and view free of disk and socket I/O. Only the shell worker reads the daemon connection. No nested requests from notification callbacks.

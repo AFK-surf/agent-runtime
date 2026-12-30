@@ -75,7 +75,7 @@ runs:
         python -V
 
     - id: pion
-      uses: AFK-surf/pion/.github/actions/setup-pion@49b75114aec9155552b093c830811c117c3ef217
+      uses: AFK-surf/pion/.github/actions/setup-pion@abc8f487b9f48c2c586b84617dd50d26076ce5fc
       with:
         mode: fetch
         pion-rev: ${{ steps.pin.outputs.rev }}

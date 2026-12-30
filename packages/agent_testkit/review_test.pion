@@ -206,3 +206,57 @@ test "hardening_overflow_cap" {
     }
   }
 }
+
+fn chat_extra_content_roundtrip() -> Result[Unit,String] {
+  let v = virtual()
+  let exec = c::put(c::field(config(),"execution"),"protocol",c::str("openai_chat_completions"))
+  let opts = c::put(config(),"execution",exec)
+  let r = runtime::open_session(v.ports(),opts,tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  let sig0 = c::obj([("google",c::obj([("thought_signature",c::str("sig-0"))]))])
+  let sig2 = c::obj([("google",c::obj([("thought_signature",c::str("sig-2"))]))])
+  let call0 = c::obj([("id",c::str("c0")),("name",c::str("file_read")),("arguments",c::str("{\"path\":\"a.txt\"}")),("extra_content",sig0)])
+  let call1 = c::obj([("id",c::str("c1")),("name",c::str("file_list")),("arguments",c::str("{}"))])
+  let call2 = c::obj([("id",c::str("c2")),("name",c::str("unknown_tool")),("arguments",c::str("{\"x\":1}")),("extra_content",sig2)])
+  let model_reply = c::obj([("assistant_text",c::str("")),("provider_calls",c::arr([call0,call1,call2])),
+    ("usage",c::obj([("input_tokens",c::num(37L))]))])
+  reply(r,Ok(model_reply))?
+  let mut invs : Array[json::Json] = []
+  for entry in r.log.state.entries {
+    if c::text(entry,"role")=="assistant" { invs=c::items(entry,"invocations") }
+  }
+  require(invs.length()==3,"three invocations recorded")
+  require(c::field(invs[0],"extra_content").eq(sig0),"invocation 0 keeps extra_content")
+  require(invs[1].get("extra_content").is_none(),"invocation 1 omits extra_content")
+  require(c::field(invs[2],"extra_content").eq(sig2),"failed invocation keeps extra_content")
+
+  let replayed = r.log.reader.state()?
+  let mut replayed_invs : Array[json::Json] = []
+  for entry in replayed.entries {
+    if c::text(entry,"role")=="assistant" { replayed_invs=c::items(entry,"invocations") }
+  }
+  require(replayed_invs.length()==3 && c::field(replayed_invs[0],"extra_content").eq(sig0) &&
+    replayed_invs[1].get("extra_content").is_none() && c::field(replayed_invs[2],"extra_content").eq(sig2),
+    "log replay preserves extra_content")
+
+  require(v.jobs.length()==2,"only valid calls execute")
+  v.complete(r,0)?
+  v.complete(r,1)?
+  require(v.models.length()==2,"turn 2 request issued")
+  let turn2_body = c::field(v.models[1],"body")
+  let mut sent_calls : Array[json::Json] = []
+  for msg in c::items(turn2_body,"messages") {
+    if c::text(msg,"role")=="assistant" { sent_calls=c::items(msg,"tool_calls") }
+  }
+  require(sent_calls.length()==3,"turn 2 replays three tool calls")
+  require(c::field(sent_calls[0],"extra_content").eq(sig0),"turn 2 tool_calls[0] echoes extra_content")
+  require(sent_calls[1].get("extra_content").is_none() && !c::encode(sent_calls[1]).contains("extra_content"),
+    "turn 2 tool_calls[1] omits extra_content")
+  require(c::field(sent_calls[2],"extra_content").eq(sig2),"turn 2 tool_calls[2] echoes extra_content")
+  r.log.close()
+  Ok(())
+}
+
+test "chat_tool_call_extra_content_runner_roundtrip" {
+  if chat_extra_content_roundtrip() is Err(e) { panic(e) }
+}

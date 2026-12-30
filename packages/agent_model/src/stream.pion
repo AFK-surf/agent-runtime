@@ -7,6 +7,31 @@ struct Part {
   id : String
   name : String
   args : StringBuilder
+  mut extra_content : json::Json
+}
+
+fn has_extra_content(value : json::Json) -> Bool {
+  value.as_obj().is_some() && c::keys(value).length()>0
+}
+
+fn keep_extra_content(s : Stream,index : Int,extra : json::Json) -> Unit {
+  if !has_extra_content(extra) { return }
+  for part in s.calls {
+    if part.index!=index { continue }
+    if part.extra_content.is_null() {
+      part.extra_content=extra
+      return
+    }
+    let mut merged = part.extra_content
+    for k in c::keys(extra) {
+      let v = c::field(extra,k)
+      if !(v.is_null() || (v.as_obj().is_some() && c::keys(v).length()==0)) {
+        merged=c::put(merged,k,v)
+      }
+    }
+    part.extra_content=merged
+    return
+  }
 }
 
 struct Stream {
@@ -37,7 +62,7 @@ fn accept(s : Stream,event : c::ModelEvent) -> Unit {
     ReasoningEncrypted(v) => s.context.push(v)
     ToolCallStart(i,id,name) => {
       for part in s.calls { if part.index==i { return } }
-      s.calls.push(Part::{index:i,id:id,name:name,args:StringBuilder::new()})
+      s.calls.push(Part::{index:i,id:id,name:name,args:StringBuilder::new(),extra_content:json::Json::Null})
     }
     ToolCallArgsDelta(i,t) => {
       for part in s.calls { if part.index==i { part.args.write_string(t); return } }
@@ -196,16 +221,20 @@ fn chat_reasoning(delta : json::Json) -> (String,Bool) {
 fn chat_event(s : Stream,e : json::Json) -> Unit {
   if !c::field(e,"usage").is_null() { accept(s,c::ModelEvent::UsageSnapshot(c::field(e,"usage"))) }
   for choice in c::items(e,"choices") {
-    let delta = c::field(choice,"delta")
-    if c::text(delta,"role")=="assistant" { accept(s,c::ModelEvent::MessageStart(c::text(e,"id"))) }
-    if c::text(delta,"content")!="" { accept(s,c::ModelEvent::TextDelta(c::text(delta,"content"))) }
-    let (reasoning,saw) = chat_reasoning(delta)
+    let msg = match choice.get("delta") {
+      Some(d) => if d.as_obj().is_some() && (c::keys(d).length()>0 || choice.get("message").is_none()) { d } else { c::field(choice,"message") }
+      None => c::field(choice,"message")
+    }
+    if c::text(msg,"role")=="assistant" { accept(s,c::ModelEvent::MessageStart(c::text(e,"id"))) }
+    if c::text(msg,"content")!="" { accept(s,c::ModelEvent::TextDelta(c::text(msg,"content"))) }
+    let (reasoning,saw) = chat_reasoning(msg)
     if saw { s.saw_reasoning=true }
     if reasoning!="" { accept(s,c::ModelEvent::ReasoningDelta(reasoning)) }
-    for call in c::items(delta,"tool_calls") {
-      let i = c::count(call,"index").to_int()
+    for pos,call in c::items(msg,"tool_calls") {
+      let i = c::count(call,"index",pos.to_int64()).to_int()
       let f = c::field(call,"function")
       if c::text(call,"id")!="" { accept(s,c::ModelEvent::ToolCallStart(i,c::text(call,"id"),c::text(f,"name"))) }
+      keep_extra_content(s,i,c::field(call,"extra_content"))
       accept(s,c::ModelEvent::ToolCallArgsDelta(i,c::text(f,"arguments")))
     }
     if c::text(choice,"finish_reason")!="" { accept(s,c::ModelEvent::Finished(c::text(choice,"finish_reason"))) }
@@ -280,7 +309,8 @@ fn completed(s : Stream,secrets : Array[String] = []) -> json::Json {
   let calls : Array[json::Json] = []
   for part in s.calls {
     let raw = part.args.to_string()
-    let call = c::obj([("id",c::str(part.id)),("name",c::str(part.name))])
+    let mut call = c::obj([("id",c::str(part.id)),("name",c::str(part.name))])
+    if has_extra_content(part.extra_content) { call=c::put(call,"extra_content",part.extra_content) }
     let decoded = if secrets.length()==0 { json::Json::Null } else { c::decode(raw).unwrap_or(json::Json::Null) }
     if c::redact(raw,secrets)!=raw || !decoded.eq(c::redact_json(decoded,secrets)) {
       calls.push(c::put(c::put(call,"arguments",c::str("{}")),"blocked",c::flag(true)))

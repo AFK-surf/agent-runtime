@@ -36,7 +36,10 @@ fn chat(base : json::Json,execution : json::Json,entries : Array[json::Json],too
       for inv in c::items(entry,"invocations") {
         let (name,args) = wire_call(inv,entries)
         let f = c::obj([("name",c::str(name)),("arguments",c::str(c::encode(args)))])
-        calls.push(c::obj([("type",c::str("function")),("id",c::str(call_id(inv))),("function",f)]))
+        let mut call = c::obj([("type",c::str("function")),("id",c::str(call_id(inv))),("function",f)])
+        let extra = c::field(inv,"extra_content")
+        if has_extra_content(extra) { call=c::put(call,"extra_content",extra) }
+        calls.push(call)
       }
       if calls.length()>0 {
         // OpenAI Chat Completions: an assistant turn carrying only tool calls sends `content: null`.

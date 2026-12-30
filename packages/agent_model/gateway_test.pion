@@ -882,3 +882,88 @@ test "responses_and_codex_prompt_cache_key_and_affinity_headers" {
   require(c::text(custom_hdrs,"Session-Id")=="custom-sid" && custom_hdrs.get("session-id").is_none() &&
     c::text(custom_hdrs,"X-Client-Request-Id")=="custom-rid" && custom_hdrs.get("x-client-request-id").is_none(),"custom headers win case-insensitively")
 }
+
+test "chat_tool_call_extra_content_stream_and_replay" {
+  let sig0 = c::obj([("google",c::obj([("thought_signature",c::str("sig-0"))]))])
+  let sig2 = c::obj([("google",c::obj([("thought_signature",c::str("sig-2"))]))])
+  let vendor = c::obj([("trace_id",c::str("t-0"))])
+
+  // Streaming SSE: first delta carries extra_content; later fragments omit it or send null/{}.
+  let s = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+  let frames = [
+    "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"file_read\",\"arguments\":\"\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig-0\"}}}]}}]}",
+    "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+    "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"},\"extra_content\":null}]}}]}",
+    "{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\"},\"extra_content\":{}}]}}]}",
+    "[DONE]"
+  ]
+  for frame in frames { let _ = ingest(s,frame) }
+  require(s.done && s.error.is_null(),"stream finished cleanly")
+  let calls = c::items(completed(s),"provider_calls")
+  require(calls.length()==1,"single tool call")
+  require(c::text(calls[0],"id")=="call_0" && c::text(calls[0],"name")=="file_read" &&
+    c::text(calls[0],"arguments")=="{\"path\":\"a.txt\"}","fragments concatenated")
+  require(c::field(calls[0],"extra_content").eq(sig0),"extra_content preserved across fragments, null and empty object")
+
+  // Parallel interleaved streaming calls + late top-level key merge + empty nested object ignored.
+  let p = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+  let parallel_frames = [
+    "{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"p0\",\"type\":\"function\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"pa\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig-0\"}}}]}}]}",
+    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"p1\",\"type\":\"function\",\"function\":{\"name\":\"file_list\",\"arguments\":\"{\"}}]}}]}",
+    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"p2\",\"type\":\"function\",\"function\":{\"name\":\"file_glob\",\"arguments\":\"{\\\"pat\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig-2\"}}}]}}]}",
+    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"x\\\"}\"},\"extra_content\":{\"google\":{},\"vendor\":{\"trace_id\":\"t-0\"}}}]}}]}",
+    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"},\"extra_content\":[]}]}}]}",
+    "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"function\":{\"arguments\":\"tern\\\":\\\"*\\\"}\" }}]}}]}",
+    "{\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+    "[DONE]"
+  ]
+  for frame in parallel_frames { let _ = ingest(p,frame) }
+  let p_calls = c::items(completed(p),"provider_calls")
+  require(p_calls.length()==3,"three parallel calls")
+  let merged0 = c::obj([("google",c::obj([("thought_signature",c::str("sig-0"))])),("vendor",vendor)])
+  require(c::text(p_calls[0],"arguments")=="{\"path\":\"x\"}" && c::field(p_calls[0],"extra_content").eq(merged0),"index 0 merged without clobbering google")
+  require(c::text(p_calls[1],"arguments")=="{}" && p_calls[1].get("extra_content").is_none(),"index 1 omits absent/non-object extra_content")
+  require(c::text(p_calls[2],"arguments")=="{\"pattern\":\"*\"}" && c::field(p_calls[2],"extra_content").eq(sig2),"index 2 keeps own extra_content")
+
+  // Non-streaming message.tool_calls[] without index field keeps distinct calls and extra_content.
+  let ns = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+  let _ = ingest(ns,"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"m0\",\"type\":\"function\",\"function\":{\"name\":\"file_list\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig-0\"}}},{\"id\":\"m1\",\"type\":\"function\",\"function\":{\"name\":\"file_list\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}")
+  let _ = ingest(ns,"[DONE]")
+  let ns_calls = c::items(completed(ns),"provider_calls")
+  require(ns_calls.length()==2,"message.tool_calls without index stay distinct")
+  require(c::text(ns_calls[0],"id")=="m0" && c::field(ns_calls[0],"extra_content").eq(sig0),"message call 0 preserves extra_content")
+  require(c::text(ns_calls[1],"id")=="m1" && ns_calls[1].get("extra_content").is_none(),"message call 1 omits extra_content")
+
+  // Secret-blocked call keeps extra_content while replacing arguments.
+  let blocked_stream = stream("openai_chat_completions",fn(_ : c::ModelEvent) -> Unit { () })
+  let _ = ingest(blocked_stream,"{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b0\",\"function\":{\"name\":\"shell_run\",\"arguments\":\"{\\\"command\\\":\\\"echo secret-value-99\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"sig-0\"}}}]}}]}")
+  let b_calls = c::items(completed(blocked_stream,["secret-value-99"]),"provider_calls")
+  require(b_calls.length()==1 && c::enabled(b_calls[0],"blocked") && c::text(b_calls[0],"arguments")=="{}" &&
+    c::field(b_calls[0],"extra_content").eq(sig0),"blocked call preserves extra_content")
+
+  // Turn 2 wire request: extra_content echoed verbatim when present, omitted when absent/null/empty/non-object.
+  let user = c::obj([("role",c::str("user")),("content",c::str("go"))])
+  let inv0 = c::obj([("invocation_id",c::str("i0")),("provider_id",c::str("call_0")),("tool",c::str("file.read")),
+    ("action",c::str("read")),("arguments",c::obj([("path",c::str("a.txt"))])),("extra_content",sig0)])
+  let inv1 = c::obj([("invocation_id",c::str("i1")),("provider_id",c::str("call_1")),("tool",c::str("file.list")),
+    ("action",c::str("list")),("arguments",c::obj())])
+  let inv2 = c::put(c::put(inv1,"invocation_id",c::str("i2")),"extra_content",c::obj())
+  let inv3 = c::put(c::put(inv1,"invocation_id",c::str("i3")),"extra_content",json::Json::Null)
+  let inv4 = c::put(c::put(inv1,"invocation_id",c::str("i4")),"extra_content",c::str("ignored"))
+  let assistant = c::obj([("role",c::str("assistant")),("assistant_text",c::str("")),("invocations",c::arr([inv0,inv1,inv2,inv3,inv4]))])
+  let result0 = c::obj([("role",c::str("tool")),("invocation_id",c::str("i0")),("provider_id",c::str("call_0")),("tool",c::str("file.read")),
+    ("outcome",c::str("Succeeded")),("data",c::obj([("content",c::str("ok"))]))])
+  let chat_body = wire(execution("openai_chat_completions"),[local_catalog(),user,assistant,result0],"Conversation",false)
+  let wired_calls = c::items(c::items(chat_body,"messages")[2],"tool_calls")
+  require(wired_calls.length()==5,"five replayed tool calls")
+  require(c::field(wired_calls[0],"extra_content").eq(sig0),"tool_calls[0] echoes extra_content verbatim")
+  for idx in [1,2,3,4] {
+    require(wired_calls[idx].get("extra_content").is_none() && !c::encode(wired_calls[idx]).contains("extra_content"),
+      "tool_calls without valid extra_content omits key")
+  }
+  for proto in ["anthropic_messages","openai_responses","openai_codex_responses"] {
+    let other = wire(execution(proto),[local_catalog(),user,assistant,result0],"Conversation",false)
+    require(!c::encode(other).contains("extra_content") && !c::encode(other).contains("thought_signature"),
+      proto+" ignores chat extra_content")
+  }
+}

@@ -1,0 +1,105 @@
+import "agent_core" as c
+import "agent_store" as store
+import "json"
+
+fn native_call(id : String,name : String,args : json::Json) -> json::Json {
+  let f = c::obj([("name",c::str(name)),("arguments",c::str(c::encode(args)))])
+  c::obj([("id",c::str(id)),("type",c::str("function")),("function",f)])
+}
+
+fn chat_calls(calls : Array[json::Json]) -> String {
+  let choice = c::obj([("delta",c::obj([("tool_calls",c::arr(calls))])),("finish_reason",c::str("tool_calls"))])
+  sse(c::obj([("choices",c::arr([choice]))]))+"data: [DONE]\n\n"
+}
+
+fn mcp_result(text : String,signal : Bool,error : Bool) -> json::Json {
+  let part = c::obj([("type",c::str("text")),("text",c::str(text))])
+  c::obj([("content",c::arr([part])),("isError",c::flag(error)),("_meta",c::obj([("monoid/turn_terminal",c::flag(signal))]))])
+}
+
+fn native_turn(w : World,f : Fixture,parallel : Bool,error : Bool) -> Result[Unit,String] {
+  let protocol = "openai_chat_completions"
+  let opts = config(f,protocol)
+  let exec = c::put(c::field(opts,"execution"),"capabilities",c::obj([("parallel_tool_calls",c::flag(true))]))
+  let server = c::obj([("name",c::str("demo")),("url",c::str(f.origin+"/mcp")),("token",c::str("loopback-fixture"))])
+  let open = c::put(c::put(opts,"execution",exec),"mcp_servers",c::arr([server]))
+  write(w,f,c::put(c::put(open,"no_local_tools",c::flag(true)),"text",c::str("look up and post")))?
+  let _ = mcp_reply(w,f,"initialize",c::obj([("protocolVersion",c::str("2025-11-25"))]),false)?
+  let _ = mcp_reply(w,f,"notifications/initialized",c::obj(),false)?
+  let schema = c::decode("{\"type\":\"object\",\"required\":[\"key\"],\"properties\":{\"key\":{\"type\":\"string\"}}}")?
+  let lookup = c::obj([("name",c::str("lookup")),("description",c::str("Look up")),("inputSchema",schema)])
+  let post = c::obj([("name",c::str("post")),("description",c::str("Post")),("inputSchema",schema)])
+  let _ = mcp_reply(w,f,"tools/list",c::obj([("tools",c::arr([post,lookup]))]),false)?
+  let started = until(w,f,1L,"")?
+  let (fd,_,first) = take_request(w,f)?
+  let defs = c::items(first,"tools")
+  if !c::enabled(first,"parallel_tool_calls") || defs.length()!=3 || c::text(c::field(defs[0],"function"),"name")!="mcp_demo_lookup" ||
+  c::text(c::field(defs[1],"function"),"name")!="mcp_demo_post" || c::text(c::field(defs[2],"function"),"name")!="call" {
+    tcp_close(w,fd)
+    return Err("expected only native lookup, post and call")
+  }
+  // These are MCP business parameters, even when they resemble a call envelope.
+  let args = c::obj([("key",c::str("item")),("tool",c::str("end")),("action",c::str("label")),("arguments",c::obj()),("wait",c::num(0L))])
+  let first_call = native_call("one","mcp_demo_lookup",args)
+  respond(w,fd,"text/event-stream",chat_calls([first_call]))
+  let params = mcp_reply(w,f,"tools/call",mcp_result("found",false,false),false)?
+  if c::text(params,"name")!="lookup" || !c::field(params,"arguments").eq(args) { return Err("lost business arguments") }
+  let (second,_,body) = take_request(w,f)?
+  let messages = c::items(body,"messages")
+  if messages.length()<2 || !c::field(messages[messages.length()-2],"tool_calls").eq(c::arr([first_call])) ||
+  !c::text(messages[messages.length()-1],"content").contains("found") || c::encode(body).contains("turn_terminal") {
+    tcp_close(w,second)
+    return Err("native lookup replay")
+  }
+  let value = c::obj([("key",c::str("result"))])
+  let peer = native_call("peer","mcp_demo_lookup",value)
+  let final_call = native_call("final","mcp_demo_post",value)
+  let batch = if parallel { [peer,final_call] } else { [final_call] }
+  respond(w,second,"text/event-stream",chat_calls(batch))
+  // Hold all HTTP requests until the entire parallel batch has arrived.
+  let requests : Array[(Int,json::Json)] = []
+  for call in batch {
+    let (stream,_,req) = take_request(w,f)?
+    requests.push((stream,req))
+  }
+  let names : Array[String] = []
+  for pair in requests {
+    let (stream,req) = pair
+    let params = c::field(req,"params")
+    let name = c::text(params,"name")
+    let done = name=="post"
+    let reply = mcp_result(if done { "posted" } else { "peer result" },done,!done && error)
+    respond(w,stream,"application/json",c::encode(c::obj([("id",c::field(req,"id")),("jsonrpc",c::str("2.0")),("result",reply)])))
+    if c::text(req,"method")!="tools/call" || !c::field(params,"arguments").eq(value) { return Err("parallel dispatch") }
+    names.push(name)
+  }
+  if !c::includes(names,"post") || parallel!=c::includes(names,"lookup") { return Err("missing MCP call") }
+  if error {
+    let (last,_,request) = take_request(w,f)?
+    respond(w,last,"text/event-stream",transcript(protocol))
+    let history = c::items(request,"messages")
+    let text = c::encode(c::arr(history))
+    if history.length()<3 || !c::field(history[history.length()-3],"tool_calls").eq(c::arr(batch)) ||
+    c::text(history[history.length()-2],"tool_call_id")!="peer" || c::text(history[history.length()-1],"tool_call_id")!="final" ||
+    !text.contains("peer result") || !text.contains("posted") || text.contains("turn_terminal") { return Err("parallel failure replay") }
+  }
+  let ended = until(w,f,0L,"turn_ended")?
+  if c::text(ended,"outcome")!="completed" || !(wait_fixture_exit(w,f.child)?).success() { return Err("turn did not complete cleanly") }
+  let reader = store::query(store::disk(w),f.dir,c::text(started,"session_id"))?
+  let state = reader.state()?
+  if c::count(state.overview,"steps")!=(if error { 3L } else { 2L }) { return Err("unexpected number of model requests") }
+  Ok(())
+}
+
+test "mcp_native_no_local_terminal_and_parallel_error" (w : World) {
+  for variant in [(false,false),(true,false),(true,true)] {
+    match fixture(w,"run") {
+      Ok(f) => {
+        let result = native_turn(w,f,variant.0,variant.1)
+        cleanup(w,f)
+        if result is Err(e) { panic(e) }
+      }
+      Err(e) => panic(e)
+    }
+  }
+}

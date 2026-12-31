@@ -1,0 +1,88 @@
+import "agent_core" as c
+import "json"
+
+fn mcp_system(names : Array[String]) -> json::Json {
+  let schema = c::decode("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false}").unwrap_or(c::obj())
+  let spec = c::obj([("description",c::str("Look up a record")),("parameters",schema)])
+  let mut native = c::obj()
+  let mut descriptions = c::obj([("tool.help",c::str("Get a schema")),("end",c::str("Finish"))])
+  for name in names {
+    native=c::put(native,name,spec)
+    descriptions=c::put(descriptions,name,c::str("catalog summary"))
+  }
+  let catalog = c::obj([("descriptions",descriptions),("mcp_native",native)])
+  let created = c::SessionEvent::SessionCreated(c::obj([("initial_tools",catalog)]))
+  c::fold(c::initial_state(),created).entries[0]
+}
+
+test "native_mcp_wire_schema_replay_and_fallback" {
+  let names = ["mcp.demo.lookup"]
+  for i in 0..<15 { names.push("mcp.demo.other"+i.to_string()) }
+  let small = mcp_system(names)
+  names.push("mcp.demo.extra")
+  let large = mcp_system(names)
+  let args = c::obj([("key",c::str("item"))])
+  let inv = c::obj([("invocation_id",c::str("i")),("tool",c::str("mcp.demo.lookup")),("action",c::str("read")),("arguments",args)])
+  let assistant = c::obj([("role",c::str("assistant")),("invocations",c::arr([inv]))])
+  let result = c::obj([("role",c::str("tool")),("invocation_id",c::str("i")),("data",c::obj())])
+  for protocol in ["openai_chat_completions","openai_responses","anthropic_messages","openai_codex_responses"] {
+    let e = execution(protocol)
+    let first = wire(e,[small],"Conversation",false)
+    let projected = wire_tool_names(protocol,first)
+    require(projected.length()==17 && projected[0]=="mcp_demo_lookup" && projected[16]=="call","16 native MCP tools + call "+protocol)
+    let tool = c::items(first,"tools")[0]
+    let def = if protocol=="openai_chat_completions" { c::field(tool,"function") } else { tool }
+    let schema = c::field(def,if protocol=="anthropic_messages" { "input_schema" } else { "parameters" })
+    require(c::text(def,"description")=="Look up a record" && schema.eq(c::field(c::field(c::field(small,"mcp_native"),"mcp.demo.lookup"),"parameters")),"full definition "+protocol)
+    require(!c::encode(first).contains("catalog summary") && !c::encode(first).contains("use tool.help for MCP") && c::encode(first).contains("Get a schema"),"no duplicate or help prerequisite "+protocol)
+    let next = wire(e,[small,assistant,result],"Conversation",false)
+    require(c::encode(c::field(first,"tools"))==c::encode(c::field(next,"tools")),"stable generation "+protocol)
+    let (name,input) = wired_name(protocol,next)
+    require(name=="mcp_demo_lookup" && input.eq(args),"native replay "+protocol)
+    let fallback = wire(e,[large,assistant,result],"Conversation",false)
+    let only = wire_tool_names(protocol,fallback)
+    let (old,envelope) = wired_name(protocol,fallback)
+    require(only.length()==1 && only[0]=="call" && old=="call" && c::text(envelope,"tool")=="mcp.demo.lookup" &&
+      c::encode(fallback).contains("catalog summary") && c::encode(fallback).contains("use tool.help for MCP"),"large catalog "+protocol)
+  }
+  let raw = c::obj([("raw_name",c::str("mcp_demo_lookup")),("raw_arguments",args)])
+  require(wire_call(raw,[small]).0=="mcp_demo_lookup" && wire_call(raw,[large]).0=="call","failed native replay is generation scoped")
+  require(wire_call(c::put(inv,"wait",c::num(2L)),[small]).0=="call","explicit wait stays in envelope")
+}
+
+test "native_mcp_names_are_bounded_unique_and_deterministic" {
+  let long = "mcp.demo.abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-long"
+  let names = ["mcp.a_b.read","mcp.a.b_read","mcp.a/b_read","mcp.demo.检查-id",long,"file_read","call"]
+  let entries = [mcp_system(names)]
+  let reverse : Array[String] = []
+  for name in names { reverse.push(names[names.length()-1-reverse.length()]) }
+  let defs = tool_definitions(entries)
+  require(defs.length()==names.length()+1,"MCP collisions stay native")
+  require(c::encode(c::arr(defs))==c::encode(c::arr(tool_definitions([mcp_system(reverse)]))),"order independent")
+  let catalog = catalog_tools(entries)
+  let seen = ["call","file_read","shell_run"]
+  for name in names {
+    let inv = c::obj([("tool",c::str(name)),("arguments",c::obj())])
+    let (wire,_) = wire_call(inv,entries)
+    require(wire!="" && wire.length()<=64 && !c::includes(seen,wire),"unique bounded name "+wire)
+    require(canonical_name_in_catalog(wire,catalog)==name && wire_name_in_catalog(name,catalog)==wire,"reversible alias "+wire)
+    for i in 0..<wire.length() {
+      let ch = wire.code_unit_at(i)
+      require((ch>=65 && ch<=90) || (ch>=97 && ch<=122) || (ch>=48 && ch<=57) || ch==45 || ch==95,"valid wire alphabet")
+    }
+    seen.push(wire)
+  }
+  for i in 0..<defs.length()-1 {
+    let name = c::text(defs[i],"name")
+    require(wire_name_in_catalog(canonical_name_in_catalog(name,catalog),catalog)==name,"all names replayable")
+  }
+}
+
+test "native_mcp_shadows_duplicate_core_definition" {
+  let entries = [mcp_system(["file.read"])]
+  let defs = tool_definitions(entries)
+  require(defs.length()==2 && c::text(defs[1],"name")=="call","one MCP definition plus call")
+  let name = c::text(defs[0],"name")
+  require(name.starts_with("file_read_") && c::text(defs[0],"description")=="Look up a record","only the MCP schema is exposed")
+  require(canonical_name_in_catalog(name,catalog_tools(entries))=="file.read","MCP alias maps to the registered name")
+}

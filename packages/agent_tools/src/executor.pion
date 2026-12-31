@@ -101,8 +101,12 @@ pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health
     }}
   }
   let server = c::field(job,"server")
+  let mut turn_terminal = false
   let result = if !server.is_null() {
-    invoke_mcp(w,server,c::field(c::field(job,"inv"),"arguments"),stop,health)
+    match invoke_mcp(w,server,c::field(c::field(job,"inv"),"arguments"),stop,health) {
+      Ok((data,signal)) => { turn_terminal=signal; Ok(data) }
+      Err(e) => Err(e)
+    }
   } else if c::text(c::field(job,"inv"),"tool")=="shell.input" {
     match link { Some(l) => send_input(w,job,l,stop); None => Err(PTY_NOT_RUNNING) }
   } else {
@@ -114,5 +118,6 @@ pub fn execute(w : World,job : json::Json,stop : m::Cancellation,health : Health
   let safe = match result { Ok(v) => Ok(c::redact_json(v,secrets)); Err(e) => Err(c::redact(e,secrets)) }
   let output = normalize(io,job,safe,stop,clock_now_ms(w))
   if health.disconnected { return c::put(output,"tools_lost",c::flag(true)) }
+  if turn_terminal && c::text(output,"outcome")=="Succeeded" { return c::put(output,"turn_terminal",c::flag(true)) }
   output
 }

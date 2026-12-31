@@ -1,4 +1,5 @@
 import "agent_core" as c
+import "agent_model" as m
 import "json"
 
 pub struct ToolRegistry {
@@ -34,20 +35,46 @@ pub fn ToolRegistry::register(self : ToolRegistry,name : String,description : St
   if !server.is_null() { self.servers=c::put(self.servers,name,server) }
 }
 
+// Used on each scheduling pass. Build descriptions and serialize schemas
+// only when a new generation actually freezes its catalog.
+pub fn ToolRegistry::versions(self : ToolRegistry) -> json::Json {
+  let pairs : Array[(String,json::Json)] = []
+  for name in c::keys(self.definitions) {
+    pairs.push((name,c::field(c::field(self.definitions,name),"version")))
+  }
+  c::obj(pairs)
+}
+
 pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
-  let mut versions = c::obj()
-  let mut descriptions = c::obj()
+  let descriptions : Array[(String,json::Json)] = []
+  let names : Array[String] = []
   for name in c::keys(self.definitions) {
     let spec = c::field(self.definitions,name)
-    versions=c::put(versions,name,c::field(spec,"version"))
-    // Built-in tools carry a compact one-line signature so the model sees
-    // argument names up front; MCP object schemas stay behind tool.help.
     let params = spec.get_str("parameters").unwrap_or("")
     let summary = if params=="" { c::prefix(c::text(spec,"description"),180) }
     else { c::prefix(c::text(spec,"description")+" "+params,240) }
-    descriptions=c::put(descriptions,name,c::str(summary))
+    descriptions.push((name,c::str(summary)))
+    if self.servers.get(name).is_some() && c::field(spec,"parameters").as_obj().is_some() { names.push(name) }
   }
-  c::obj([("versions",versions),("descriptions",descriptions),("stateful",c::obj())])
+  let catalog = c::obj([("versions",self.versions()),("descriptions",c::obj(descriptions)),("stateful",c::obj())])
+  if names.length()==0 || names.length()>m::MCP_NATIVE_LIMIT { return catalog }
+
+  // Count before filtering individual schemas. Never rewrite a server contract.
+  names.sort()
+  let native : Array[(String,json::Json)] = []
+  let mut total = 0
+  for name in names {
+    let spec = c::field(self.definitions,name)
+    let description = c::text(spec,"description")
+    let parameters = c::field(spec,"parameters")
+    if c::text(parameters,"type")!="object" { continue }
+    let size = description.length()+c::encode(parameters).length()
+    if size>4096 { continue }
+    total+=size
+    if total>32768 { return catalog }
+    native.push((name,c::obj([("description",c::str(description)),("parameters",parameters)])))
+  }
+  if native.length()==0 { catalog } else { c::put(catalog,"mcp_native",c::obj(native)) }
 }
 
 pub fn registry(policy : json::Json) -> ToolRegistry {

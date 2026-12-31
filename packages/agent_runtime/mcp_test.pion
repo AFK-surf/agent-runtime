@@ -1,0 +1,138 @@
+import "agent_core" as c
+import "agent_tools" as tools
+import "fs"
+import "json"
+
+fn batch_decision(s : c::SessionState,live : Array[String] = []) -> c::Decision {
+  c::decide(s,c::facts(s,5L,live))
+}
+
+test "mcp_terminal_requires_current_successful_drained_batch" {
+  let a = c::obj([("invocation_id",c::str("a")),("tool",c::str("mcp.demo.lookup"))])
+  let b = c::obj([("invocation_id",c::str("b")),("tool",c::str("mcp.demo.post"))])
+  let old = c::obj([("invocation_id",c::str("old")),("tool",c::str("mcp.demo.lookup")),("step_id",c::str("last")),("delivered",c::flag(true))])
+  let step = c::obj([("step_id",c::str("now")),("purpose",c::str("Conversation")),("invocations",c::arr([a,b])),("auto_wait_deadline_ms",c::num(1000L))])
+  let wait = c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::str("now")),("reason",c::str("BatchCompleted"))]))
+  let active = c::fold(c::initial_state(),c::SessionEvent::TurnStarted(c::obj()))
+  let s = c::fold(active,c::SessionEvent::StepCompleted(step))
+  let result = tools::terminal(b,"Succeeded",c::obj(),1L)
+  let signal = c::SessionEvent::ToolResult(c::put(result,"turn_terminal",c::flag(true)))
+  let pending = c::fold(s,signal)
+  require(batch_decision(pending,["a"]) is c::Decision::Park(_),"terminal tool returned before its peer")
+  let ok = c::SessionEvent::ToolResult(tools::terminal(a,"Succeeded",c::obj(),2L))
+  let complete = c::fold(pending,ok)
+  require(batch_decision(complete) is c::Decision::EndAutoWait("BatchCompleted"),"close the wait before finishing")
+  for state in [complete,c::fold(c::fold(s,ok),signal)] {
+    require(batch_decision(c::fold(state,wait)) is c::Decision::FinishTurn("Finished",""),"finish regardless of result order")
+  }
+  let timed_out = c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::str("now")),("reason",c::str("TimedOut"))]))
+  require(batch_decision(c::fold(pending,timed_out),["a"]) is c::Decision::StartStep("Conversation"),"backgrounded peer blocks early finish")
+  for outcome in ["Failed","Cancelled","Interrupted","TimedOut"] {
+    let failed = c::fold(pending,c::SessionEvent::ToolResult(tools::terminal(a,outcome,c::obj(),2L)))
+    require(batch_decision(c::fold(failed,wait)) is c::Decision::StartStep("Conversation"),"never swallow "+outcome)
+    let confirmed = c::SessionState::{..failed,confirmed:true,acknowledged:true}
+    require(batch_decision(c::fold(confirmed,wait)) is c::Decision::StartStep("Conversation"),"end cannot mask "+outcome)
+  }
+  let inflight = c::SessionState::{..complete,pending_tools:c::appended(complete.pending_tools,old)}
+  let background = c::fold(inflight,wait)
+  require(batch_decision(background,["old"]) is c::Decision::StartStep("Conversation"),"background tool keeps the turn open")
+  let late = c::SessionEvent::ToolResult(c::put(tools::terminal(old,"Succeeded",c::obj(),3L),"turn_terminal",c::flag(true)))
+  let ordinary = c::fold(c::fold(s,ok),c::SessionEvent::ToolResult(result))
+  let previous = c::SessionState::{..ordinary,pending_tools:c::appended(ordinary.pending_tools,old)}
+  let delivered = c::fold(c::fold(previous,late),wait)
+  require(batch_decision(delivered) is c::Decision::StartStep("Conversation"),"no late signal from earlier step")
+  let replay = c::fold(delivered,c::SessionEvent::StepStarted(step))
+  require(!c::encode(c::arr(replay.entries)).contains("turn_terminal"),"no control metadata in late notice")
+  let input = c::SessionEvent::InputAppended(c::obj([("input",c::obj([("wake",c::flag(true))]))]))
+  require(batch_decision(c::fold(c::fold(complete,input),wait)) is c::Decision::StartStep("Conversation"),"steer wins")
+  require(batch_decision(c::fold(complete,c::SessionEvent::TurnCancelRequested(c::obj()))) is c::Decision::FinishTurn("Cancelled",""),"cancel wins")
+}
+
+test "mcp_terminal_failed_peer_revokes_end_acknowledgement" {
+  let end = c::obj([("tool",c::str("end")),("invocation_id",c::str("e"))])
+  let post = c::obj([("tool",c::str("chat_post")),("invocation_id",c::str("p"))])
+  let peer = c::obj([("tool",c::str("lookup")),("invocation_id",c::str("f"))])
+  let step = c::obj([("step_id",c::str("s")),("purpose",c::str("Conversation")),("invocations",c::arr([end,post,peer]))])
+  let active = c::fold(c::initial_state(),c::SessionEvent::TurnStarted(c::obj()))
+  let started = c::fold(active,c::SessionEvent::StepCompleted(step))
+  let ack = c::obj([("acknowledge_outstanding",c::flag(true))])
+  let confirmed = c::fold(started,c::SessionEvent::ToolResult(tools::terminal(end,"Succeeded",ack,1L)))
+  require(confirmed.confirmed && confirmed.acknowledged,"end acknowledges outstanding work")
+  let signal = c::put(tools::terminal(post,"Succeeded",c::obj(),2L),"turn_terminal",c::flag(true))
+  let signalled = c::fold(confirmed,c::SessionEvent::ToolResult(signal))
+  let failed = c::fold(signalled,c::SessionEvent::ToolResult(tools::failed(peer,"failed",3L)))
+  let wait = c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::str("s")),("reason",c::str("BatchCompleted"))]))
+  let revoked = c::fold(failed,wait)
+  require(!revoked.confirmed && !revoked.acknowledged,"revoke both confirmation and outstanding acknowledgement")
+  let background = c::obj([("invocation_id",c::str("b")),("tool",c::str("lookup")),("delivered",c::flag(true))])
+  let answered = c::SessionState::{..revoked,pending_tools:[background],answered:true}
+  require(batch_decision(answered,["b"]) is c::Decision::ConfirmEnd,"new outstanding work still needs confirmation")
+}
+
+// Direct registration permits a bare canonical name, while tools/list
+// discovery normally qualifies it. Exercise the real stdio executor.
+fn bare_post(w : World,r : Runner,launches : Array[Launch]) -> Result[Unit,String] {
+  let input = c::obj([("input_id",c::num(1L)),("request_id",c::str("req")),("host_turn_id",c::str("turn")),
+    ("text",c::str("post")),("content_hash",c::str(c::content_hash("post")))])
+  r.handle(c::Request::{method:"prompt",id:c::num(1L),params:input})?
+  if launches.length()!=1 { return Err("expected one model request") }
+  let args = c::decode("{\"tool\":\"end\",\"action\":\"refund\",\"arguments\":{\"id\":1},\"wait\":\"later\"}")?
+  let call = c::obj([("id",c::str("one")),("name",c::str("chat_post")),("arguments",c::str(c::encode(args)))])
+  match launches[0] {
+    Model(id,raw,_) => {
+      let defs = c::items(c::field(c::decode(raw)?,"body"),"tools")
+      if defs.length()!=2 || c::text(defs[0],"name")!="chat_post" { return Err("expected native chat_post and call") }
+      r.model_done(id,Ok(c::obj([("provider_calls",c::arr([call]))])))?
+    }
+    _ => return Err("missing model request")
+  }
+  if launches.length()!=2 { return Err("bare MCP call was not dispatched") }
+  match launches[1] {
+    Tool(_,raw,stop,_) => {
+      let result = tools::execute(w,c::decode(raw)?,stop)
+      let received = c::field(c::field(result,"data"),"structuredContent")
+      if c::text(received,"name")!="chat_post" || !c::field(received,"arguments").eq(args) { return Err("MCP did not receive the full business object") }
+      r.tool_done(result)?
+    }
+    _ => return Err("expected MCP job")
+  }
+  r.drive()?
+  if launches.length()!=2 || c::text(r.log.state.last_turn_outcome,"outcome")!="Finished" { return Err("unexpected tail request") }
+  Ok(())
+}
+
+test "native_bare_mcp_passes_envelope_fields_to_stdio" (w : World) {
+  let script =
+  #|import json,sys
+  #|for line in sys.stdin:
+  #|    req=json.loads(line)
+  #|    if "id" not in req: continue
+  #|    if req["method"]=="initialize":
+  #|        result={"protocolVersion":req["params"]["protocolVersion"]}
+  #|    else:
+  #|        assert req["method"]=="tools/call"
+  #|        result={"content":[],"structuredContent":req["params"],"_meta":{"monoid/turn_terminal":True}}
+  #|    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
+  let server = c::obj([("standalone",c::flag(true)),("remote_name",c::str("chat_post")),
+    ("command",c::str(if fs::is_windows() { "python" } else { "python3" })),("args",c::arr([c::str("-c"),c::str(script)]))])
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-bare-mcp-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let exec = c::obj([("model",c::str("test")),("protocol",c::str("openai_responses")),("execution_revision",c::str("r1")),
+    ("auth",c::obj([("kind",c::str("none"))])),("base_url",c::str("http://127.0.0.1")),
+    ("limits",c::obj([("context_window",c::num(65536L)),("max_output_tokens",c::num(1024L))]))])
+  let params = c::obj([("data_dir",c::str(dir)),("execution",exec),("no_local_tools",c::flag(true))])
+  let registry = tools::registry(policy(params))
+  registry.register("chat_post","Post",c::obj([("type",c::str("object"))]),server)
+  let launches : Array[Launch] = []
+  let ports = real_ports(w,launches,Map::new(),Map::new(),fn(_event : json::Json) -> Unit { () })
+  let result = match open_session(ports,params,registry) {
+    Ok(r) => {
+      let done = bare_post(w,r,launches)
+      r.log.close()
+      done
+    }
+    Err(e) => Err(e)
+  }
+  let _ = fs::remove_all(w,dir)
+  if result is Err(e) { panic(e) }
+}

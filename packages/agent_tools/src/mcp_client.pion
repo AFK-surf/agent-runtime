@@ -129,10 +129,11 @@ pub fn mount(registry : ToolRegistry,server : json::Json,tools : Array[json::Jso
 }
 
 pub fn mcp_call(w : World,server : json::Json,args : json::Json,stop : m::Cancellation) -> Result[json::Json,String] {
-  invoke_mcp(w,server,args,stop,health())
+  let (data,_) = invoke_mcp(w,server,args,stop,health())?
+  Ok(data)
 }
 
-fn invoke_mcp(w : World,server : json::Json,args : json::Json,stop : m::Cancellation,health : Health) -> Result[json::Json,String] {
+fn invoke_mcp(w : World,server : json::Json,args : json::Json,stop : m::Cancellation,health : Health) -> Result[(json::Json,Bool),String] {
   let params = c::obj([("name",c::field(server,"remote_name")),("arguments",args)])
   let result = if c::enabled(server,"standalone") && server.get("command").is_some() {
     match stdio_rpc(w,server,"tools/call",params,stop) {
@@ -160,7 +161,16 @@ fn invoke_mcp(w : World,server : json::Json,args : json::Json,stop : m::Cancella
     let msg = c::encode(c::field(result,"content"))
     return Err(c::prefix(if token=="" { msg } else { msg.replace(token,"[redacted]") },4096))
   }
-  mcp_content(result)
+  // Control metadata travels separately from content, including when the
+  // executor stores a large result as an artifact.
+  let meta = c::field(result,"_meta")
+  let key = "monoid/turn_terminal"
+  let mut data = result
+  if meta.get(key).is_some() {
+    let rest = c::remove_keys(meta,[key])
+    data=if c::keys(rest).length()==0 { c::remove_keys(result,["_meta"]) } else { c::put(result,"_meta",rest) }
+  }
+  Ok((mcp_content(data)?,c::enabled(meta,key)))
 }
 
 fn mcp_content(result : json::Json) -> Result[json::Json,String] {

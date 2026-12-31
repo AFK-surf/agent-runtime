@@ -144,10 +144,12 @@ pub fn failure(status : Int,code : String,request_id : String,message : String,u
     ("message",c::str(c::prefix(message,512))),("usage",usage)])
 }
 
-fn tool_definition() -> json::Json {
+fn tool_definition(has_native_mcp : Bool = false) -> json::Json {
   let schema =
   #|{"type":"object","properties":{"tool":{"type":"string"},"action":{"type":"string","minLength":1,"maxLength":80},"arguments":{"type":"object"},"wait":{"type":"integer","minimum":0,"description":"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)"}},"required":["tool","action","arguments"],"additionalProperties":false}
-  c::obj([("name",c::str("call")),("description",c::str("Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools.")),
+  let description = if has_native_mcp { "Run a catalog tool. Use native tools directly. For other MCP tools, get their schema via tool.help." }
+  else { "Run a catalog tool. Built-in signatures are in the catalog; use tool.help for MCP tools." }
+  c::obj([("name",c::str("call")),("description",c::str(description)),
     ("parameters",c::decode(schema).unwrap_or(c::obj()))])
 }
 
@@ -345,46 +347,111 @@ pub fn canonical_name(wire : String) -> String {
   wire
 }
 
-/// The generation's immutable initial catalog descriptions, carried by the
-/// first system entry. Absent when the request has no system entry.
-fn catalog_tools(entries : Array[json::Json]) -> json::Json {
-  for entry in entries {
-    if c::text(entry,"role")=="system" { return c::field(entry,"tools") }
+pub let MCP_NATIVE_LIMIT : Int = 16
+
+/// Derived once per request from the frozen system entry, never from the
+/// current discovery result. Only the definitions are persisted.
+pub struct ToolCatalog {
+  descriptions : json::Json
+  schemas : json::Json
+  mcp : Array[(String,String)]
+}
+
+fn native_names(system : json::Json) -> Array[String] {
+  let names = c::keys(c::field(system,"mcp_native"))
+  if names.length()>MCP_NATIVE_LIMIT { return [] }
+  names
+}
+
+fn mcp_wire_name(name : String,used : Array[String]) -> String {
+  let out = StringBuilder::new()
+  for i in 0..<name.length() {
+    let b = name.code_unit_at(i)
+    if (b>=65 && b<=90) || (b>=97 && b<=122) || (b>=48 && b<=57) || b==45 || b==95 {
+      out.write_byte(b.to_byte())
+    } else if (b&192)!=128 { out.write_string("_") }
   }
-  json::Json::Null
+  let base = out.to_string()
+  if base!="" && base.length()<=64 && !c::includes(used,base) { return base }
+  let hash = "_"+c::prefix(c::hash(c::str(name)),8)
+  let mut wire = c::prefix(base,64-hash.length())+hash
+  // A literal tool name can itself look like a suffixed alias.
+  let mut i = 0
+  while c::includes(used,wire) {
+    i+=1
+    let suffix = hash+"_"+i.to_string()
+    wire=c::prefix(base,64-suffix.length())+suffix
+  }
+  wire
 }
 
-fn exposed(tools : json::Json,canonical : String) -> Bool {
-  wire_name(canonical)!="" && tools.get(canonical).is_some()
+pub fn catalog_tools(entries : Array[json::Json]) -> ToolCatalog {
+  let mut system = json::Json::Null
+  for entry in entries {
+    if c::text(entry,"role")=="system" { system=entry; break }
+  }
+  let names = native_names(system)
+  let mcp : Array[(String,String)] = []
+  if names.length()>0 {
+    names.sort()
+    let used = ["call"]
+    for spec in native_specs() { used.push(spec.0) }
+    for name in names {
+      let wire = mcp_wire_name(name,used)
+      used.push(wire)
+      mcp.push((name,wire))
+    }
+  }
+  let schemas = if names.length()==0 { json::Json::Null } else { c::field(system,"mcp_native") }
+  ToolCatalog::{descriptions:c::field(system,"tools"),schemas:schemas,mcp:mcp}
 }
 
-/// Native core tools present in the generation's initial catalog, in fixed
-/// order, followed by `call`. The list depends only on the immutable initial
-/// catalog, so it stays byte-identical for a whole generation.
+pub fn wire_name_in_catalog(canonical : String,catalog : ToolCatalog) -> String {
+  for pair in catalog.mcp { if pair.0==canonical { return pair.1 } }
+  if catalog.descriptions.get(canonical).is_some() { wire_name(canonical) } else { "" }
+}
+
+/// Return the canonical name and whether this is a native MCP call.
+/// A bare MCP name can already be its own wire name.
+pub fn resolve_wire_name(wire : String,catalog : ToolCatalog) -> (String,Bool) {
+  for pair in catalog.mcp { if pair.1==wire { return (pair.0,true) } }
+  (canonical_name(wire),false)
+}
+
+pub fn canonical_name_in_catalog(wire : String,catalog : ToolCatalog) -> String {
+  resolve_wire_name(wire,catalog).0
+}
+
+/// Static core tools in fixed order, then native MCP tools in canonical
+/// order. Keep call last for the Anthropic cache breakpoint.
 pub fn tool_definitions(entries : Array[json::Json]) -> Array[json::Json] {
-  let tools = catalog_tools(entries)
+  definitions(catalog_tools(entries))
+}
+
+fn definitions(catalog : ToolCatalog) -> Array[json::Json] {
   let out : Array[json::Json] = []
   for spec in native_specs() {
     let (wire,canonical,description,schema) = spec
-    if tools.get(canonical).is_none() { continue }
+    if catalog.descriptions.get(canonical).is_none() || catalog.schemas.get(canonical).is_some() { continue }
     out.push(c::obj([("name",c::str(wire)),("description",c::str(description)),("parameters",c::decode(schema).unwrap_or(c::obj()))]))
   }
-  out.push(tool_definition())
+  for pair in catalog.mcp {
+    let spec = c::field(catalog.schemas,pair.0)
+    out.push(c::obj([("name",c::str(pair.1)),("description",c::field(spec,"description")),("parameters",c::field(spec,"parameters"))]))
+  }
+  out.push(tool_definition(catalog.mcp.length()>0))
   out
 }
 
-/// The initial catalog as written into the system text: native core tools
-/// already carry their schema in `tools[]`, so only the rest is listed.
-/// The entry itself keeps the full catalog for `tool_definitions`.
-fn catalog_text(tools : json::Json) -> String {
-  let native : Array[String] = []
+fn catalog_text(system : json::Json) -> String {
+  let native = native_names(system)
   for spec in native_specs() { native.push(spec.1) }
-  c::encode(c::remove_keys(tools,native))
+  c::encode(c::remove_keys(c::field(system,"tools"),native))
 }
 
 fn content(entry : json::Json) -> String {
   if c::text(entry,"role")=="system" {
-    return c::text(entry,"content")+"\n"+catalog_text(c::field(entry,"tools"))
+    return c::text(entry,"content")+"\n"+catalog_text(entry)
   }
   c::text(entry,"content",c::text(entry,"assistant_text"))
 }
@@ -400,18 +467,22 @@ fn arguments(inv : json::Json) -> json::Json {
 
 /// The provider tool name and arguments used to replay one invocation.
 /// A failed call replays the model's original object under its original
-/// name when that name is still exposed. A plain native core tool call
+/// name when that name is still exposed. A plain native tool call
 /// replays natively; everything else replays as a `call` envelope.
 pub fn wire_call(inv : json::Json,entries : Array[json::Json]) -> (String,json::Json) {
-  let tools = catalog_tools(entries)
+  replay_call(inv,catalog_tools(entries))
+}
+
+fn replay_call(inv : json::Json,catalog : ToolCatalog) -> (String,json::Json) {
   if inv.get("raw_arguments") is Some(raw) && raw.as_obj().is_some() {
     let name = c::text(inv,"raw_name")
-    if name!="" && exposed(tools,canonical_name(name)) && wire_name(canonical_name(name))==name { return (name,raw) }
+    if name!="" && wire_name_in_catalog(canonical_name_in_catalog(name,catalog),catalog)==name { return (name,raw) }
     return ("call",raw)
   }
   let tool = c::text(inv,"tool")
   let args = c::field(inv,"arguments")
-  if inv.get("wait").is_none() && exposed(tools,tool) && args.as_obj().is_some() { return (wire_name(tool),args) }
+  let name = wire_name_in_catalog(tool,catalog)
+  if inv.get("wait").is_none() && name!="" && args.as_obj().is_some() { return (name,args) }
   ("call",arguments(inv))
 }
 

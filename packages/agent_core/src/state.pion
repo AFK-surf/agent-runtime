@@ -241,6 +241,23 @@ fn update_tool(s : SessionState,e : json::Json,cancel : Bool) -> SessionState {
   SessionState::{..s,pending_tools:pending,tool_states:states}
 }
 
+/// Only a fully drained batch can confirm a turn. A late result from a
+/// previous batch cannot finish this one, and a concurrent end must not
+/// hide a failed peer or leave work running on a terminal signal.
+fn batch_confirmed(s : SessionState,e : json::Json) -> Bool {
+  let step = text(s.auto_wait,"step_id")
+  if step=="" || text(e,"step_id")!=step { return s.confirmed }
+  let mut terminal = false
+  let mut succeeded = true
+  for inv in s.pending_tools {
+    let result = field(inv,"result")
+    if text(result,"outcome")!="Succeeded" { succeeded=false }
+    if text(inv,"step_id")==step && !enabled(inv,"delivered") && enabled(result,"turn_terminal") { terminal=true }
+  }
+  if !terminal { return s.confirmed }
+  text(e,"reason")=="BatchCompleted" && succeeded && s.unconsumed_inputs.length()==0
+}
+
 /// Copies each timed-out auto-wait progress snapshot onto its unfinished
 /// pending tool as `live`. Events without `running` leave the tools as they are.
 fn attach_live(tools : Array[json::Json],running : Array[json::Json]) -> Array[json::Json] {
@@ -395,7 +412,11 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
         cumulative_usage:add_usage(s.cumulative_usage,field(err,"usage")),
         consecutive_provider_failures:s.consecutive_provider_failures+1L}
     }
-    SessionEvent::AutoWaitEnded(e) => SessionState::{..s,auto_wait:json::Json::Null,pending_tools:attach_live(s.pending_tools,items(e,"running"))}
+    SessionEvent::AutoWaitEnded(e) => {
+      let next_confirmed = batch_confirmed(s,e)
+      SessionState::{..s,auto_wait:json::Json::Null,confirmed:next_confirmed,acknowledged:next_confirmed && s.acknowledged,
+        pending_tools:attach_live(s.pending_tools,items(e,"running"))}
+    }
     SessionEvent::ToolCancelRequested(e) => update_tool(s,e,true)
     SessionEvent::ToolResult(e) => {
       let next = update_tool(s,e,false)

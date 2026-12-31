@@ -3,7 +3,7 @@ import "json"
 
 fn block(kind : String,value : String) -> json::Json { c::obj([("type",c::str(kind)),("text",c::str(value))]) }
 
-fn anthropic_blocks(entry : json::Json,role : String,entries : Array[json::Json]) -> Array[json::Json] {
+fn anthropic_blocks(entry : json::Json,role : String,catalog : ToolCatalog) -> Array[json::Json] {
   let blocks : Array[json::Json] = []
   if role=="assistant" {
     for context in c::items(entry,"provider_context") {
@@ -11,7 +11,7 @@ fn anthropic_blocks(entry : json::Json,role : String,entries : Array[json::Json]
     }
     if content(entry)!="" { blocks.push(block("text",content(entry))) }
     for inv in c::items(entry,"invocations") {
-      let (name,args) = wire_call(inv,entries)
+      let (name,args) = replay_call(inv,catalog)
       blocks.push(c::obj([("type",c::str("tool_use")),("id",c::str(call_id(inv))),("name",c::str(name)),("input",args)]))
     }
   } else if role=="tool" {
@@ -33,6 +33,7 @@ fn append_message(messages : Array[json::Json],role : String,blocks : Array[json
 }
 
 fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
+  let catalog = catalog_tools(entries)
   let messages : Array[json::Json] = []
   let systems : Array[json::Json] = []
   let cache = c::obj([("type",c::str("ephemeral"))])
@@ -42,7 +43,7 @@ fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json
   for entry in entries {
     let role = c::text(entry,"role")
     if role=="system" { if content(entry).trim()!="" { systems.push(block("text",content(entry))) }; continue }
-    let parts = anthropic_blocks(entry,role,entries)
+    let parts = anthropic_blocks(entry,role,catalog)
     if parts.length()==0 { continue }
     let mapped = if role=="assistant" { "assistant" } else { "user" }
     if mapped!=current {
@@ -62,7 +63,7 @@ fn anthropic(base : json::Json,execution : json::Json,entries : Array[json::Json
   if tools {
     // Only the last tool (`call`) carries a breakpoint: three in total.
     let specs : Array[json::Json] = []
-    for def in tool_definitions(entries) {
+    for def in definitions(catalog) {
       specs.push(c::put(c::remove_keys(def,["parameters"]),"input_schema",c::field(def,"parameters")))
     }
     let last_tool = specs.length()-1

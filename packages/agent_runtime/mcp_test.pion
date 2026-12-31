@@ -1,0 +1,48 @@
+import "agent_core" as c
+import "agent_tools" as tools
+import "json"
+
+fn batch_decision(s : c::SessionState,live : Array[String] = []) -> c::Decision {
+  c::decide(s,c::facts(s,5L,live))
+}
+
+test "mcp_terminal_requires_current_successful_drained_batch" {
+  let a = c::obj([("invocation_id",c::str("a")),("tool",c::str("mcp.demo.lookup"))])
+  let b = c::obj([("invocation_id",c::str("b")),("tool",c::str("mcp.demo.post"))])
+  let old = c::obj([("invocation_id",c::str("old")),("tool",c::str("mcp.demo.lookup")),("step_id",c::str("last")),("delivered",c::flag(true))])
+  let step = c::obj([("step_id",c::str("now")),("purpose",c::str("Conversation")),("invocations",c::arr([a,b])),("auto_wait_deadline_ms",c::num(1000L))])
+  let wait = c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::str("now")),("reason",c::str("BatchCompleted"))]))
+  let active = c::fold(c::initial_state(),c::SessionEvent::TurnStarted(c::obj()))
+  let s = c::fold(active,c::SessionEvent::StepCompleted(step))
+  let result = tools::terminal(b,"Succeeded",c::obj(),1L)
+  let signal = c::SessionEvent::ToolResult(c::put(result,"turn_terminal",c::flag(true)))
+  let pending = c::fold(s,signal)
+  require(batch_decision(pending,["a"]) is c::Decision::Park(_),"terminal tool returned before its peer")
+  let ok = c::SessionEvent::ToolResult(tools::terminal(a,"Succeeded",c::obj(),2L))
+  let complete = c::fold(pending,ok)
+  require(batch_decision(complete) is c::Decision::EndAutoWait("BatchCompleted"),"close the wait before finishing")
+  for state in [complete,c::fold(c::fold(s,ok),signal)] {
+    require(batch_decision(c::fold(state,wait)) is c::Decision::FinishTurn("Finished",""),"finish regardless of result order")
+  }
+  let timed_out = c::SessionEvent::AutoWaitEnded(c::obj([("step_id",c::str("now")),("reason",c::str("TimedOut"))]))
+  require(batch_decision(c::fold(pending,timed_out),["a"]) is c::Decision::StartStep("Conversation"),"backgrounded peer blocks early finish")
+  for outcome in ["Failed","Cancelled","Interrupted","TimedOut"] {
+    let failed = c::fold(pending,c::SessionEvent::ToolResult(tools::terminal(a,outcome,c::obj(),2L)))
+    require(batch_decision(c::fold(failed,wait)) is c::Decision::StartStep("Conversation"),"never swallow "+outcome)
+    let confirmed = c::SessionState::{..failed,confirmed:true,acknowledged:true}
+    require(batch_decision(c::fold(confirmed,wait)) is c::Decision::StartStep("Conversation"),"end cannot mask "+outcome)
+  }
+  let inflight = c::SessionState::{..complete,pending_tools:c::appended(complete.pending_tools,old)}
+  let background = c::fold(inflight,wait)
+  require(batch_decision(background,["old"]) is c::Decision::StartStep("Conversation"),"background tool keeps the turn open")
+  let late = c::SessionEvent::ToolResult(c::put(tools::terminal(old,"Succeeded",c::obj(),3L),"turn_terminal",c::flag(true)))
+  let ordinary = c::fold(c::fold(s,ok),c::SessionEvent::ToolResult(result))
+  let previous = c::SessionState::{..ordinary,pending_tools:c::appended(ordinary.pending_tools,old)}
+  let delivered = c::fold(c::fold(previous,late),wait)
+  require(batch_decision(delivered) is c::Decision::StartStep("Conversation"),"no late signal from earlier step")
+  let replay = c::fold(delivered,c::SessionEvent::StepStarted(step))
+  require(!c::encode(c::arr(replay.entries)).contains("turn_terminal"),"no control metadata in late notice")
+  let input = c::SessionEvent::InputAppended(c::obj([("input",c::obj([("wake",c::flag(true))]))]))
+  require(batch_decision(c::fold(c::fold(complete,input),wait)) is c::Decision::StartStep("Conversation"),"steer wins")
+  require(batch_decision(c::fold(complete,c::SessionEvent::TurnCancelRequested(c::obj()))) is c::Decision::FinishTurn("Cancelled",""),"cancel wins")
+}

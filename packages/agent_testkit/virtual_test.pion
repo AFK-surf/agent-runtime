@@ -631,7 +631,7 @@ fn call_xml_leak_case() -> Result[Unit,String] {
   require(frag_invs.length()==1 && c::text(frag_invs[0],"error").contains("missing \"action\""),"delimiter-less fragment not stripped")
   r_frag.log.close()
 
-  // Next-turn wire replay carries clean tool & action with no <arg_key> or raw_arguments
+  // The repaired action remains in the log. Native replay sends only the MCP arguments.
   let v_rep = virtual()
   let reg_rep = tools::registry(c::obj())
   reg_rep.register("stillfail.chat_history","Read chat history",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("stillfail"))]))
@@ -644,7 +644,7 @@ fn call_xml_leak_case() -> Result[Unit,String] {
     let wire = c::encode(m::wire(c::put(exec,"protocol",c::str(protocol)),entries,"Conversation",false))
     require(!wire.contains("<arg_key>"),"wire replay has no leaked xml: "+protocol)
     require(!wire.contains("raw_arguments"),"wire replay has no raw_arguments: "+protocol)
-    require(wire.contains("stillfail.chat_history") && wire.contains("read"),"wire replay keeps repaired tool and action: "+protocol)
+    require(wire.contains("stillfail_chat_history") && wire.contains("1700000000.000100"),"native replay keeps repaired tool and arguments: "+protocol)
   }
   r_rep.log.close()
   Ok(())

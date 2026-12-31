@@ -2,6 +2,7 @@ import "agent_core" as c
 import "json"
 
 fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json],tools : Bool) -> json::Json {
+  let catalog = catalog_tools(entries)
   let input : Array[json::Json] = []
   let mut instructions = ""
   for entry in entries {
@@ -13,7 +14,7 @@ fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json
       }
       if content(entry)!="" { input.push(message("assistant",c::str(content(entry)))) }
       for inv in c::items(entry,"invocations") {
-        let (name,args) = wire_call(inv,entries)
+        let (name,args) = replay_call(inv,catalog)
         input.push(c::obj([("type",c::str("function_call")),("name",c::str(name)),("call_id",c::str(call_id(inv))),
           ("arguments",c::str(c::encode(args)))]))
       }
@@ -35,7 +36,7 @@ fn responses(base : json::Json,execution : json::Json,entries : Array[json::Json
   }
   if tools {
     let defs : Array[json::Json] = []
-    for def in tool_definitions(entries) { defs.push(c::put(def,"type",c::str("function"))) }
+    for def in definitions(catalog) { defs.push(c::put(def,"type",c::str("function"))) }
     out=c::put(out,"tools",c::arr(defs))
   }
   let thinking = c::field(execution,"thinking")

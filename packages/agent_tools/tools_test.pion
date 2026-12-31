@@ -391,7 +391,7 @@ test "catalog_lists_builtin_signatures" {
   }
   r.register("mcp.lookup","Look up records",c::obj([("type",c::str("object"))]),c::obj([("url",c::str("http://x"))]))
   let after = r.catalog()
-  require(c::text(c::field(after,"descriptions"),"mcp.lookup")=="Look up records","MCP schema stays behind tool.help")
+  require(c::text(c::field(after,"descriptions"),"mcp.lookup")=="Look up records","MCP summary stays compact")
   for name in c::keys(before) { require(c::text(c::field(after,"versions"),name)==c::text(before,name),"versions unchanged "+name) }
 }
 

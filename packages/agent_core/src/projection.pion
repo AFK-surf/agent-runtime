@@ -1,7 +1,9 @@
 import "json"
 
 fn initial_entries(prompt : String,tools : json::Json) -> Array[json::Json] {
-  [obj([("role",str("system")),("content",str(prompt)),("tools",field(tools,"descriptions"))])]
+  let system = obj([("role",str("system")),("content",str(prompt)),("tools",field(tools,"descriptions"))])
+  if tools.get("mcp_native") is Some(native) { return [put(system,"mcp_native",native)] }
+  [system]
 }
 
 fn notice(entries : Array[json::Json],id : String,data : json::Json) -> Unit {
@@ -14,7 +16,7 @@ fn notice(entries : Array[json::Json],id : String,data : json::Json) -> Unit {
 }
 
 fn result_entry(inv : json::Json) -> json::Json {
-  let result = field(inv,"result")
+  let result = remove_keys(field(inv,"result"),["turn_terminal"])
   if !result.is_null() { return put(put(result,"role",str("tool")),"provider_id",field(inv,"provider_id")) }
   let mut data = obj([("pending",flag(true)),("invocation_id",field(inv,"invocation_id"))])
   // A timed-out auto-wait records live progress; older placeholders keep
@@ -43,7 +45,7 @@ fn begin_step(s : SessionState,e : json::Json) -> SessionState {
   for inv in s.pending_tools {
     let result = field(inv,"result")
     if enabled(inv,"delivered") && !result.is_null() {
-      notice(entries,"late-"+text(inv,"invocation_id"),result)
+      notice(entries,"late-"+text(inv,"invocation_id"),remove_keys(result,["turn_terminal"]))
     }
     if result.is_null() {
       pending.push(put(inv,"delivered",flag(true)))

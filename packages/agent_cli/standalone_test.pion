@@ -204,7 +204,7 @@ fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
   let _ = peer_request(w,cli,1L,"open",c::obj([("cwd",c::str(f.dir))]))?
   let _ = peer_request(w,cli,2L,"prompt",input(1L))?
   let (a,_,catalog) = take_request(w,f)?
-  if !c::encode(catalog).contains("mcp.test.env_ok") { return Err("stdio MCP environment") }
+  if !c::encode(c::field(catalog,"tools")).contains("mcp_test_env_ok") { return Err("stdio MCP environment") }
   respond(w,a,"text/event-stream",invoke("file.read",c::obj([("path",c::str("credentials.json"))]),60L))
   let (b,_,read) = take_request(w,f)?
   if !c::encode(read).contains("protected credential") { return Err("credential file was readable by a tool") }

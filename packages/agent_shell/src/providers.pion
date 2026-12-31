@@ -425,7 +425,7 @@ pub fn options(w : World,root : String,args : json::Json) -> Result[json::Json,S
   Ok(opts)
 }
 
-// Kept within 1600 bytes: native core tools are exposed in tools[], catalog covers meta and MCP tools.
+// Keep the standalone instructions within 1600 bytes.
 pub fn default_prompt() -> String {
   "# Workflow\n" +
   "- Trust local files, search and git: never fetch or clone this repo from URLs; clone other repos only if asked; never guess file contents or output.\n" +
@@ -441,7 +441,7 @@ pub fn default_prompt() -> String {
   "- `shell_run` in `cwd` waits 45s; pass `wait` (seconds) for longer, `pty:true` + `call` `shell.input` to interact. " +
   (if fs::is_windows() { "Use cmd.exe commands; start servers with `wait:0`." } else { "Start servers with `wait:0`; shell `&` is reaped." }) +
   " If running, check `idle`/log tail; `tool.cancel` stuck runs, don't wait blindly.\n" +
-  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for meta/MCP; `tool.help` only for MCP.\n" +
+  "- Use `call` (`{\"tool\":\"<name>\",\"action\":\"<label>\",\"arguments\":{...}}`) for non-native tools (`tool.help` for MCP).\n" +
   "\n" +
   "# Verification\n" +
   "- After edits, run focused checks on the requirements once; broaden only on failure; stop once they pass; no repeated probes or throwaway test suites."

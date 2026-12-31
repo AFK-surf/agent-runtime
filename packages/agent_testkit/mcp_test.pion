@@ -1,0 +1,57 @@
+import "agent_core" as c
+import "agent_model" as m
+import "agent_runtime" as runtime
+import "agent_tools" as tools
+import "json"
+
+fn mcp_generation_case() -> Result[Unit,String] {
+  let v = virtual()
+  let params = c::put(config(),"no_local_tools",c::flag(true))
+  let reg = tools::registry(runtime::policy(params))
+  let schema = c::decode("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}")?
+  let server = c::obj([("name",c::str("demo"))])
+  let original = "mcp.demo.a_b"
+  let alias = "mcp_demo_a_b"
+  reg.register(original,"read",schema,server)
+  let r = runtime::open_session(v.ports(),params,reg)?
+  r.handle(input("prompt",1L))?
+  let first = c::field(c::field(v.models[0],"body"),"tools")
+  require(c::encode(first).contains(alias),"first generation advertises native alias")
+  // A lexically earlier collision would take the unsuffixed name in a new generation.
+  let next = tools::registry(runtime::policy(params))
+  next.register(original,"read",schema,server)
+  next.register("mcp.demo.a.b","other",schema,server)
+  let refresh = c::put(params,"reason",c::str("credential_refresh"))
+  let _ = r.retune(refresh,next)?
+  reply(r,Ok(raw_call(alias,"{}",false)))?
+  require(v.jobs.length()==0 && c::text(c::field(tool_entry(r,original),"data"),"error").contains("missing required parameter"),"native schema validation before dispatch")
+  require(c::encode(c::field(c::field(v.models[1],"body"),"tools"))==c::encode(first),"retune leaves this generation's definitions frozen")
+  let args = "{\"key\":\"item\"}"
+  reply(r,Ok(raw_call(alias,args,false)))?
+  require(v.jobs.length()==1 && c::text(c::field(v.jobs[0],"inv"),"tool")==original,"alias still targets original contract")
+  let inv = c::field(v.jobs[0],"inv")
+  let result = tools::terminal(inv,"Succeeded",c::obj([("value",c::str("delivered"))]),v.time)
+  r.tool_done(c::put(result,"turn_terminal",c::flag(true)))?
+  r.drive()?
+  require(v.models.length()==2 && c::text(r.log.state.last_turn_outcome,"outcome")=="Finished","no tail step")
+  let id = r.log.state.session_id
+  r.log.close()
+  let resumed = runtime::open_session(v.ports(),c::put(params,"session_id",c::str(id)),next)?
+  resumed.handle(input("prompt",2L))?
+  let body = c::field(v.models[2],"body")
+  require(c::encode(c::field(body,"tools"))==c::encode(first) && c::encode(body).contains("delivered") && !c::encode(body).contains("turn_terminal"),"recovery replays business data under frozen aliases")
+  next.register(original,"changed",schema,server)
+  let _ = resumed.retune(refresh,next)?
+  reply(resumed,Ok(raw_call(alias,args,false)))?
+  require(v.jobs.length()==1 && c::text(c::field(tool_entry(resumed,original),"data"),"error").contains("version changed"),"stale version cannot run")
+  let applied = c::SessionEvent::ContextApplied(c::obj([("new_generation",c::num(2L)),("initial_tools",next.catalog())]))
+  let entries = c::fold(resumed.log.state,applied).entries
+  let (renamed,_) = m::wire_call(inv,entries)
+  require(renamed!=alias && renamed.starts_with(alias+"_"),"next generation assigns a hashed alias")
+  resumed.log.close()
+  Ok(())
+}
+
+test "native_mcp_frozen_aliases_and_local_authorization" {
+  if mcp_generation_case() is Err(e) { panic(e) }
+}

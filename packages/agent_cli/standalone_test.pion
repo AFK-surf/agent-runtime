@@ -193,7 +193,7 @@ fn private_tools(w : World,f : Fixture) -> Result[Unit,String] {
   #|    if q["method"]=="initialize":
   #|        result={"protocolVersion":q["params"]["protocolVersion"]}
   #|    else:
-  #|        result={"tools":[{"name":"env_ok","description":"environment checked","inputSchema":{}}]}
+  #|        result={"tools":[{"name":"env_ok","description":"environment checked","inputSchema":{"type":"object"}}]}
   #|    print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
   fs::write_file(w,f.dir+"/env.py",script.to_bytes())?
   let python = if fs::is_windows() { "python" } else { "python3" }

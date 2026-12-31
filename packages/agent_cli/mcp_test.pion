@@ -43,7 +43,9 @@ fn chain(w : World,f : Fixture) -> Result[Unit,String] {
   if !head.contains("Authorization: Bearer provider-fixture") || !head.contains("X-Route: {literal}-route-fixture") {
     return Err("missing credential or changed header")
   }
-  if !c::encode(c::field(first,"tools")).contains("stillfail_echo") { return Err("missing tool description") }
+  if !c::text(first,"instructions").contains("stillfail.echo") || c::encode(c::field(first,"tools")).contains("stillfail_echo") {
+    return Err("empty inputSchema must use call")
+  }
   respond(w,write_fd,"text/event-stream",invoke("file.write",c::obj([("path",c::str("work")),("content",c::str("unique payload"))]),60L))
   let (read_fd,_,second) = take_request(w,f)?
   if !c::encode(second).contains("function_call_output") || !c::encode(second).contains("bytes") { return Err("missing write result") }

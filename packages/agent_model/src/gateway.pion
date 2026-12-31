@@ -402,7 +402,8 @@ pub fn catalog_tools(entries : Array[json::Json]) -> ToolCatalog {
       mcp.push((name,wire))
     }
   }
-  ToolCatalog::{descriptions:c::field(system,"tools"),schemas:c::field(system,"mcp_native"),mcp:mcp}
+  let schemas = if names.length()==0 { json::Json::Null } else { c::field(system,"mcp_native") }
+  ToolCatalog::{descriptions:c::field(system,"tools"),schemas:schemas,mcp:mcp}
 }
 
 pub fn wire_name_in_catalog(canonical : String,catalog : ToolCatalog) -> String {
@@ -410,9 +411,15 @@ pub fn wire_name_in_catalog(canonical : String,catalog : ToolCatalog) -> String 
   if catalog.descriptions.get(canonical).is_some() { wire_name(canonical) } else { "" }
 }
 
+/// Return the canonical name and whether this is a native MCP call.
+/// A bare MCP name can already be its own wire name.
+pub fn resolve_wire_name(wire : String,catalog : ToolCatalog) -> (String,Bool) {
+  for pair in catalog.mcp { if pair.1==wire { return (pair.0,true) } }
+  (canonical_name(wire),false)
+}
+
 pub fn canonical_name_in_catalog(wire : String,catalog : ToolCatalog) -> String {
-  for pair in catalog.mcp { if pair.1==wire { return pair.0 } }
-  canonical_name(wire)
+  resolve_wire_name(wire,catalog).0
 }
 
 /// Static core tools in fixed order, then native MCP tools in canonical
@@ -425,7 +432,7 @@ fn definitions(catalog : ToolCatalog) -> Array[json::Json] {
   let out : Array[json::Json] = []
   for spec in native_specs() {
     let (wire,canonical,description,schema) = spec
-    if catalog.descriptions.get(canonical).is_none() { continue }
+    if catalog.descriptions.get(canonical).is_none() || catalog.schemas.get(canonical).is_some() { continue }
     out.push(c::obj([("name",c::str(wire)),("description",c::str(description)),("parameters",c::decode(schema).unwrap_or(c::obj()))]))
   }
   for pair in catalog.mcp {

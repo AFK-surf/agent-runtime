@@ -55,3 +55,67 @@ fn mcp_generation_case() -> Result[Unit,String] {
 test "native_mcp_frozen_aliases_and_local_authorization" {
   if mcp_generation_case() is Err(e) { panic(e) }
 }
+
+fn removed_mcp_case() -> Result[Unit,String] {
+  let v = virtual()
+  let reg = tools::registry(c::obj())
+  reg.register("chat_post","Post",c::obj([("type",c::str("object"))]),c::obj([("name",c::str("demo"))]))
+  let r = runtime::open_session(v.ports(),config(),reg)?
+  r.handle(input("prompt",1L))?
+  let _ = r.retune(c::put(config(),"reason",c::str("credential_refresh")),tools::registry(c::obj()))?
+  let args = c::obj([("message",c::str("sample"))])
+  reply(r,Ok(raw_call("chat_post",c::encode(args),false)))?
+  require(v.jobs.length()==0 && v.models.length()==2,"revoked native tool fails locally")
+  let mut found = false
+  for entry in r.log.state.entries {
+    for inv in c::items(entry,"invocations") {
+      if c::text(inv,"provider_id")!="provider-1" { continue }
+      require(c::text(inv,"raw_name")=="chat_post" && c::field(inv,"raw_arguments").eq(args),"retain bare name and original arguments on failure")
+      found=true
+    }
+  }
+  let mut replayed = false
+  for item in c::items(c::field(v.models[1],"body"),"input") {
+    if c::text(item,"type")=="function_call" && c::text(item,"call_id")=="provider-1" {
+      replayed=c::text(item,"name")=="chat_post" && c::text(item,"arguments")==c::encode(args)
+    }
+  }
+  require(found && replayed,"failed bare tool replays under its frozen wire name")
+  r.log.close()
+  Ok(())
+}
+
+test "native_mcp_removed_bare_name_replays_failed_call" {
+  if removed_mcp_case() is Err(e) { panic(e) }
+}
+
+fn mcp_envelope_case(target : String,canonical : String) -> Result[Unit,String] {
+  let v = virtual()
+  let reg = tools::registry(c::obj())
+  let server = c::obj([("name",c::str("demo")),("remote_name",c::str(canonical))])
+  reg.register(canonical,"Read",c::obj([("type",c::str("object"))]),server)
+  let r = runtime::open_session(v.ports(),config(),reg)?
+  r.handle(input("prompt",1L))?
+  let args = c::obj([("path",c::str("record")),("wait",c::str("later"))])
+  let env = c::obj([("tool",c::str(target)),("arguments",args)])
+  reply(r,Ok(raw_call("call",c::encode(env),false)))?
+  require(v.jobs.length()==1 && c::field(v.jobs[0],"server").eq(server),"dispatch to the registered MCP server for "+target)
+  let inv = c::field(v.jobs[0],"inv")
+  require(c::text(inv,"tool")==canonical && c::field(inv,"arguments").eq(args),"exact MCP target and arguments")
+  if target.contains("<arg_key>") { require(c::text(inv,"action")=="read","restore leaked action") }
+  r.log.close()
+  Ok(())
+}
+
+test "mcp_call_prefers_exact_name_over_core_wire_alias" {
+  for name in ["file_read","shell_run"] {
+    if mcp_envelope_case(name,name) is Err(e) { panic(e) }
+  }
+}
+
+test "mcp_call_repairs_xml_with_frozen_aliases" {
+  for pair in [("mcp_demo_lookup","mcp.demo.lookup"),("file_read","file_read")] {
+    let (name,canonical) = pair
+    if mcp_envelope_case(name+"<arg_key>action</arg_key><arg_value>read",canonical) is Err(e) { panic(e) }
+  }
+}

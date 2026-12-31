@@ -77,3 +77,12 @@ test "native_mcp_names_are_bounded_unique_and_deterministic" {
     require(wire_name_in_catalog(canonical_name_in_catalog(name,catalog),catalog)==name,"all names replayable")
   }
 }
+
+test "native_mcp_shadows_duplicate_core_definition" {
+  let entries = [mcp_system(["file.read"])]
+  let defs = tool_definitions(entries)
+  require(defs.length()==2 && c::text(defs[1],"name")=="call","one MCP definition plus call")
+  let name = c::text(defs[0],"name")
+  require(name.starts_with("file_read_") && c::text(defs[0],"description")=="Look up a record","only the MCP schema is exposed")
+  require(canonical_name_in_catalog(name,catalog_tools(entries))=="file.read","MCP alias maps to the registered name")
+}

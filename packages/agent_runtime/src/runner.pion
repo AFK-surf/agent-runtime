@@ -198,18 +198,25 @@ fn repair_tool_key(r : Runner,args : json::Json) -> json::Json {
   c::put(c::remove_keys(args,[key]),"tool",c::str(tool))
 }
 
+/// An envelope names a registered tool first. Only an unregistered target
+/// needs translation from a provider alias, including after XML repair.
+fn envelope_target(r : Runner,tool : String,catalog : m::ToolCatalog) -> String {
+  if r.registry.definitions.get(tool).is_some() { return tool }
+  m::canonical_name_in_catalog(tool,catalog)
+}
+
 /// Some OpenAI-compatible servers' XML tool-call parsers swallow a following
 /// `<arg_key>...</arg_key><arg_value>...` fragment into `tool` when the model
 /// drops `</arg_value>`. When the full name is not already registered and the
 /// leading name (or its canonical form) is a registered tool, strip the leaked
 /// suffix back to that name and, if `action` is missing, null or blank and the
 /// leaked key is `action`, restore it.
-fn repair_tool_xml_leak(r : Runner,args : json::Json) -> json::Json {
+fn repair_tool_xml_leak(r : Runner,args : json::Json,catalog : m::ToolCatalog) -> json::Json {
   if args.as_obj().is_none() { return args }
   let raw = c::text(args,"tool")
-  if raw=="" || r.registry.definitions.get(raw).is_some() || r.registry.definitions.get(canonical_tool_name(raw)).is_some() { return args }
+  if raw=="" || r.registry.definitions.get(envelope_target(r,raw,catalog)).is_some() { return args }
   if c::split_leaked_tool_xml(raw) is Some((head,leaked_action)) {
-    let canon = canonical_tool_name(head)
+    let canon = envelope_target(r,head,catalog)
     if r.registry.definitions.get(canon).is_none() { return args }
     let mut next = c::put(args,"tool",c::str(canon))
     if leaked_action is Some(act) {
@@ -239,10 +246,10 @@ fn clamp_action_text(raw : String) -> String {
 /// canonical catalog name. Every other name is returned unchanged.
 pub fn canonical_tool_name(name : String) -> String { m::canonical_name(name) }
 
-fn canonical_envelope(args : json::Json,catalog : m::ToolCatalog) -> json::Json {
+fn canonical_envelope(r : Runner,args : json::Json,catalog : m::ToolCatalog) -> json::Json {
   if args.as_obj().is_none() { return args }
   let tool = c::text(args,"tool")
-  let canon = m::canonical_name_in_catalog(tool,catalog)
+  let canon = envelope_target(r,tool,catalog)
   if canon==tool { args } else { c::put(args,"tool",c::str(canon)) }
 }
 
@@ -312,10 +319,10 @@ fn normalize_call_action(r : Runner,args : json::Json) -> json::Json {
 /// full envelope sent under that name (fill in a missing `tool`) or the tool's
 /// own arguments (wrap them with an automatic action). The result still goes
 /// through `parse_call`, repair and `authorize`.
-fn direct_envelope(name : String,args : json::Json,catalog : m::ToolCatalog) -> json::Json {
+fn direct_envelope(r : Runner,name : String,args : json::Json,catalog : m::ToolCatalog) -> json::Json {
   if c::field(args,"arguments").as_obj().is_some() && c::text(args,"action").trim()!="" {
     if c::text(args,"tool")=="" { return c::put(args,"tool",c::str(name)) }
-    return canonical_envelope(args,catalog)
+    return canonical_envelope(r,args,catalog)
   }
   let inner = c::remove_keys(args,["wait"])
   lift_shell_wait(c::obj([("tool",c::str(name)),("action",c::str(auto_action(name,inner))),("arguments",args)]))
@@ -326,7 +333,7 @@ fn direct_envelope(name : String,args : json::Json,catalog : m::ToolCatalog) -> 
 /// automatic deadline. An envelope that already names `wait` keeps it.
 fn lift_shell_wait(env : json::Json) -> json::Json {
   let args = c::field(env,"arguments")
-  if canonical_tool_name(c::text(env,"tool"))!="shell.run" || env.get("wait").is_some() { return env }
+  if c::text(env,"tool")!="shell.run" || env.get("wait").is_some() { return env }
   match args.get("wait") {
     Some(wval) => if wval.is_null() { env } else { c::put(c::put(env,"arguments",c::remove_keys(args,["wait"])),"wait",wval) }
     None => env
@@ -337,10 +344,12 @@ fn lift_shell_wait(env : json::Json) -> json::Json {
 /// object so the history replays what the model wrote instead of the
 /// placeholder tool name. A native wire name is kept beside it so the replay
 /// uses the same provider tool. Never used for credential-blocked calls.
-fn keep_raw(inv : json::Json,decoded : Result[json::Json,String],name : String,canonical : String) -> json::Json {
+fn keep_raw(inv : json::Json,decoded : Result[json::Json,String],name : String,canonical : String,catalog : m::ToolCatalog) -> json::Json {
   if decoded is Ok(value) && value.as_obj().is_some() {
     let kept = c::put(inv,"raw_arguments",value)
-    if name!=canonical { return c::put(kept,"raw_name",c::str(name)) }
+    if name!="" && (name!=canonical || m::wire_name_in_catalog(canonical,catalog)==name) {
+      return c::put(kept,"raw_name",c::str(name))
+    }
     return kept
   }
   inv
@@ -355,19 +364,19 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
     let mut args = decoded.unwrap_or(c::obj())
     let blocked = c::enabled(call,"blocked")
     let name = c::text(call,"name")
-    let canonical = m::canonical_name_in_catalog(name,catalog)
+    let (canonical,native_mcp) = m::resolve_wire_name(name,catalog)
     let mut supported = name=="call"
     if !blocked {
       if supported {
-        args=repair_tool_xml_leak(r,repair_tool_key(r,args))
-        args=canonical_envelope(args,catalog)
+        args=repair_tool_xml_leak(r,repair_tool_key(r,args),catalog)
+        args=canonical_envelope(r,args,catalog)
         args=lift_shell_wait(normalize_call_action(r,args))
       } else if r.registry.definitions.get(canonical).is_some() && decoded is Ok(value) && value.as_obj().is_some() {
         // Native MCP arguments are opaque. Even tool, action, arguments
         // and wait can be ordinary properties in the server's schema.
-        args=if name!=canonical && r.registry.servers.get(canonical).is_some() {
+        args=if native_mcp {
           c::obj([("tool",c::str(canonical)),("action",c::str(auto_action(canonical,value))),("arguments",value)])
-        } else { direct_envelope(canonical,value,catalog) }
+        } else { direct_envelope(r,canonical,value,catalog) }
         supported=true
       }
     }
@@ -379,10 +388,10 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
       inv=c::put(inv,"extra_content",extra)
     }
     if blocked { inv=c::put(inv,"error",c::str("Tool arguments contain a configured credential")) }
-    else if !supported { inv=keep_raw(c::put(inv,"error",c::str("Only call is supported")),decoded,name,canonical) }
+    else if !supported { inv=keep_raw(c::put(inv,"error",c::str("Only call is supported")),decoded,name,canonical,catalog) }
     else {
       match c::parse_call(args) {
-        Err(e) => inv=keep_raw(c::put(inv,"error",c::str(e)),decoded,name,canonical)
+        Err(e) => inv=keep_raw(c::put(inv,"error",c::str(e)),decoded,name,canonical,catalog)
         Ok(parsed) => {
           if parsed.wait_ms is Some(ms) { inv=c::put(inv,"wait",c::num(ms/1000L)) }
           let tool = split_tool_name(r,parsed.tool,parsed.action)

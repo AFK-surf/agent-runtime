@@ -29,11 +29,15 @@ test "mcp_native_catalog_limits_and_frozen_schemas" {
 test "mcp_native_catalog_byte_budgets" {
   let r = registry(c::obj())
   let server = c::obj([("name",c::str("demo"))])
-  let big = c::obj([("description",c::str(repeat("x",4100)))])
+  let schema = c::obj([("type",c::str("object"))])
+  let big = c::put(schema,"description",c::str(repeat("x",4100)))
+  // Fill the remaining bytes with multi-byte UTF-8 code points.
+  let budget = 4096-c::encode(schema).length()
+  let label = repeat("é",budget/2)+repeat("x",budget%2)
   r.register("mcp.demo.big","large schema",big,server)
-  r.register("mcp.demo.wide",repeat("é",2047)+"x",c::obj(),server)
-  // Exactly 4096 bytes per tool including the two serialized braces.
-  for i in 0..<8 { r.register("mcp.demo.f"+i.to_string(),repeat("é",2047),c::obj(),server) }
+  r.register("mcp.demo.wide",label+"x",schema,server)
+  // Eight exact 4096-byte tools also exercise the 32768-byte boundary.
+  for i in 0..<8 { r.register("mcp.demo.f"+i.to_string(),label,schema,server) }
   let catalog = r.catalog()
   let native = c::field(catalog,"mcp_native")
   require(c::keys(native).length()==8 && native.get("mcp.demo.big").is_none() && native.get("mcp.demo.wide").is_none(),"oversize tools alone fall back")
@@ -43,11 +47,31 @@ test "mcp_native_catalog_byte_budgets" {
   require(m::tool_definitions(entries).length()==16 && m::wire_call(inv,entries).0=="call","oversized MCP tool uses call beside seven core and eight native MCP tools")
   let body = m::wire(c::obj([("protocol",c::str("openai_responses"))]),entries,"Conversation",false)
   require(c::text(body,"instructions").contains("mcp.demo.big") && !c::text(body,"instructions").contains("mcp.demo.f0"),"only fallback descriptions stay in system text")
-  r.register("mcp.demo.extra","",c::obj(),server)
+  r.register("mcp.demo.extra","",schema,server)
   require(r.catalog().get("mcp_native").is_none(),"over 32768 bytes falls back as a group")
 }
 
-test "mcp_terminal_is_strict_success_only_metadata" (w : World) {
+test "mcp_native_requires_explicit_object_schema" {
+  let r = registry(c::obj([("no_local_tools",c::flag(true))]))
+  let server = c::obj([("name",c::str("demo"))])
+  let object = c::obj([("type",c::str("object"))])
+  r.register("good","valid",object,server)
+  let invalid = [c::obj(),c::obj([("properties",c::obj())]),c::obj([("type",c::str("array"))]),
+    c::obj([("type",c::arr([c::str("object")]))])]
+  for i,schema in invalid { r.register("bad"+i.to_string(),"fallback",schema,server) }
+  let catalog = r.catalog()
+  let native = c::field(catalog,"mcp_native")
+  require(c::keys(native).length()==1 && native.get("good").is_some(),"only type object is projected")
+  let entries = c::fold(c::initial_state(),c::SessionEvent::SessionCreated(c::obj([("initial_tools",catalog)]))).entries
+  for i,schema in invalid {
+    let name = "bad"+i.to_string()
+    let inv = c::obj([("tool",c::str(name)),("arguments",c::obj())])
+    require(m::wire_call(inv,entries).0=="call" && c::text(c::field(catalog,"descriptions"),name)=="fallback","fallback via call")
+    require(c::field(c::field(r.definitions,name),"parameters").eq(schema),"preserve the exact fallback schema")
+  }
+}
+
+fn terminal_server() -> json::Json {
   let script =
   #|import json,sys
   #|for line in sys.stdin:
@@ -57,11 +81,15 @@ test "mcp_terminal_is_strict_success_only_metadata" (w : World) {
   #|        result={"protocolVersion":req["params"]["protocolVersion"]}
   #|    else:
   #|        arg=req["params"]["arguments"]
-  #|        result={"content":[{"type":"text","text":"ok"}],"structuredContent":{"turn_terminal":True},
+  #|        result={"content":[{"type":"text","text":("x"*40000 if arg.get("large") else "ok")}],"structuredContent":{"turn_terminal":True},
   #|                "isError":arg["error"],"_meta":{"other":7,"monoid/turn_terminal":arg["signal"]}}
   #|    print(json.dumps({"jsonrpc":"2.0","id":req["id"],"result":result}),flush=True)
-  let server = c::obj([("standalone",c::flag(true)),("remote_name",c::str("finish")),
+  c::obj([("standalone",c::flag(true)),("remote_name",c::str("finish")),
     ("command",c::str(if fs::is_windows() { "python" } else { "python3" })),("args",c::arr([c::str("-c"),c::str(script)]))])
+}
+
+test "mcp_terminal_is_strict_success_only_metadata" (w : World) {
+  let server = terminal_server()
   for item in [(c::flag(true),false),(c::flag(false),false),(c::str("true"),false),(c::num(1L),false),(json::Json::Null,false),(c::flag(true),true)] {
     let (signal,error) = item
     let args = c::obj([("signal",signal),("error",c::flag(error))])
@@ -74,4 +102,22 @@ test "mcp_terminal_is_strict_success_only_metadata" (w : World) {
     require(!c::encode(data).contains("monoid/turn_terminal"),"control metadata removed from business payload")
     if !error { require(c::count(c::field(data,"_meta"),"other")==7L && c::enabled(c::field(data,"structuredContent"),"turn_terminal"),"other fields preserved") }
   }
+}
+
+test "mcp_terminal_metadata_excluded_from_large_artifact" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-mcp-artifact-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let path = dir+"/result.json"
+  let args = c::obj([("large",c::flag(true)),("signal",c::flag(true)),("error",c::flag(false))])
+  let inv = c::obj([("tool",c::str("mcp.demo.finish")),("invocation_id",c::str("i")),("arguments",args)])
+  let job = c::obj([("inv",inv),("server",terminal_server()),("log",c::str(path))])
+  let result = execute(w,job,m::cancellation())
+  let data = c::field(result,"data")
+  let raw = fs::read_to_string(w,path).unwrap_or("")
+  let _ = fs::remove_all(w,dir)
+  require(c::text(result,"outcome")=="Succeeded" && c::enabled(result,"turn_terminal"),"terminal signal survives artifact storage")
+  require(c::text(data,"path")==path && raw.length()>32768 && c::count(data,"bytes")==raw.length().to_int64(),"full artifact and preview")
+  require(!raw.contains("monoid/turn_terminal") && !c::encode(data).contains("monoid/turn_terminal"),"no control metadata in artifact or preview")
+  let body = c::decode(raw).unwrap_or(c::obj())
+  require(c::count(c::field(body,"_meta"),"other")==7L && c::enabled(c::field(body,"structuredContent"),"turn_terminal"),"preserve unrelated data")
 }

@@ -412,8 +412,11 @@ pub fn fold(s : SessionState,event : SessionEvent) -> SessionState {
         cumulative_usage:add_usage(s.cumulative_usage,field(err,"usage")),
         consecutive_provider_failures:s.consecutive_provider_failures+1L}
     }
-    SessionEvent::AutoWaitEnded(e) => SessionState::{..s,auto_wait:json::Json::Null,confirmed:batch_confirmed(s,e),
-      pending_tools:attach_live(s.pending_tools,items(e,"running"))}
+    SessionEvent::AutoWaitEnded(e) => {
+      let next_confirmed = batch_confirmed(s,e)
+      SessionState::{..s,auto_wait:json::Json::Null,confirmed:next_confirmed,acknowledged:next_confirmed && s.acknowledged,
+        pending_tools:attach_live(s.pending_tools,items(e,"running"))}
+    }
     SessionEvent::ToolCancelRequested(e) => update_tool(s,e,true)
     SessionEvent::ToolResult(e) => {
       let next = update_tool(s,e,false)

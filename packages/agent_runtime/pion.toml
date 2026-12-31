@@ -12,3 +12,6 @@ json = { workspace = true }
 uuid = { workspace = true }
 rand = { std = true }
 os = { std = true }
+
+[dev-dependencies]
+fs = { std = true }

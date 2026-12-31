@@ -59,7 +59,7 @@ pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
   let catalog = c::obj([("versions",self.versions()),("descriptions",c::obj(descriptions)),("stateful",c::obj())])
   if names.length()==0 || names.length()>m::MCP_NATIVE_LIMIT { return catalog }
 
-  // Count before excluding oversized tools. Never truncate an input schema.
+  // Count before filtering individual schemas. Never rewrite a server contract.
   names.sort()
   let native : Array[(String,json::Json)] = []
   let mut total = 0
@@ -67,6 +67,7 @@ pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
     let spec = c::field(self.definitions,name)
     let description = c::text(spec,"description")
     let parameters = c::field(spec,"parameters")
+    if c::text(parameters,"type")!="object" { continue }
     let size = description.length()+c::encode(parameters).length()
     if size>4096 { continue }
     total+=size

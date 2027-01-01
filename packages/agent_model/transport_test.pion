@@ -106,6 +106,7 @@ test "transport_chunked_tls_write_and_idle_timeout" (w : World) {
                   _ => break
                 }
               }
+              let _ = tls::tls_write(w,conn,"ok")
               tls::tls_close(w,conn)
             }
             tls::tls_listener_close(w,l)
@@ -120,8 +121,10 @@ test "transport_chunked_tls_write_and_idle_timeout" (w : World) {
           Err(e) => panic("connect: "+e)
           Ok(conn) => {
             let res = send_bytes(w,conn,payload,stop)
+            let ack = receive(w,conn,stop,3000)
             release(w,conn,stop,false)
             require(res.is_ok(),"chunked tls write succeeded")
+            require(ack is Ok(b) && b.to_string()=="ok","peer acknowledged full payload")
           }
         }
       }

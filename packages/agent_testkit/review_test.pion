@@ -297,3 +297,46 @@ fn compaction_prompt_framing_case() -> Result[Unit,String] {
 test "review_compaction_prompt_framing_and_tool_call_retry" {
   if compaction_prompt_framing_case() is Err(e) { panic(e) }
 }
+
+fn envelope_action_promotion_case() -> Result[Unit,String] {
+  let v = virtual()
+  let reg = tools::registry(c::obj())
+  let schema = c::obj([
+    ("type",c::str("object")),
+    ("properties",c::obj([
+      ("action",c::obj([("type",c::str("string")),("enum",c::arr([c::str("run"),c::str("get"),c::str("stop")]))])),
+      ("station",c::obj([("type",c::str("string"))]))
+    ])),
+    ("required",c::arr([c::str("station"),c::str("action")])),
+    ("additionalProperties",c::flag(false))
+  ])
+  reg.register("stillfail.station_task","Run a task on another station",schema,c::obj([("transport",c::str("http")),("url",c::str("http://127.0.0.1"))]))
+  let r = runtime::open_session(v.ports(),config(),reg)?
+  r.handle(input("prompt",1L))?
+  // 1) Envelope action="run" matches required enum -> promoted into arguments.action and dispatched.
+  let c1 = c::obj([("id",c::str("call-1")),("name",c::str("call")),("arguments",c::str("{\"tool\":\"stillfail.station_task\",\"action\":\"run\",\"arguments\":{\"station\":\"Windows\"}}"))])
+  // 2) Envelope action="check windows" is NOT in enum -> NOT promoted, fails with clear hint & expanded enum.
+  let c2 = c::obj([("id",c::str("call-2")),("name",c::str("call")),("arguments",c::str("{\"tool\":\"stillfail.station_task\",\"action\":\"check windows\",\"arguments\":{\"station\":\"Windows\"}}"))])
+  reply(r,Ok(c::obj([("assistant_text",c::str("")),("provider_calls",c::arr([c1,c2])),("usage",c::obj([("input_tokens",c::num(30L))]))])))?
+  require(v.jobs.length()==1,"exact enum envelope action dispatched")
+  let dispatched = c::field(c::field(v.jobs[0],"inv"),"arguments")
+  require(c::text(dispatched,"action")=="run" && c::text(dispatched,"station")=="Windows","promoted action into arguments")
+  let mut saw_hint = false
+  for entry in r.log.state.entries {
+    if c::text(entry,"role")=="assistant" {
+      for inv in c::items(entry,"invocations") {
+        let err = c::text(inv,"error")
+        if err.contains("missing required parameter \"action\" (pass inside \"arguments\")") && err.contains("action:\"run\"|\"get\"|\"stop\"") {
+          saw_hint=true
+        }
+      }
+    }
+  }
+  require(saw_hint,"non-enum envelope action rejected with clear hint and enum list")
+  r.log.close()
+  Ok(())
+}
+
+test "review_call_envelope_action_promotes_exact_enum" {
+  if envelope_action_promotion_case() is Err(e) { panic(e) }
+}

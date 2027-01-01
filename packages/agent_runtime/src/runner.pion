@@ -363,6 +363,36 @@ fn keep_raw(inv : json::Json,decoded : Result[json::Json,String],name : String,c
   inv
 }
 
+/// When a model calls an MCP tool via `call` and puts a required enum `action`
+/// value on the `call` envelope instead of inside `arguments` (e.g.
+/// `{"tool":"stillfail.station_task","action":"run","arguments":{"station":"Windows",...}}`),
+/// promote that exact enum match into `arguments.action` unambiguously.
+fn promote_envelope_action(r : Runner,tool : String,action : String,args : json::Json) -> Option[json::Json] {
+  let trimmed = action.trim()
+  if trimmed=="" || args.as_obj().is_none() { return None }
+  match args.get("action") {
+    None => ()
+    Some(v) if v.is_null() => ()
+    _ => return None
+  }
+  let schema = c::field(c::field(r.registry.definitions,tool),"parameters")
+  if schema.as_obj().is_none() { return None }
+  let mut req = false
+  if schema.get_array("required") is Some(items) {
+    for item in items { if item.as_str()==Some("action") { req=true; break } }
+  }
+  if !req { return None }
+  let prop = c::field(c::field(schema,"properties"),"action")
+  let allowed = match prop.get_array("enum") {
+    Some(vals) if vals.length()>0 => vals
+    _ => return None
+  }
+  let mut matched = false
+  for v in allowed { if v.as_str()==Some(trimmed) { matched=true; break } }
+  if !matched { return None }
+  Some(c::put(args,"action",c::str(trimmed)))
+}
+
 fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
   let out : Array[json::Json] = []
   if raw.length()==0 { return out }
@@ -404,12 +434,16 @@ fn invocations(r : Runner,raw : Array[json::Json]) -> Array[json::Json] {
           if parsed.wait_ms is Some(ms) { inv=c::put(inv,"wait",c::num(ms/1000L)) }
           let tool = split_tool_name(r,parsed.tool,parsed.action)
           if tool!=parsed.tool { inv=c::put(inv,"tool",c::str(tool)) }
-          let effective_args = match c::repair_builtin_tool_args(tool,parsed.arguments) {
+          let mut effective_args = match c::repair_builtin_tool_args(tool,parsed.arguments) {
             Repaired(fixed,_) => {
               inv=c::put(inv,"arguments",fixed)
               fixed
             }
             _ => parsed.arguments
+          }
+          if promote_envelope_action(r,tool,parsed.action,effective_args) is Some(promoted) {
+            inv=c::put(inv,"arguments",promoted)
+            effective_args=promoted
           }
           let checked = tools::authorize(r.registry,r.log.state.known_tools,tool,effective_args)
           if checked is Err(e) { inv=c::put(inv,"error",c::str(e)) }

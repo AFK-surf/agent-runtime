@@ -246,7 +246,7 @@ test "native_core_tools_hybrid_projection" {
       for key in c::keys(props) { if c::text(c::field(props,key),"description")!="" { described.push(key) } }
       let expected = match c::text(def,"name") {
         "shell_run" => "wait,pty"
-        "file_read" => "path,start_line,line_count,offset,limit"
+        "file_read" => "path,start_line,line_count,offset,limit,crop"
         _ => ""
       }
       require(described.join(",")==expected && c::encode(params).split("description").length()==described.length()+1,
@@ -262,8 +262,8 @@ test "native_core_tools_hybrid_projection" {
   let props = c::field(c::field(read,"parameters"),"properties")
   require(props.get("start_line").is_some() && props.get("line_count").is_some(),"file_read line range")
   let order = c::keys(props)
-  require(order.length()==5 && order[0]=="path" && order[1]=="start_line" && order[2]=="line_count" && order[3]=="offset" && order[4]=="limit",
-    "file_read lists line fields before byte fields: "+order.join(","))
+  require(order.length()==6 && order[0]=="path" && order[1]=="start_line" && order[2]=="line_count" && order[3]=="offset" && order[4]=="limit" && order[5]=="crop",
+    "file_read lists line fields before byte fields and optional crop: "+order.join(","))
   require(c::text(c::field(props,"path"),"description")=="File path (relative to workspace or absolute)." &&
     c::text(c::field(props,"start_line"),"description")=="1-based first line to read (default 1; use for text files)." &&
     c::text(c::field(props,"line_count"),"description")=="Number of lines to read (up to 2000 lines / 48 KiB).","file_read line field descriptions")

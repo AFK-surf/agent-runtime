@@ -1,3 +1,5 @@
+import "agent_core" as c
+import "json"
 import "png"
 import "jpeg"
 import "webp"
@@ -27,6 +29,51 @@ pub struct NormalizedImage {
   pub original_height : Int
   pub width : Int
   pub height : Int
+}
+
+pub struct CropRect {
+  pub x : Int
+  pub y : Int
+  pub width : Int
+  pub height : Int
+}
+
+pub struct CroppedImage {
+  pub mime : String
+  pub bytes : Bytes
+  pub resized : Bool
+  pub original_width : Int
+  pub original_height : Int
+  pub crop_x : Int
+  pub crop_y : Int
+  pub crop_width : Int
+  pub crop_height : Int
+  pub width : Int
+  pub height : Int
+}
+
+fn crop_int_field(obj : json::Json,key : String,min_val : Int64) -> Result[Int,String] {
+  match obj.get(key) {
+    Some(v) => match v.as_i64() {
+      Some(n) if n>=min_val && n<=2147483647L => Ok(n.to_int())
+      _ => Err("invalid crop."+key+": must be an integer >= "+min_val.to_string())
+    }
+    None => Err("missing required crop."+key)
+  }
+}
+
+pub fn parse_crop(raw : json::Json) -> Result[CropRect,String] {
+  if raw.as_obj().is_none() { return Err("crop must be an object {x,y,width,height}") }
+  for k in c::keys(raw) {
+    if k!="x" && k!="y" && k!="width" && k!="height" {
+      return Err("unknown crop parameter \""+k+"\"")
+    }
+  }
+  let x = crop_int_field(raw,"x",0L)?
+  let y = crop_int_field(raw,"y",0L)?
+  let width = crop_int_field(raw,"width",1L)?
+  let height = crop_int_field(raw,"height",1L)?
+  Ok(CropRect::{x:x,y:y,width:width,height:height})
 }
 
 fn fit_dimensions(w : Int,h : Int,max_dim : Int) -> (Int,Int) {
@@ -189,6 +236,59 @@ fn scale_rgba(rgba : Bytes,w : Int,h : Int,max_dim : Int) -> (Int,Int,Bytes) {
   (dst_w,dst_h,out)
 }
 
+fn compress_rgba_to_jpeg(rgba : Bytes,w : Int,h : Int) -> Result[(Int,Int,Bytes),String] {
+  flatten_alpha_white(rgba)
+  let (w1,h1,buf1) = scale_rgba(rgba,w,h,IMAGE_MAX_DIMENSION)
+  if jpeg::encode_rgba(w1,h1,buf1,quality=85) is Ok(enc85) && enc85.length()<=IMAGE_TARGET_BYTES {
+    return Ok((w1,h1,enc85))
+  }
+  if jpeg::encode_rgba(w1,h1,buf1,quality=70) is Ok(enc70) && enc70.length()<=IMAGE_TARGET_BYTES {
+    return Ok((w1,h1,enc70))
+  }
+  let (w2,h2,buf2) = scale_rgba(buf1,w1,h1,IMAGE_FALLBACK_DIMENSION)
+  match jpeg::encode_rgba(w2,h2,buf2,quality=70) {
+    Ok(enc_small) if enc_small.length()<=IMAGE_TARGET_BYTES => Ok((w2,h2,enc_small))
+    _ => Err("image exceeds 3 MiB even after resizing")
+  }
+}
+
+/// Crop an image in original pixel coordinates (`rect`) and return a 1:1
+/// lossless PNG whenever it fits within `IMAGE_TARGET_BYTES`, falling back to
+/// bounded JPEG compression only if the cropped region itself exceeds 3 MiB.
+pub fn crop_image(mime : String,raw : Bytes,rect : CropRect) -> Result[CroppedImage,String] {
+  let (orig_w,orig_h,decoded) = match decode_rgba(mime,raw) {
+    Ok(v) => v
+    Err(e) => return Err("cannot crop image ("+e+")")
+  }
+  if rect.x>=orig_w || rect.y>=orig_h {
+    return Err("crop origin ("+rect.x.to_string()+","+rect.y.to_string()+") is outside image ("+orig_w.to_string()+"x"+orig_h.to_string()+")")
+  }
+  let max_w = orig_w-rect.x
+  let max_h = orig_h-rect.y
+  let cw = if rect.width<max_w { rect.width } else { max_w }
+  let ch = if rect.height<max_h { rect.height } else { max_h }
+  let sub = Bytes::new(cw*ch*4)
+  let mut row = 0
+  while row<ch {
+    let src_row = ((rect.y+row)*orig_w+rect.x)*4
+    let dst_row = row*cw*4
+    let row_bytes = cw*4
+    let mut i = 0
+    while i<row_bytes {
+      sub[dst_row+i]=decoded[src_row+i]
+      i+=1
+    }
+    row+=1
+  }
+  if png::encode_rgba(cw,ch,sub) is Ok(enc_png) && enc_png.length()<=IMAGE_TARGET_BYTES {
+    return Ok(CroppedImage::{mime:"image/png",bytes:enc_png,resized:false,original_width:orig_w,original_height:orig_h,
+      crop_x:rect.x,crop_y:rect.y,crop_width:cw,crop_height:ch,width:cw,height:ch})
+  }
+  let (out_w,out_h,enc_jpg) = compress_rgba_to_jpeg(sub,cw,ch)?
+  Ok(CroppedImage::{mime:"image/jpeg",bytes:enc_jpg,resized:true,original_width:orig_w,original_height:orig_h,
+    crop_x:rect.x,crop_y:rect.y,crop_width:cw,crop_height:ch,width:out_w,height:out_h})
+}
+
 /// Keep images at or below `IMAGE_TARGET_BYTES` verbatim. Larger images (up to
 /// `IMAGE_MAX_RAW_BYTES`, such as 4K lossless PNGs) are downscaled to at most
 /// `IMAGE_MAX_DIMENSION` on the longest edge and re-encoded as JPEG so they stay
@@ -201,19 +301,6 @@ pub fn normalize_image(mime : String,raw : Bytes) -> Result[NormalizedImage,Stri
     Ok(v) => v
     Err(e) => return Err("image exceeds 3 MiB and could not be compressed ("+e+")")
   }
-  flatten_alpha_white(decoded)
-  let (w1,h1,buf1) = scale_rgba(decoded,orig_w,orig_h,IMAGE_MAX_DIMENSION)
-  if jpeg::encode_rgba(w1,h1,buf1,quality=85) is Ok(enc85) && enc85.length()<=IMAGE_TARGET_BYTES {
-    return Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc85,resized:true,original_width:orig_w,original_height:orig_h,width:w1,height:h1})
-  }
-  if jpeg::encode_rgba(w1,h1,buf1,quality=70) is Ok(enc70) && enc70.length()<=IMAGE_TARGET_BYTES {
-    return Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc70,resized:true,original_width:orig_w,original_height:orig_h,width:w1,height:h1})
-  }
-  let (w2,h2,buf2) = scale_rgba(buf1,w1,h1,IMAGE_FALLBACK_DIMENSION)
-  match jpeg::encode_rgba(w2,h2,buf2,quality=70) {
-    Ok(enc_small) if enc_small.length()<=IMAGE_TARGET_BYTES => {
-      Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc_small,resized:true,original_width:orig_w,original_height:orig_h,width:w2,height:h2})
-    }
-    _ => Err("image exceeds 3 MiB even after resizing")
-  }
+  let (out_w,out_h,enc) = compress_rgba_to_jpeg(decoded,orig_w,orig_h)?
+  Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc,resized:true,original_width:orig_w,original_height:orig_h,width:out_w,height:out_h})
 }

@@ -88,7 +88,7 @@ pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
 pub fn registry(policy : json::Json) -> ToolRegistry {
   let r = ToolRegistry::{policy:policy,definitions:c::obj(),servers:c::obj()}
   for row in [
-    ("file.read","Read numbered lines (default), bytes with offset/limit, an image or agent://history/<event-id>","{path:string,offset?:number,limit?:number,start_line?:number,line_count?:number}"),
+    ("file.read","Read lines (default), bytes (offset/limit), an image (optional crop) or agent://history/<event-id>","{path:string,offset?:number,limit?:number,start_line?:number,line_count?:number,crop?:{x:number,y:number,width:number,height:number}}"),
     ("file.write","Write a file atomically","{path:string,content:string,create_new?:boolean}"),
     ("file.edit","Replace a unique literal or all occurrences; edits[] applies several atomically","{path:string,old?:string,new?:string,all?:boolean,edits?:{old:string,new:string,all?:boolean}[]}"),
     ("file.list","List directory entries","{path?:string,limit?:number}"),

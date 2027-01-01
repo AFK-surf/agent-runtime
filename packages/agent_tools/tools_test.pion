@@ -1152,6 +1152,52 @@ test "tools_image_normalization_shrinks_oversized_png" (w : World) {
   require(decoded.length()<=IMAGE_TARGET_BYTES && image_mime(decoded)=="image/jpeg","encoded jpeg within 3 MiB: "+decoded.length().to_string())
   require(c::count(res,"width")==2048L && c::count(res,"original_width")==2200L && c::count(res,"original_height")==1200L,"dimensions recorded")
   require(c::count(res,"encoded_bytes")==decoded.length().to_int64(),"encoded_bytes recorded")
+  require(c::text(res,"hint").contains("crop:{x,y,width,height}"),"compressed preview points agent at crop")
+
+  // Lossless 1:1 region crop in original pixel coordinates returns exact PNG pixels.
+  let crop_args = c::obj([("path",c::str("huge.png")),("crop",c::obj([("x",c::num(1500L)),("y",c::num(700L)),("width",c::num(128L)),("height",c::num(96L))]))])
+  let crop_res = match file_tool(io,dir,"file.read",crop_args) {
+    Ok(v) => v
+    Err(e) => panic("crop huge png failed: "+e)
+  }
+  let crop_imgs = c::items(crop_res,"images")
+  require(crop_imgs.length()==1 && c::text(crop_imgs[0],"mime")=="image/png","1:1 crop returns lossless png")
+  let crop_bytes = match base64::decode(c::text(crop_imgs[0],"base64")) {
+    Ok(v) => v
+    Err(_) => panic("decode crop base64")
+  }
+  let crop_dec = match png::decode(crop_bytes) {
+    Ok(v) => v
+    Err(e) => panic("decode crop png: "+e.to_string())
+  }
+  require(crop_dec.width==128 && crop_dec.height==96,"crop dimensions exact")
+  require(c::count(crop_res,"width")==128L && c::count(crop_res,"height")==96L && c::count(crop_res,"original_width")==2200L && c::count(crop_res,"original_height")==1200L,"crop metadata exact")
+  require(crop_res.get("hint").is_none(),"lossless crop has no compression hint")
+  // Spot-check exact pixel equality across multiple coordinates in the 1:1 crop.
+  for pt in [(0,0),(17,23),(127,95)] {
+    let (px,py) = pt
+    let src_off = ((700+py)*big_w+(1500+px))*4
+    let dst_off = (py*128+px)*4
+    for ch in 0..4 {
+      require(crop_dec.rgba[dst_off+ch]==big_rgba[src_off+ch],"pixel mismatch at ("+px.to_string()+","+py.to_string()+")")
+    }
+  }
+
+  // Right/bottom overshoot clamps cleanly and records actual cropped size.
+  let edge_args = c::obj([("path",c::str("huge.png")),("crop",c::obj([("x",c::num(2150L)),("y",c::num(1160L)),("width",c::num(200L)),("height",c::num(200L))]))])
+  let edge_res = match file_tool(io,dir,"file.read",edge_args) {
+    Ok(v) => v
+    Err(e) => panic("edge crop failed: "+e)
+  }
+  require(c::count(edge_res,"width")==50L && c::count(edge_res,"height")==40L && c::count(c::field(edge_res,"crop"),"width")==50L,"edge crop clamped cleanly")
+
+  // Validation errors: out-of-bounds origin, invalid dimensions, unknown key, text file, range conflict.
+  require(file_tool(io,dir,"file.read",c::obj([("path",c::str("huge.png")),("crop",c::obj([("x",c::num(2200L)),("y",c::num(0L)),("width",c::num(10L)),("height",c::num(10L))]))])).is_err(),"oob origin rejected")
+  require(file_tool(io,dir,"file.read",c::obj([("path",c::str("huge.png")),("crop",c::obj([("x",c::num(0L)),("y",c::num(0L)),("width",c::num(0L)),("height",c::num(10L))]))])).is_err(),"zero width rejected")
+  require(file_tool(io,dir,"file.read",c::obj([("path",c::str("huge.png")),("crop",c::obj([("x",c::num(0L)),("y",c::num(0L)),("width",c::num(10L)),("height",c::num(10L)),("bad",c::num(1L))]))])).is_err(),"unknown crop key rejected")
+  require(file_tool(io,dir,"file.read",c::obj([("path",c::str("huge.png")),("start_line",c::num(1L)),("crop",c::obj([("x",c::num(0L)),("y",c::num(0L)),("width",c::num(10L)),("height",c::num(10L))]))])).is_err(),"crop + start_line rejected")
+  require(io.write(dir+"/note.txt","hello\n".to_bytes(),true).is_ok(),"write note")
+  require(file_tool(io,dir,"file.read",c::obj([("path",c::str("note.txt")),("crop",c::obj([("x",c::num(0L)),("y",c::num(0L)),("width",c::num(10L)),("height",c::num(10L))]))])).is_err(),"crop on text file rejected")
 
   // MCP image normalization applies the same compression.
   let mcp_raw = c::obj([("content",c::arr([c::obj([("type",c::str("image")),("mimeType",c::str("image/png")),("data",c::str(base64::encode(big_png)))])]))])

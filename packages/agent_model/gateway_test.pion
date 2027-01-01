@@ -967,3 +967,50 @@ test "chat_tool_call_extra_content_stream_and_replay" {
       proto+" ignores chat extra_content")
   }
 }
+
+test "compaction_omits_thinking_while_handoff_preserves_it" {
+  let sys = c::obj([("role",c::str("system")),("content",c::str("rules"))])
+  let user = c::obj([("role",c::str("user")),("content",c::str("summarize"))])
+  let effort_high = c::obj([("mode",c::str("effort")),("value",c::str("high"))])
+  let budget_4096 = c::obj([("mode",c::str("budget")),("value",c::num(4096L))])
+
+  // Anthropic (effort): Conversation and Handoff keep thinking + output_config; Compaction omits both.
+  let ant_effort = c::put(execution("anthropic_messages"),"thinking",effort_high)
+  let ant_e_conv = wire(ant_effort,[sys,user],"Conversation",false)
+  let ant_e_hand = wire(ant_effort,[sys,user],"Handoff",false)
+  let ant_e_comp = wire(ant_effort,[sys,user],"Compaction",false)
+  require(c::text(c::field(ant_e_conv,"thinking"),"type")=="adaptive" && c::text(c::field(ant_e_conv,"output_config"),"effort")=="high","anthropic effort conversation")
+  require(c::text(c::field(ant_e_hand,"thinking"),"type")=="adaptive" && c::text(c::field(ant_e_hand,"output_config"),"effort")=="high","anthropic effort handoff")
+  require(ant_e_comp.get("thinking").is_none() && ant_e_comp.get("output_config").is_none(),"anthropic effort compaction omits thinking")
+
+  // Anthropic (budget): Conversation and Handoff keep enabled budget; Compaction omits thinking.
+  let ant_budget = c::put(execution("anthropic_messages"),"thinking",budget_4096)
+  let ant_b_conv = wire(ant_budget,[sys,user],"Conversation",false)
+  let ant_b_hand = wire(ant_budget,[sys,user],"Handoff",false)
+  let ant_b_comp = wire(ant_budget,[sys,user],"Compaction",false)
+  require(c::text(c::field(ant_b_conv,"thinking"),"type")=="enabled" && c::count(c::field(ant_b_conv,"thinking"),"budget_tokens")==4096L,"anthropic budget conversation")
+  require(c::text(c::field(ant_b_hand,"thinking"),"type")=="enabled" && c::count(c::field(ant_b_hand,"thinking"),"budget_tokens")==4096L,"anthropic budget handoff")
+  require(ant_b_comp.get("thinking").is_none() && ant_b_comp.get("output_config").is_none(),"anthropic budget compaction omits thinking")
+
+  // OpenAI Chat Completions: Conversation and Handoff keep reasoning_effort; Compaction omits it.
+  let chat_e = c::put(execution("openai_chat_completions"),"thinking",effort_high)
+  require(c::text(wire(chat_e,[sys,user],"Conversation",false),"reasoning_effort")=="high","chat conversation reasoning_effort")
+  require(c::text(wire(chat_e,[sys,user],"Handoff",false),"reasoning_effort")=="high","chat handoff reasoning_effort")
+  require(wire(chat_e,[sys,user],"Compaction",false).get("reasoning_effort").is_none(),"chat compaction omits reasoning_effort")
+
+  // OpenAI Responses: Conversation and Handoff keep reasoning + include; Compaction omits both.
+  let resp_e = c::put(execution("openai_responses"),"thinking",effort_high)
+  let resp_conv = wire(resp_e,[sys,user],"Conversation",false)
+  let resp_hand = wire(resp_e,[sys,user],"Handoff",false)
+  let resp_comp = wire(resp_e,[sys,user],"Compaction",false)
+  require(c::text(c::field(resp_conv,"reasoning"),"effort")=="high" && resp_conv.get("include").is_some(),"responses conversation reasoning")
+  require(c::text(c::field(resp_hand,"reasoning"),"effort")=="high" && resp_hand.get("include").is_some(),"responses handoff reasoning")
+  require(resp_comp.get("reasoning").is_none() && resp_comp.get("include").is_none(),"responses compaction omits reasoning")
+
+  // OpenAI Codex Responses: Compaction omits reasoning + include while preserving service_tier.
+  let codex_e = c::put(c::put(execution("openai_codex_responses"),"thinking",effort_high),"service_tier",c::str("priority"))
+  let codex_hand = wire(codex_e,[sys,user],"Handoff",false)
+  let codex_comp = wire(codex_e,[sys,user],"Compaction",false)
+  require(c::text(c::field(codex_hand,"reasoning"),"effort")=="high" && c::text(codex_hand,"service_tier")=="priority","codex handoff preserves reasoning and tier")
+  require(codex_comp.get("reasoning").is_none() && codex_comp.get("include").is_none() && c::text(codex_comp,"service_tier")=="priority","codex compaction omits reasoning and keeps tier")
+}

@@ -492,12 +492,13 @@ fn message(role : String,body : json::Json) -> json::Json { c::obj([("role",c::s
 
 pub fn wire(execution : json::Json,entries : Array[json::Json],purpose : String,disabled : Bool) -> json::Json {
   let tools = !disabled && purpose!="Compaction"
-  let base = c::obj([("model",c::field(execution,"model")),("stream",c::flag(true))])
-  let max_out = c::field(c::field(execution,"limits"),"max_output_tokens")
-  match c::text(execution,"protocol") {
-    "anthropic_messages" => anthropic(c::put(base,"max_tokens",max_out),execution,entries,tools)
-    "openai_chat_completions" => chat(base,execution,entries,tools)
-    "openai_codex_responses" => codex(base,execution,entries,tools)
-    _ => responses(c::put(base,"max_output_tokens",max_out),execution,entries,tools)
+  let effective = if purpose=="Compaction" { c::put(execution,"thinking",c::obj([("mode",c::str("off"))])) } else { execution }
+  let base = c::obj([("model",c::field(effective,"model")),("stream",c::flag(true))])
+  let max_out = c::field(c::field(effective,"limits"),"max_output_tokens")
+  match c::text(effective,"protocol") {
+    "anthropic_messages" => anthropic(c::put(base,"max_tokens",max_out),effective,entries,tools)
+    "openai_chat_completions" => chat(base,effective,entries,tools)
+    "openai_codex_responses" => codex(base,effective,entries,tools)
+    _ => responses(c::put(base,"max_output_tokens",max_out),effective,entries,tools)
   }
 }

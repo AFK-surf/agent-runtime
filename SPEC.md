@@ -314,7 +314,7 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
 以下约束适用于 `[CONTEXT-01]`、`[CONTEXT-02]`、`[COMPACTION-01]`、`[HANDOFF-01..03]`：
 1. **Token Anchor**：每个 generation 首轮直发不估算；用首轮真实响应的 `input_tokens` 落盘为 `token_anchor`，此后仅估算锚点后的新增消息（文本按字节启发式估算，图片固定按 **8,192 token/图**估算，绝不把 base64 字符串当文本）。换模型或切换 generation 使旧锚点失效。
 2. **Compaction（默认策略）**：
-   - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不外发流式 delta、usage 单独记账但不更新主锚点）；
+   - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不发送思考/推理参数（`thinking` 视作 `off`，`Handoff` 仍沿用主对话设置以保缓存前缀）、不外发流式 delta、usage 单独记账但不更新主锚点）；
    - 保留最近 `keep_recent_tokens`（默认 `20,000`，上限为当前输入预算一半）原文，严格在完整 call/result 组之间切分，支持超长单个 turn；
    - `kept_range = [start,end)` 的右端取最后一个调用与结果全部闭合的边界。按预算从右向左寻找目标，再向右对齐闭合边界，若存在完整记录则至少移出最早一组。摘要请求发出时固定保留区间，调参不改变在途摘要的切分位置。新代只复制保留区间。未闭合尾部调用用 `runtime_generated` 摘要列出，由 `carried_tools` 结转，结果通过 `late-<id>` 的 `runtime.notice` 交付。
    - 移出的旧前缀与排除的尾部按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。

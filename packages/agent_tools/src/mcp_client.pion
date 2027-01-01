@@ -187,8 +187,10 @@ fn mcp_content(result : json::Json) -> Result[json::Json,String] {
     }
     let mime = image_mime(b)
     if b.length()>remaining || mime=="" || mime!=c::text(part,"mimeType") { return Err("invalid MCP image") }
-    remaining-=b.length()
-    images.push(c::obj([("mime",c::str(mime)),("base64",c::str(encoded))]))
+    let norm = normalize_image(mime,b)?
+    remaining-=norm.bytes.length()
+    let norm_b64 = if norm.resized { base64::encode(norm.bytes) } else { encoded }
+    images.push(c::obj([("mime",c::str(norm.mime)),("base64",c::str(norm_b64))]))
   }
   let safe = c::remove_keys(result,["images"])
   if images.length()==0 { return Ok(safe) }

@@ -220,3 +220,44 @@ test "contracts_compaction_reserve_and_step_output" {
   require(step_max_output_tokens(effective_window(capped),65536L,150000L)==45904L,"capped wire")
   require(step_max_output_tokens(66000L,65536L,0L)==65536L,"unknown input")
 }
+
+fn repeat_char(ch : String,n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..n { sb.write_string(ch) }
+  sb.to_string()
+}
+
+fn image_tool_entry(id : String,b64 : String) -> json::Json {
+  let img = obj([("mime",str("image/png")),("base64",str(b64))])
+  obj([("role",str("tool")),("invocation_id",str(id)),("tool",str("file.read")),("outcome",str("Succeeded")),
+    ("data",obj([("size",num(123L))])),("images",arr([img]))])
+}
+
+test "contracts_project_wire_image_budget" {
+  // Small images under budget stay untouched.
+  let small = repeat_char("A",100)
+  let s_ok = SessionState::{..active(),entries:[image_tool_entry("i1",small),image_tool_entry("i2",small)]}
+  let p_ok = project(s_ok,true)
+  require(items(p_ok[0],"images").length()==1 && items(p_ok[1],"images").length()==1,"small images kept")
+  require(field(p_ok[0],"data").get("notice").is_none(),"no omission notice under budget")
+
+  // A single legacy oversized image (> 5 MiB base64) is omitted while a newer
+  // valid image stays intact.
+  let huge = repeat_char("B",5242881)
+  let s_huge = SessionState::{..active(),entries:[image_tool_entry("old",huge),image_tool_entry("new",small)]}
+  let p_huge = project(s_huge,true)
+  require(items(p_huge[0],"images").length()==0,"oversized image omitted")
+  require(text(field(p_huge[0],"data"),"notice").contains("request payload limit"),"oversized omission notice")
+  require(items(p_huge[1],"images").length()==1,"newer small image preserved")
+
+  // Multiple 4.5 MiB base64 images exceeding 16 MiB total retain the newest 3
+  // (13.5 MiB) and omit the oldest so the request stays bounded.
+  let chunk = repeat_char("C",4718592)
+  let s_many = SessionState::{..active(),entries:[
+    image_tool_entry("t1",chunk),image_tool_entry("t2",chunk),
+    image_tool_entry("t3",chunk),image_tool_entry("t4",chunk)
+  ]}
+  let p_many = project(s_many,true)
+  require(items(p_many[0],"images").length()==0 && text(field(p_many[0],"data"),"notice").contains("request payload limit"),"oldest evicted")
+  require(items(p_many[1],"images").length()==1 && items(p_many[2],"images").length()==1 && items(p_many[3],"images").length()==1,"newest 3 kept")
+}

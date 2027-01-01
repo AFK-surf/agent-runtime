@@ -65,11 +65,25 @@ rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http1"
 
 [[package]]
+name = "image_resize"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+subdir = "packages/image_resize"
+
+[[package]]
 name = "input"
 git = "https://github.com/AFK-surf/pion-tui.git"
 ref = "rev:2c63cd3a9819a2d1fef2129e918462c5eedb2003"
 rev = "2c63cd3a9819a2d1fef2129e918462c5eedb2003"
 subdir = "packages/input"
+
+[[package]]
+name = "jpeg"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+subdir = "packages/jpeg"
 
 [[package]]
 name = "json"
@@ -98,6 +112,13 @@ git = "https://github.com/AFK-surf/pion-auth.git"
 ref = "rev:07286ae772504b3b2668de5536d0d0d9fded069b"
 rev = "07286ae772504b3b2668de5536d0d0d9fded069b"
 subdir = "packages/pion_auth"
+
+[[package]]
+name = "png"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+subdir = "packages/png"
 
 [[package]]
 name = "qrcode"
@@ -196,6 +217,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:c0d083591233b644110a32d47e8d51d6008a9580"
 rev = "c0d083591233b644110a32d47e8d51d6008a9580"
 subdir = "packages/vt100"
+
+[[package]]
+name = "webp"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233"
+subdir = "packages/webp"
 
 [[package]]
 name = "webpki_roots"

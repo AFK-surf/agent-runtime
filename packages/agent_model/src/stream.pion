@@ -346,7 +346,10 @@ pub fn run_request(w : World,fs : FileSystem,execution : json::Json,body : json:
   let transport = Cancellation::{..stop,read_timeout_ms:timeout.to_int(),stream_idle_timeout_ms:idle.to_int()}
   let reply = match stream_request(w,endpoint(execution),"",headers,c::encode(body),transport,fn(raw : String) -> StreamStep { model_step(s,raw) }) {
     Ok(r) => r
-    Err(_) => return Err(failure(0,"network","","provider connection failed",s.usage))
+    Err(e) => {
+      let detail = safe_detail(if e=="" { "provider connection failed" } else { "provider connection failed: "+e },headers,execution)
+      return Err(c::redact_json(failure(0,"network","",detail,s.usage),secrets))
+    }
   }
   flush_delta(filter,true)
   if reply.status>=300 || !s.error.is_null() {

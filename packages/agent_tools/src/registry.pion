@@ -98,7 +98,7 @@ pub fn registry(policy : json::Json) -> ToolRegistry {
     ("shell.input","Type into a running pty shell.run and return its new output","{invocation_id:string,data?:string,eof?:boolean,settle_ms?:number}"),
     ("tool.help","Look up the current tool contract","{tool:string}"),
     ("tool.cancel","Stop an invocation and wait for its terminal result","{invocation_id:string}"),
-    ("wait","Wait for input, another result or the deadline","{seconds:number}"),
+    ("wait","Wait once for any background tool result, new input or the deadline (call at most once per step)","{seconds:number}"),
     ("history.list","Page through session events","{before?:string,after?:string,limit?:number}"),
     ("end","Confirm completion of this turn","{acknowledge_outstanding?:boolean}")
   ] {

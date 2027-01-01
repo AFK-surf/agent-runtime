@@ -77,3 +77,56 @@ test "transport_silent_tcp_tls_cancel" (w : World) {
     let _ = fs::remove_all(w,tmp)
   }
 }
+
+test "transport_chunked_tls_write_and_idle_timeout" (w : World) {
+  // Multi-chunk body (> 64 KiB TLS_WRITE_CHUNK) over TLS completes intact.
+  if !fs::is_windows() {
+    let tmp = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tls-chunk-*").unwrap_or("")
+    require(tmp!="","temp dir")
+    let opts = proc::SpawnOptions::{..proc::spawn_options(),cwd:tmp,stderr:proc::Stdio::Null}
+    let generated = proc::exec_inherit(w,["openssl","req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-days","1","-keyout","key.pem","-out","cert.pem"],opts)
+    require(generated is Ok(status) && status.success(),"generate cert")
+    let payload_len = 196608
+    let payload = Bytes::new(payload_len)
+    for i in 0..payload_len { payload[i]=(65+(i%26)).to_byte() }
+    let port : Channel[Int] = Channel::new(1)
+    let got_len : Channel[Int] = Channel::new(1)
+    let stop = cancellation()
+    scope(w,fn(s : Scope) -> Unit {
+      spawn(s,fn() -> Unit {
+        match tls::tls_listen(w,"127.0.0.1",0,tmp+"/cert.pem",tmp+"/key.pem") {
+          Err(e) => { port.send(0); panic(e) }
+          Ok(l) => {
+            port.send(l.port)
+            let mut total = 0
+            if tls::tls_accept(w,l) is Ok(conn) {
+              while total<payload_len {
+                match tls::tls_read_result(w,conn,16384,3000) {
+                  Data(b) => total+=b.length()
+                  _ => break
+                }
+              }
+              tls::tls_close(w,conn)
+            }
+            tls::tls_listener_close(w,l)
+            got_len.send(total)
+          }
+        }
+      })
+      let address = "https://127.0.0.1:"+port.recv().unwrap_or(0).to_string()
+      match url::Url::parse(address) {
+        Err(e) => panic("parse url: "+e.to_string())
+        Ok(u) => match connect(w,u,"",stop,false) {
+          Err(e) => panic("connect: "+e)
+          Ok(conn) => {
+            let res = send_bytes(w,conn,payload,stop)
+            release(w,conn,stop,false)
+            require(res.is_ok(),"chunked tls write succeeded")
+          }
+        }
+      }
+    })
+    require(got_len.recv().unwrap_or(0)==payload_len,"peer received full chunked payload")
+    let _ = fs::remove_all(w,tmp)
+  }
+}

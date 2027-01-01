@@ -145,8 +145,15 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
     if offset!=0L || size>20971520L { return Err("images require offset 0 and at most 20 MiB") }
     let bytes = io.read(path,0L,20971521)?
     if bytes.length()>20971520 { return Err("image too large") }
-    let image = c::obj([("mime",c::str(mime)),("base64",c::str(base64::encode(bytes)))])
-    return Ok(c::obj([("images",c::arr([image])),("size",c::num(size))]))
+    let norm = normalize_image(mime,bytes)?
+    let image = c::obj([("mime",c::str(norm.mime)),("base64",c::str(base64::encode(norm.bytes)))])
+    let mut out = c::obj([("images",c::arr([image])),("size",c::num(size))])
+    if norm.resized {
+      out=c::put(c::put(c::put(c::put(c::put(out,"encoded_bytes",c::num(norm.bytes.length().to_int64())),
+        "width",c::num(norm.width.to_int64())),"height",c::num(norm.height.to_int64())),
+      "original_width",c::num(norm.original_width.to_int64())),"original_height",c::num(norm.original_height.to_int64()))
+    }
+    return Ok(out)
   }
   if by_line { return read_lines(io,path,size,args) }
   if implicit {

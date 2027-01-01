@@ -16,6 +16,10 @@ let TLS_ALERT_GRACE_MS : Int64 = 200L
 /// Decrypted bytes may wait for the reader up to one response head plus one body.
 let TLS_PENDING_LIMIT : Int = 33554432+131072
 
+/// Plaintext chunk size for streaming TLS writes so large request bodies do not
+/// allocate a single monolithic ciphertext buffer or delay cancellation.
+let TLS_WRITE_CHUNK : Int = 65536
+
 let PEM_BEGIN_CERT : String = "-----BEGIN CERTIFICATE-----"
 let PEM_END_CERT : String = "-----END CERTIFICATE-----"
 
@@ -219,6 +223,36 @@ fn plain_write_all(w : World,p : Plain,data : Bytes,stop : Cancellation,deadline
   Ok(())
 }
 
+/// Write all of `data` using `idle_timeout_ms` as a per-stall idle bound: every
+/// forward write resets the deadline, so large bodies over slower uplinks succeed
+/// while a stalled peer still fails promptly.
+fn plain_write_idle(w : World,p : Plain,data : Bytes,stop : Cancellation,idle_timeout_ms : Int) -> Result[Unit,String] {
+  let mut offset = 0
+  let mut deadline = clock_monotonic_us()/1000L+idle_timeout_ms.to_int64()
+  while offset<data.length() {
+    if stop.cancelled() { return Err("cancelled") }
+    if remaining_ms(deadline)<=0 { return Err("write timeout") }
+    match net::tcp_write_bytes_nb_result(w,p.fd,data,offset) {
+      Bytes(n) => {
+        offset+=n
+        if n>0 { deadline=clock_monotonic_us()/1000L+idle_timeout_ms.to_int64() }
+      }
+      WouldBlock => {
+        if stop.cancelled() { return Err("cancelled") }
+        let left = remaining_ms(deadline)
+        if left<=0 { return Err("write timeout") }
+        let _ = net::poller_mod(w,p.poller,p.fd,net::EV_WRITE)
+        let n = net::poller_wait(w,p.poller,left)
+        let _ = net::poller_mod(w,p.poller,p.fd,net::EV_READ)
+        if stop.cancelled() { return Err("cancelled") }
+        if n<=0 { return Err("write timeout") }
+      }
+      _ => return Err("socket write failed")
+    }
+  }
+  Ok(())
+}
+
 /// Write the records of a fatal failure (or `close_notify`) without waiting long for them.
 fn send_alert_best_effort(w : World,p : Plain,records : Bytes,stop : Cancellation) -> Unit {
   if records.length()>0 { let _ = plain_write_all(w,p,records,stop,clock_monotonic_us()/1000L+TLS_ALERT_GRACE_MS) }
@@ -310,11 +344,18 @@ fn tls_read(w : World,p : Plain,sess : TlsSession,read_timeout_ms : Int,stop : C
 
 fn tls_write(w : World,p : Plain,sess : TlsSession,data : Bytes,timeout_ms : Int,stop : Cancellation) -> Result[Unit,String] {
   if stop.cancelled() { return Err("cancelled") }
-  let deadline = clock_monotonic_us()/1000L+timeout_ms.to_int64()
-  match sess.client.write(data) {
-    Ok(records) => plain_write_all(w,p,records,stop,deadline)
-    Err(f) => Err(tls_failure(w,p,f,"TLS write failed",stop))
+  let mut offset = 0
+  while offset<data.length() {
+    if stop.cancelled() { return Err("cancelled") }
+    let end = if data.length()-offset>TLS_WRITE_CHUNK { offset+TLS_WRITE_CHUNK } else { data.length() }
+    let chunk = if offset==0 && end==data.length() { data } else { data.slice(offset,end) }
+    match sess.client.write(chunk) {
+      Ok(records) => plain_write_idle(w,p,records,stop,timeout_ms)?
+      Err(f) => return Err(tls_failure(w,p,f,"TLS write failed",stop))
+    }
+    offset=end
   }
+  Ok(())
 }
 
 /// Send `close_notify` (best effort, at most `TLS_ALERT_GRACE_MS`). The caller releases

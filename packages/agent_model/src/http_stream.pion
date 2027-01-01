@@ -17,6 +17,7 @@ let STREAM_IDLE_TIMEOUT_MS : Int = 90000
 /// A cancellation that precedes registration is sticky.
 pub struct Cancellation {
   read_timeout_ms : Int
+  write_timeout_ms : Int
   stream_idle_timeout_ms : Int
   pub stopped : AtomicInt
   plain : Mutex[Option[net::WakeHandle]]
@@ -24,7 +25,7 @@ pub struct Cancellation {
 
 pub fn cancellation() -> Cancellation {
   let none_tcp : Option[net::WakeHandle] = None
-  Cancellation::{read_timeout_ms:300000,stream_idle_timeout_ms:STREAM_IDLE_TIMEOUT_MS,stopped:AtomicInt::new(0),plain:Mutex::new(none_tcp)}
+  Cancellation::{read_timeout_ms:300000,write_timeout_ms:WRITE_TIMEOUT_MS,stream_idle_timeout_ms:STREAM_IDLE_TIMEOUT_MS,stopped:AtomicInt::new(0),plain:Mutex::new(none_tcp)}
 }
 
 pub fn Cancellation::cancel(self : Cancellation,w : World) -> Unit {
@@ -100,9 +101,10 @@ let WRITE_TIMEOUT_MS : Int = 15000
 
 fn send_bytes(w : World,conn : Connection,data : Bytes,stop : Cancellation) -> Result[Unit,String] {
   if stop.cancelled() { return Err("cancelled") }
+  let timeout = if stop.write_timeout_ms>0 { stop.write_timeout_ms } else { WRITE_TIMEOUT_MS }
   match conn {
-    Tls(t) => tls_write(w,t.p,t.sess,data,WRITE_TIMEOUT_MS,stop)
-    Tcp(p) => plain_write_all(w,p,data,stop,clock_monotonic_us()/1000L+WRITE_TIMEOUT_MS.to_int64())
+    Tls(t) => tls_write(w,t.p,t.sess,data,timeout,stop)
+    Tcp(p) => plain_write_idle(w,p,data,stop,timeout)
   }
 }
 

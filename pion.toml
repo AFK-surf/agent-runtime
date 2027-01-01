@@ -30,6 +30,9 @@ widgets = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "2c63cd3a981
 tuitest = { git = "https://github.com/AFK-surf/pion-tui.git", rev = "2c63cd3a9819a2d1fef2129e918462c5eedb2003", subdir = "packages/tuitest" }
 tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b", subdir = "packages/tls13" }
 webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/webpki_roots" }
+png = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/png" }
+jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/jpeg" }
+webp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/webp" }
 pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "07286ae772504b3b2668de5536d0d0d9fded069b", subdir = "packages/pion_auth" }
 
 [native]

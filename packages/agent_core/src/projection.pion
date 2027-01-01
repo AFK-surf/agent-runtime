@@ -104,14 +104,76 @@ fn strip_reasoning_context(entry : json::Json) -> json::Json {
   put(entry,"provider_context",arr(kept))
 }
 
+/// Maximum base64 byte length of a single image projected onto a provider wire
+/// request (5 MiB, matching Anthropic's 5 MB per-image ceiling).
+pub let MAX_WIRE_IMAGE_BASE64_BYTES : Int64 = 5242880L
+
+/// Maximum total base64 byte length across all images projected into one
+/// provider wire request (16 MiB), keeping legacy transcripts and multi-image
+/// sessions within provider payload limits.
+pub let MAX_WIRE_TOTAL_IMAGE_BASE64_BYTES : Int64 = 16777216L
+
 pub fn project(s : SessionState,images : Bool) -> Array[json::Json] {
-  let out : Array[json::Json] = []
+  let prepared : Array[json::Json] = []
   for i,entry in s.entries {
-    let cur = if i.to_int64()<s.stripped_reasoning_before { strip_reasoning_context(entry) } else { entry }
-    if !images && items(cur,"images").length()>0 {
-      let body = obj([("result",field(cur,"data")),("notice",str("Image omitted. This model accepts text only."))])
-      out.push(put(remove_keys(cur,["images"]),"data",body))
-    } else { out.push(cur) }
+    prepared.push(if i.to_int64()<s.stripped_reasoning_before { strip_reasoning_context(entry) } else { entry })
+  }
+  if !images {
+    let out : Array[json::Json] = []
+    for cur in prepared {
+      if items(cur,"images").length()>0 {
+        let body = obj([("result",field(cur,"data")),("notice",str("Image omitted. This model accepts text only."))])
+        out.push(put(remove_keys(cur,["images"]),"data",body))
+      } else { out.push(cur) }
+    }
+    return out
+  }
+  // Retain the newest images that fit within per-image and per-request wire
+  // budgets. When every image fits, entries stay byte-for-byte unchanged so
+  // prompt-cache prefixes are unaffected.
+  let kept_per_entry : Array[Array[json::Json]] = []
+  let omitted_per_entry : Array[Bool] = []
+  for _ in 0..prepared.length() {
+    kept_per_entry.push([])
+    omitted_per_entry.push(false)
+  }
+  let mut total_b64 = 0L
+  let mut any_omitted = false
+  let mut idx = prepared.length()
+  while idx>0 {
+    idx-=1
+    let imgs = items(prepared[idx],"images")
+    if imgs.length()==0 { continue }
+    let kept_rev : Array[json::Json] = []
+    let mut j = imgs.length()
+    while j>0 {
+      j-=1
+      let img = imgs[j]
+      let b64_len = text(img,"base64").length().to_int64()
+      if b64_len<=MAX_WIRE_IMAGE_BASE64_BYTES && total_b64+b64_len<=MAX_WIRE_TOTAL_IMAGE_BASE64_BYTES {
+        total_b64+=b64_len
+        kept_rev.push(img)
+      } else {
+        omitted_per_entry[idx]=true
+        any_omitted=true
+      }
+    }
+    let kept : Array[json::Json] = []
+    let mut k = kept_rev.length()
+    while k>0 {
+      k-=1
+      kept.push(kept_rev[k])
+    }
+    kept_per_entry[idx]=kept
+  }
+  if !any_omitted { return prepared }
+  let out : Array[json::Json] = []
+  for i,cur in prepared {
+    if !omitted_per_entry[i] { out.push(cur); continue }
+    let body = obj([("result",field(cur,"data")),("notice",str("Image omitted to stay within request payload limit. Re-read the file if needed."))])
+    let kept = kept_per_entry[i]
+    let next = if kept.length()>0 { put(cur,"images",arr(kept)) } else { remove_keys(cur,["images"]) }
+    out.push(put(next,"data",body))
   }
   out
 }

@@ -17,3 +17,6 @@ crypto = { workspace = true }
 websocket = { workspace = true }
 url = { workspace = true }
 rand = { std = true }
+png = { workspace = true }
+jpeg = { workspace = true }
+webp = { workspace = true }

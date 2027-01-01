@@ -87,7 +87,7 @@ test "sse_timeout_retryable_after_live_delta" (w : World) {
     })
     require(seen.to_string()=="partial","delta was delivered live")
     require(result is Err(e) && c::enabled(e,"retryable") && c::text(e,"failure_reason")=="network" &&
-      c::text(e,"message")=="provider connection failed","retry the whole request after timeout")
+      c::text(e,"message")=="provider connection failed: read timeout","retry the whole request after timeout")
   })
 }
 

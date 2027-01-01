@@ -1,0 +1,219 @@
+import "png"
+import "jpeg"
+import "webp"
+
+/// Maximum raw image input accepted from disk or MCP (20 MiB).
+pub let IMAGE_MAX_RAW_BYTES : Int = 20971520
+
+/// Target raw byte ceiling for encoded images stored in `ToolResult.images`
+/// (3 MiB raw -> 4.0 MiB base64, comfortably within Anthropic's 5 MB base64 cap
+/// and fast to upload across providers).
+pub let IMAGE_TARGET_BYTES : Int = 3145728
+
+/// Maximum pixel dimension (longest edge) when normalizing an oversized image.
+pub let IMAGE_MAX_DIMENSION : Int = 2048
+
+/// Fallback pixel dimension when a 2048px JPEG still exceeds `IMAGE_TARGET_BYTES`.
+let IMAGE_FALLBACK_DIMENSION : Int = 1536
+
+/// Upper pixel bound during decode/resize (32M pixels, enough for 4K/6K renders).
+let IMAGE_DECODE_MAX_PIXELS : Int = 33554432
+
+pub struct NormalizedImage {
+  pub mime : String
+  pub bytes : Bytes
+  pub resized : Bool
+  pub original_width : Int
+  pub original_height : Int
+  pub width : Int
+  pub height : Int
+}
+
+fn fit_dimensions(w : Int,h : Int,max_dim : Int) -> (Int,Int) {
+  if w<=max_dim && h<=max_dim { return (w,h) }
+  if w>=h {
+    let dst_h = ((h.to_int64()*max_dim.to_int64()+w.to_int64()/2L)/w.to_int64()).to_int()
+    (max_dim,if dst_h<1 { 1 } else { dst_h })
+  } else {
+    let dst_w = ((w.to_int64()*max_dim.to_int64()+h.to_int64()/2L)/h.to_int64()).to_int()
+    (if dst_w<1 { 1 } else { dst_w },max_dim)
+  }
+}
+
+fn jpeg_to_rgba(img : jpeg::Image) -> Result[Bytes,String] {
+  let pixels = img.width.to_int64()*img.height.to_int64()
+  if pixels<=0L || pixels>IMAGE_DECODE_MAX_PIXELS.to_int64() { return Err("image dimensions exceed decode limit") }
+  let count = pixels.to_int()
+  let out = Bytes::new(count*4)
+  if img.components==3 && img.data.length()>=count*3 {
+    let mut i = 0
+    while i<count {
+      let si = i*3
+      let di = i*4
+      out[di]=img.data[si]
+      out[di+1]=img.data[si+1]
+      out[di+2]=img.data[si+2]
+      out[di+3]=(255).to_byte()
+      i+=1
+    }
+    return Ok(out)
+  }
+  if img.components==1 && img.data.length()>=count {
+    let mut i = 0
+    while i<count {
+      let v = img.data[i]
+      let di = i*4
+      out[di]=v
+      out[di+1]=v
+      out[di+2]=v
+      out[di+3]=(255).to_byte()
+      i+=1
+    }
+    return Ok(out)
+  }
+  if img.components==4 && img.data.length()>=count*4 {
+    let mut i = 0
+    while i<count {
+      let si = i*4
+      let c = img.data[si].to_int()
+      let m = img.data[si+1].to_int()
+      let y = img.data[si+2].to_int()
+      let k = img.data[si+3].to_int()
+      out[si]=((c*k+127)/255).to_byte()
+      out[si+1]=((m*k+127)/255).to_byte()
+      out[si+2]=((y*k+127)/255).to_byte()
+      out[si+3]=(255).to_byte()
+      i+=1
+    }
+    return Ok(out)
+  }
+  Err("unsupported JPEG channel count")
+}
+
+fn decode_rgba(mime : String,raw : Bytes) -> Result[(Int,Int,Bytes),String] {
+  if mime=="image/png" {
+    let limits = png::DecodeLimits::{..png::DecodeLimits::default(),max_pixels:IMAGE_DECODE_MAX_PIXELS,max_decompressed_bytes:134217728}
+    let decoded = match png::decode_with_limits(raw,limits) {
+      Ok(v) => v
+      Err(e) => return Err("PNG decode failed: "+e.to_string())
+    }
+    return Ok((decoded.width,decoded.height,decoded.rgba))
+  }
+  if mime=="image/jpeg" {
+    let limits = jpeg::Limits::{max_pixels:IMAGE_DECODE_MAX_PIXELS}
+    let decoded = match jpeg::decode(raw,jpeg::Params::default(),limits) {
+      Ok(v) => v
+      Err(_) => return Err("JPEG decode failed")
+    }
+    let rgba = jpeg_to_rgba(decoded)?
+    return Ok((decoded.width,decoded.height,rgba))
+  }
+  if mime=="image/webp" {
+    let limits = webp::DecodeLimits::new(16384,16384,IMAGE_DECODE_MAX_PIXELS,IMAGE_DECODE_MAX_PIXELS*4,4)
+    let decoded = match webp::decode_with_limits(raw,limits) {
+      Ok(v) => v
+      Err(e) => return Err("WebP decode failed: "+e.to_string())
+    }
+    return Ok((decoded.width,decoded.height,decoded.rgba))
+  }
+  Err("unsupported image format for compression: "+mime)
+}
+
+/// Flatten straight-alpha RGBA onto white in place before JPEG encoding so
+/// transparent UI assets stay legible instead of turning black.
+fn flatten_alpha_white(rgba : Bytes) -> Unit {
+  let mut i = 0
+  while i+3<rgba.length() {
+    let a = rgba[i+3].to_int()
+    if a<255 {
+      let inv = 255-a
+      rgba[i]=((rgba[i].to_int()*a+255*inv+127)/255).to_byte()
+      rgba[i+1]=((rgba[i+1].to_int()*a+255*inv+127)/255).to_byte()
+      rgba[i+2]=((rgba[i+2].to_int()*a+255*inv+127)/255).to_byte()
+      rgba[i+3]=(255).to_byte()
+    }
+    i+=4
+  }
+}
+
+/// Pure-integer area-box downscaler for opaque RGBA8 buffers (`dst <= src`).
+/// Avoids floating-point math / libm while producing clean anti-aliased shrinks.
+fn scale_rgba(rgba : Bytes,w : Int,h : Int,max_dim : Int) -> (Int,Int,Bytes) {
+  let (dst_w,dst_h) = fit_dimensions(w,h,max_dim)
+  if dst_w==w && dst_h==h { return (w,h,rgba) }
+  let out = Bytes::new(dst_w*dst_h*4)
+  let sw = w.to_int64()
+  let sh = h.to_int64()
+  let dw = dst_w.to_int64()
+  let dh = dst_h.to_int64()
+  let mut dy = 0
+  while dy<dst_h {
+    let y0 = (dy.to_int64()*sh/dh).to_int()
+    let mut y1 = ((dy.to_int64()+1L)*sh/dh).to_int()
+    if y1<=y0 { y1=y0+1 }
+    if y1>h { y1=h }
+    let mut dx = 0
+    while dx<dst_w {
+      let x0 = (dx.to_int64()*sw/dw).to_int()
+      let mut x1 = ((dx.to_int64()+1L)*sw/dw).to_int()
+      if x1<=x0 { x1=x0+1 }
+      if x1>w { x1=w }
+      let mut r_sum = 0L
+      let mut g_sum = 0L
+      let mut b_sum = 0L
+      let mut count = 0L
+      let mut sy = y0
+      while sy<y1 {
+        let row_off = sy*w*4
+        let mut sx = x0
+        while sx<x1 {
+          let p = row_off+sx*4
+          r_sum+=rgba[p].to_int().to_int64()
+          g_sum+=rgba[p+1].to_int().to_int64()
+          b_sum+=rgba[p+2].to_int().to_int64()
+          count+=1L
+          sx+=1
+        }
+        sy+=1
+      }
+      let di = (dy*dst_w+dx)*4
+      let half = count/2L
+      out[di]=((r_sum+half)/count).to_int().to_byte()
+      out[di+1]=((g_sum+half)/count).to_int().to_byte()
+      out[di+2]=((b_sum+half)/count).to_int().to_byte()
+      out[di+3]=(255).to_byte()
+      dx+=1
+    }
+    dy+=1
+  }
+  (dst_w,dst_h,out)
+}
+
+/// Keep images at or below `IMAGE_TARGET_BYTES` verbatim. Larger images (up to
+/// `IMAGE_MAX_RAW_BYTES`, such as 4K lossless PNGs) are downscaled to at most
+/// `IMAGE_MAX_DIMENSION` on the longest edge and re-encoded as JPEG so they stay
+/// fast to upload and within every provider's per-image payload ceiling.
+pub fn normalize_image(mime : String,raw : Bytes) -> Result[NormalizedImage,String] {
+  if raw.length()<=IMAGE_TARGET_BYTES {
+    return Ok(NormalizedImage::{mime:mime,bytes:raw,resized:false,original_width:0,original_height:0,width:0,height:0})
+  }
+  let (orig_w,orig_h,decoded) = match decode_rgba(mime,raw) {
+    Ok(v) => v
+    Err(e) => return Err("image exceeds 3 MiB and could not be compressed ("+e+")")
+  }
+  flatten_alpha_white(decoded)
+  let (w1,h1,buf1) = scale_rgba(decoded,orig_w,orig_h,IMAGE_MAX_DIMENSION)
+  if jpeg::encode_rgba(w1,h1,buf1,quality=85) is Ok(enc85) && enc85.length()<=IMAGE_TARGET_BYTES {
+    return Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc85,resized:true,original_width:orig_w,original_height:orig_h,width:w1,height:h1})
+  }
+  if jpeg::encode_rgba(w1,h1,buf1,quality=70) is Ok(enc70) && enc70.length()<=IMAGE_TARGET_BYTES {
+    return Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc70,resized:true,original_width:orig_w,original_height:orig_h,width:w1,height:h1})
+  }
+  let (w2,h2,buf2) = scale_rgba(buf1,w1,h1,IMAGE_FALLBACK_DIMENSION)
+  match jpeg::encode_rgba(w2,h2,buf2,quality=70) {
+    Ok(enc_small) if enc_small.length()<=IMAGE_TARGET_BYTES => {
+      Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc_small,resized:true,original_width:orig_w,original_height:orig_h,width:w2,height:h2})
+    }
+    _ => Err("image exceeds 3 MiB even after resizing")
+  }
+}

@@ -1096,3 +1096,78 @@ test "mcp_schema_validation_rejects_missing_required_and_unknown_params" {
   let known2 = c::field(r.catalog(),"versions")
   require(authorize(r,known2,"stillfail.echo",c::obj([("anything",c::str("ok"))])).is_ok(),"empty schema allows extra keys")
 }
+
+test "tools_image_normalization_shrinks_oversized_png" (w : World) {
+  let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-img-*").unwrap_or("")
+  require(dir!="","temp directory")
+  let io = files(w)
+
+  // Small valid PNG (<= 3 MiB) is returned untouched.
+  let small_rgba = Bytes::new(4*4*4)
+  for i in 0..small_rgba.length() { small_rgba[i]=(255).to_byte() }
+  let small_png = match png::encode_rgba(4,4,small_rgba) {
+    Ok(v) => v
+    Err(e) => panic("encode small png: "+e.to_string())
+  }
+  require(io.write(dir+"/small.png",small_png,true).is_ok(),"write small png")
+  let small_res = file_tool(io,dir,"file.read",c::obj([("path",c::str("small.png"))])).unwrap_or(c::obj())
+  let small_imgs = c::items(small_res,"images")
+  require(small_imgs.length()==1 && c::text(small_imgs[0],"mime")=="image/png","small png untouched")
+  require(small_res.get("encoded_bytes").is_none(),"small png not re-encoded")
+
+  // Oversized noisy 2200x1200 PNG (> 3 MiB) is downscaled to <= 2048px and
+  // re-encoded as JPEG under 3 MiB.
+  let big_w = 2200
+  let big_h = 1200
+  let big_rgba = Bytes::new(big_w*big_h*4)
+  let mut state = 123456789
+  let mut idx = 0
+  while idx<big_rgba.length() {
+    state=(state*1103515245+12345)&2147483647
+    big_rgba[idx]=((state>>16)&255).to_byte()
+    state=(state*1103515245+12345)&2147483647
+    big_rgba[idx+1]=((state>>16)&255).to_byte()
+    state=(state*1103515245+12345)&2147483647
+    big_rgba[idx+2]=((state>>16)&255).to_byte()
+    big_rgba[idx+3]=(255).to_byte()
+    idx+=4
+  }
+  let big_png = match png::encode_rgba(big_w,big_h,big_rgba) {
+    Ok(v) => v
+    Err(e) => panic("encode big png: "+e.to_string())
+  }
+  require(big_png.length()>IMAGE_TARGET_BYTES,"synthetic noisy png exceeds 3 MiB: "+big_png.length().to_string())
+  require(io.write(dir+"/huge.png",big_png,true).is_ok(),"write huge png")
+
+  let res = match file_tool(io,dir,"file.read",c::obj([("path",c::str("huge.png"))])) {
+    Ok(v) => v
+    Err(e) => panic("read huge png failed: "+e)
+  }
+  let imgs = c::items(res,"images")
+  require(imgs.length()==1 && c::text(imgs[0],"mime")=="image/jpeg","huge png converted to jpeg")
+  let decoded = match base64::decode(c::text(imgs[0],"base64")) {
+    Ok(v) => v
+    Err(_) => panic("decode base64")
+  }
+  require(decoded.length()<=IMAGE_TARGET_BYTES && image_mime(decoded)=="image/jpeg","encoded jpeg within 3 MiB: "+decoded.length().to_string())
+  require(c::count(res,"width")==2048L && c::count(res,"original_width")==2200L && c::count(res,"original_height")==1200L,"dimensions recorded")
+  require(c::count(res,"encoded_bytes")==decoded.length().to_int64(),"encoded_bytes recorded")
+
+  // MCP image normalization applies the same compression.
+  let mcp_raw = c::obj([("content",c::arr([c::obj([("type",c::str("image")),("mimeType",c::str("image/png")),("data",c::str(base64::encode(big_png)))])]))])
+  let mcp_res = match mcp_content(mcp_raw) {
+    Ok(v) => v
+    Err(e) => panic("mcp_content failed: "+e)
+  }
+  let mcp_imgs = c::items(mcp_res,"images")
+  require(mcp_imgs.length()==1 && c::text(mcp_imgs[0],"mime")=="image/jpeg","mcp huge png compressed to jpeg")
+
+  // Corrupt payload > 3 MiB with PNG magic fails cleanly instead of leaking raw bytes.
+  let bogus = Bytes::new(IMAGE_TARGET_BYTES+128)
+  let magic = "\x89PNG\r\n\x1a\n".to_bytes()
+  for i in 0..magic.length() { bogus[i]=magic[i] }
+  require(io.write(dir+"/corrupt.png",bogus,true).is_ok(),"write corrupt png")
+  require(file_tool(io,dir,"file.read",c::obj([("path",c::str("corrupt.png"))])).is_err(),"corrupt oversized png rejected")
+
+  let _ = fs::remove_all(w,dir)
+}

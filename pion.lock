@@ -65,13 +65,6 @@ rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http1"
 
 [[package]]
-name = "image_resize"
-git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:44ed3db3a09dccf207636d7fbbdd8754c15cd233"
-rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233"
-subdir = "packages/image_resize"
-
-[[package]]
 name = "input"
 git = "https://github.com/AFK-surf/pion-tui.git"
 ref = "rev:2c63cd3a9819a2d1fef2129e918462c5eedb2003"

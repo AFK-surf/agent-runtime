@@ -395,6 +395,50 @@ test "catalog_lists_builtin_signatures" {
   for name in c::keys(before) { require(c::text(c::field(after,"versions"),name)==c::text(before,name),"versions unchanged "+name) }
 }
 
+test "catalog_appends_compact_mcp_param_signatures_and_error_hints" {
+  let r = registry(c::obj())
+  let server = c::obj([("url",c::str("http://x"))])
+  let long_desc = repeat("Read any conversation messages across stations. ", 6)
+  let chat_read_schema = c::decode("{\"type\":\"object\",\"properties\":{\"before\":{\"type\":\"string\"},\"chat\":{\"type\":\"string\"},\"fetch\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"limit\":{\"type\":\"integer\"}},\"required\":[\"chat\"],\"additionalProperties\":false}").unwrap_or(c::obj())
+  let search_schema = c::decode("{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"full\"]}},\"required\":[\"query\"],\"additionalProperties\":false}").unwrap_or(c::obj())
+  r.register("stillfail.chat_read", long_desc, chat_read_schema, server)
+  r.register("stillfail.search", "Search everything", search_schema, server)
+
+  // Large optional-parameter schema must keep all required parameters and truncate optional tail cleanly.
+  let mut big_props : Array[(String,json::Json)] = [("target", c::obj([("type", c::str("string"))]))]
+  for i in 0..<25 {
+    big_props.push(("opt_param_long_name_" + i.to_string(), c::obj([("type", c::str("string"))])))
+  }
+  let big_schema = c::obj([
+    ("type", c::str("object")),
+    ("properties", c::obj(big_props)),
+    ("required", c::arr([c::str("target")])),
+    ("additionalProperties", c::flag(false)),
+  ])
+  r.register("stillfail.big", "Many optional fields", big_schema, server)
+
+  let descs = c::field(r.catalog(), "descriptions")
+  let cr = c::text(descs, "stillfail.chat_read")
+  require(cr.ends_with(" {chat:string,before?:string,fetch?:string[],limit?:integer}"), "chat_read signature preserved past 180-byte desc: " + cr)
+  require(cr.length() <= 180 + 1 + 240, "chat_read summary bounded")
+
+  let sr = c::text(descs, "stillfail.search")
+  require(sr == "Search everything {query:string,kinds?:string[],mode?:\"fast\"|\"full\"}", "search signature with enum & array: " + sr)
+
+  let bg = c::text(descs, "stillfail.big")
+  require(bg.contains("{target:string,") && bg.ends_with(",...}"), "big schema keeps required and marks omitted optionals: " + bg)
+
+  // Local validation failure includes Expected signature inline.
+  match validate_arguments("stillfail.chat_read", chat_read_schema, c::obj([("to", c::str("CHAT/1"))])) {
+    Err(msg) => {
+      require(msg.contains("missing required parameter \"chat\""), "missing chat: " + msg)
+      require(msg.contains("unknown parameter \"to\""), "unknown to: " + msg)
+      require(msg.contains("Expected: {chat:string,before?:string,fetch?:string[],limit?:integer}."), "expected sig in error: " + msg)
+    }
+    Ok(_) => panic("expected validation error for wrong param name")
+  }
+}
+
 test "file_tools_require_path_and_read_line_ranges" (w : World) {
   let dir = fs::create_temp_dir(w,fs::temp_dir(w),"agent-tools-*").unwrap_or("")
   require(dir!="","temp directory")

@@ -314,10 +314,10 @@ Runtime 不维护账号文件或 OAuth 刷新器。宿主在 `open` 和 `retune`
 以下约束适用于 `[CONTEXT-01]`、`[CONTEXT-02]`、`[COMPACTION-01]`、`[HANDOFF-01..03]`：
 1. **Token Anchor**：每个 generation 首轮直发不估算；用首轮真实响应的 `input_tokens` 落盘为 `token_anchor`，此后仅估算锚点后的新增消息（文本按字节启发式估算，图片固定按 **8,192 token/图**估算，绝不把 base64 字符串当文本）。换模型或切换 generation 使旧锚点失效。
 2. **Compaction（默认策略）**：
-   - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不发送思考/推理参数（`thinking` 视作 `off`，`Handoff` 仍沿用主对话设置以保缓存前缀）、不外发流式 delta、usage 单独记账但不更新主锚点）；
+   - 使用当前模型发起**独立无工具请求**（不携带主对话 continuation、不发送思考/推理参数（`thinking` 视作 `off`，`Handoff` 仍沿用主对话设置以保缓存前缀）、不外发流式 delta、usage 单独记账但不更新主锚点）；请求由独立的摘要者 `system` 消息（标记 `plain_system: true`，不附加工具目录文本）和一条用 `<transcript>...</transcript>` 包裹材料、并在末尾紧贴生成位置重申「不要继续任务、不要调用工具、只输出纯文本摘要」的 `user` 消息构成；重试（`context_attempts > 0`）时在末尾追加失败原因提醒，避免盲重发同请求。
    - 保留最近 `keep_recent_tokens`（默认 `20,000`，上限为当前输入预算一半）原文，严格在完整 call/result 组之间切分，支持超长单个 turn；
    - `kept_range = [start,end)` 的右端取最后一个调用与结果全部闭合的边界。按预算从右向左寻找目标，再向右对齐闭合边界，若存在完整记录则至少移出最早一组。摘要请求发出时固定保留区间，调参不改变在途摘要的切分位置。新代只复制保留区间。未闭合尾部调用用 `runtime_generated` 摘要列出，由 `carried_tools` 结转，结果通过 `late-<id>` 的 `runtime.notice` 交付。
-   - 移出的旧前缀与排除的尾部按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。
+   - 移出的旧前缀与排除的尾部跳过 `role == "system"` 条目（避免将代理系统提示词注入摘要器，新代直接保留原系统提示词）后按有界摘录喂给摘要器（工具结果每条 ~2,000 B，先保留调用参数与退出码再截正文；其他条目 ~16,000 B；总材料上限 `<= min(input_budget 字节, 1 MiB)`），保留任务、约束、决策理由、已读/已改/已验状态与下一步。`ContextFailed.message` 保留 `Context request failed` 前缀并在可用时附具体原因（provider 错误、模型返回工具调用、空摘要或无效 handoff）。
 3. **Handoff（可选策略）**：
    - 在当前 generation 尾部追加一条 `user` 角色的交接请求消息（不伪造 `runtime.notice` 调用与工具结果，模型会把工具结果里的指令当注入拒答），此前条目与主对话前缀及 `tools` 数组逐字节一致。只接受一次 `call({"tool":"handoff","action":"submit handoff","arguments":{"document":"..."}})`，文档不得为空。交接时 `start = end`，不保留原文。
 4. **统一 `ContextApplied` 与无文档降级**：

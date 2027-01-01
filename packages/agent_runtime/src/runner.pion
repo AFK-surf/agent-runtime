@@ -131,7 +131,15 @@ fn start_step(r : Runner,purpose : String,w : c::DecisionWorld,confirm : Bool) -
     // retention budget changes before the model replies.
     r.summary_range=Some((cut,end))
     let context = c::summary_material(s,cut,w.input_budget,end)
-    [c::obj([("role",c::str("user")),("content",c::str("Summarize task, constraints, decisions and reasons, files read or modified, verification and next steps.\n"+context))])]
+    let retry_note = if s.context_attempts>0L {
+      "\nIMPORTANT: A previous compaction attempt failed because a tool call or empty response was returned. Tools are disabled; respond with plain text ONLY."
+    } else { "" }
+    [
+      c::obj([("role",c::str("system")),("plain_system",c::flag(true)),
+        ("content",c::str("You are a conversation summarizer. Produce only a concise, factual plain-text compaction summary of the transcript below. Do NOT call any tools, emit tool-call markup, or continue executing the task."))]),
+      c::obj([("role",c::str("user")),
+        ("content",c::str("Summarize the following archived conversation transcript so another turn can continue seamlessly.\n\n<transcript>\n"+context+"\n</transcript>\n\nEnd of transcript. Do NOT continue the task and do NOT call any tools. Respond ONLY with a plain-text summary covering: task, constraints, decisions and reasons, files read or modified, verification status, and next steps."+retry_note))])
+    ]
   } else if purpose=="Handoff" { c::handoff_request(s,step_id) }
   else { c::project(r.log.state,c::enabled(c::field(s.selection,"capabilities"),"image")) }
   phase(r,"requesting")
@@ -440,7 +448,20 @@ fn context_done(r : Runner,step : json::Json,result : Result[json::Json,json::Js
   let events = [event]
   if doc!="" { apply(r,purpose,doc,events)?; return Ok(Some(true)) }
   let s = r.log.state
-  let failed = c::obj([("generation",c::num(s.generation)),("purpose",c::str(purpose)),("message",c::str("Context request failed")),
+  let fail_msg = match result {
+    Err(e) => {
+      let detail = c::text(e,"message").trim()
+      if detail!="" { "Context request failed: "+c::prefix(detail,200) } else { "Context request failed" }
+    }
+    Ok(value) => {
+      let calls = c::items(value,"provider_calls")
+      if purpose=="Compaction" && calls.length()>0 { "Context request failed: model returned tool calls instead of summary text" }
+      else if purpose=="Compaction" { "Context request failed: model returned empty summary" }
+      else if purpose=="Handoff" { "Context request failed: model did not submit a non-empty handoff document" }
+      else { "Context request failed" }
+    }
+  }
+  let failed = c::obj([("generation",c::num(s.generation)),("purpose",c::str(purpose)),("message",c::str(fail_msg)),
     ("failed_at_ms",c::num(r.ports.clock.now()))])
   events.push(c::SessionEvent::ContextFailed(failed))
   let recoverable_reasoning = purpose=="Handoff" && result is Err(e) && c::is_invalid_encrypted_content(e) && c::has_replayable_reasoning(s)

@@ -450,7 +450,7 @@ fn catalog_text(system : json::Json) -> String {
 }
 
 fn content(entry : json::Json) -> String {
-  if c::text(entry,"role")=="system" {
+  if c::text(entry,"role")=="system" && !c::enabled(entry,"plain_system") {
     return c::text(entry,"content")+"\n"+catalog_text(entry)
   }
   c::text(entry,"content",c::text(entry,"assistant_text"))

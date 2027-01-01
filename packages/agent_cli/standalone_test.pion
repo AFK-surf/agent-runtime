@@ -139,26 +139,42 @@ fn hot_attach(w : World,f : Fixture) -> Result[Unit,String] {
   verify_artifacts(w,f.dir+"/sessions")
 }
 
+fn stop_child(w : World,child : proc::Child) -> Unit {
+  if !(proc::child_wait_timeout(w,child,1000) is Ok(Some(_))) && proc::child_pid(child)>0 {
+    let _ = proc::child_terminate(w,child,200)
+  }
+  proc::child_close(w,child)
+}
+
+fn cli_step(w : World,f : Fixture,child : proc::Child,i : Int,label : String) -> Result[Unit,String] {
+  let (fd,_,request) = take_request_for(w,f,child,label,8000)?
+  let body = c::encode(request)
+  if (i==1 && (!body.contains("prompt-one") || !body.contains("prompt-two"))) ||
+  (i==2 && (body.contains("prompt-one") || body.contains("workspace directive"))) {
+    tcp_close(w,fd)
+    return Err(label+": wrong session context")
+  }
+  respond(w,fd,"text/event-stream",transcript("openai_responses"))
+  let result = proc::child_communicate(w,child,Bytes::new(0),5000)?
+  let status = proc::child_wait_timeout(w,child,5000)?
+  if !(status is Some(code) && code.success()) { return Err(label+": CLI turn failed") }
+  let stdout = result.stdout.to_string()
+  if stdout.contains(CANARY) || result.stderr.to_string().contains(CANARY) { return Err(label+": credential printed") }
+  if !stdout.contains("hello") || (i==0 && !stdout.contains("turn_ended")) { return Err(label+": missing CLI reply") }
+  Ok(())
+}
+
 fn cli_case(w : World,f : Fixture) -> Result[Unit,String] {
   let cli = peer(w,f)?
   for i in 0..3 {
     // Prompt markers must not occur in the default system prompt.
-    let argv = if i==0 { [f.bin,"-p","prompt-one","--json"] }
-    else if i==1 { [f.bin,"run","prompt-two","--continue"] }
-    else { [f.bin,"-p","isolated","--no-daemon","--no-agents-md"] }
+    let (label,argv) = if i==0 { ("prompt-one",[f.bin,"-p","prompt-one","--json"]) }
+    else if i==1 { ("prompt-two --continue",[f.bin,"run","prompt-two","--continue"]) }
+    else { ("isolated --no-daemon",[f.bin,"-p","isolated","--no-daemon","--no-agents-md"]) }
     let child = proc::start(w,argv,local_opts(f.dir))?
-    let (fd,_,request) = take_request(w,f)?
-    let body = c::encode(request)
-    if (i==1 && (!body.contains("prompt-one") || !body.contains("prompt-two"))) ||
-    (i==2 && (body.contains("prompt-one") || body.contains("workspace directive"))) { return Err("wrong session context") }
-    respond(w,fd,"text/event-stream",transcript("openai_responses"))
-    let result = proc::child_communicate(w,child,Bytes::new(0),5000)?
-    let status = proc::child_wait_timeout(w,child,5000)?
-    proc::child_close(w,child)
-    if !(status is Some(code) && code.success()) { return Err("CLI turn failed") }
-    let stdout = result.stdout.to_string()
-    if stdout.contains(CANARY) || result.stderr.to_string().contains(CANARY) { return Err("credential printed") }
-    if !stdout.contains("hello") || (i==0 && !stdout.contains("turn_ended")) { return Err("missing CLI reply") }
+    let outcome = cli_step(w,f,child,i,label)
+    stop_child(w,child)
+    outcome?
   }
   stop_daemon(w,f,cli)?
   verify_artifacts(w,f.dir+"/sessions")

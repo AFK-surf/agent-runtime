@@ -95,15 +95,72 @@ fn input(n : Int64) -> json::Json {
     ("input_id",c::num(n)),("content_hash",c::str(c::content_hash(msg)))])
 }
 
-fn readable(w : World,fd : Int) -> Result[Unit,String] {
+fn drain_child_stderr(w : World,child : proc::Child) -> String {
+  let mut text = ""
+  while text.length()<4096 {
+    match proc::child_read_stderr_timeout(w,child,4096-text.length(),20) {
+      Ok(Data(b)) => if b.length()==0 { break } else { text+=b.to_string() }
+      _ => break
+    }
+  }
+  text.trim()
+}
+
+fn exited_detail(w : World,child : proc::Child,role : String) -> Option[String] {
+  match proc::child_try_wait(w,child) {
+    Ok(Some(status)) => {
+      let err = drain_child_stderr(w,child)
+      let suffix = if err=="" { "" } else { " stderr: "+err }
+      Some(role+" exited before loopback request (status "+status.shell_code().to_string()+")"+suffix)
+    }
+    _ => None
+  }
+}
+
+fn readable(w : World,fd : Int,timeout_ms : Int = 5000) -> Result[Unit,String] {
   let p = net::poller_new(w)?
-  let ok = net::poller_add(w,p,fd,net::EV_READ) && net::poller_wait(w,p,3000)>0
+  let ok = net::poller_add(w,p,fd,net::EV_READ) && net::poller_wait(w,p,timeout_ms)>0
   net::poller_close(w,p)
   if ok { Ok(()) } else { Err("loopback request timed out") }
 }
 
-fn take_request(w : World,f : Fixture) -> Result[(Int,String,json::Json),String] {
-  readable(w,f.listener)?
+fn wait_request_ready(w : World,f : Fixture,child : proc::Child,label : String,timeout_ms : Int) -> Result[Unit,String] {
+  let p = net::poller_new(w)?
+  if !net::poller_add(w,p,f.listener,net::EV_READ) {
+    net::poller_close(w,p)
+    return Err(label+": failed to register loopback listener")
+  }
+  let deadline = clock_monotonic_us()+timeout_ms.to_int64()*1000L
+  while true {
+    if exited_detail(w,child,"child") is Some(msg) {
+      net::poller_close(w,p)
+      return Err(label+": "+msg)
+    }
+    if proc::child_pid(child)!=proc::child_pid(f.child) && exited_detail(w,f.child,"daemon") is Some(msg) {
+      net::poller_close(w,p)
+      return Err(label+": "+msg)
+    }
+    let left_us = deadline-clock_monotonic_us()
+    if left_us<=0L { break }
+    let wait_ms = if left_us<250000L { ((left_us+999L)/1000L).to_int() } else { 250 }
+    let ready = net::poller_wait(w,p,wait_ms)
+    if ready>0 {
+      net::poller_close(w,p)
+      return Ok(())
+    }
+    if ready<0 {
+      net::poller_close(w,p)
+      return Err(label+": loopback poller wait failed")
+    }
+  }
+  net::poller_close(w,p)
+  if exited_detail(w,child,"child") is Some(msg) { return Err(label+": "+msg) }
+  if proc::child_pid(child)!=proc::child_pid(f.child) && exited_detail(w,f.child,"daemon") is Some(msg) { return Err(label+": "+msg) }
+  Err(label+": loopback request timed out after "+timeout_ms.to_string()+"ms")
+}
+
+fn take_request_for(w : World,f : Fixture,child : proc::Child,label : String,timeout_ms : Int = 8000) -> Result[(Int,String,json::Json),String] {
+  wait_request_ready(w,f,child,label,timeout_ms)?
   let fd = tcp_accept(w,f.listener)
   let mut raw = ""
   while raw.length()<10485760 {
@@ -118,6 +175,10 @@ fn take_request(w : World,f : Fixture) -> Result[(Int,String,json::Json),String]
   }
   tcp_close(w,fd)
   Err("bad HTTP request")
+}
+
+fn take_request(w : World,f : Fixture) -> Result[(Int,String,json::Json),String] {
+  take_request_for(w,f,f.child,"fixture",5000)
 }
 
 fn find_output(request : json::Json,call_id : String) -> Result[Option[String],String] {

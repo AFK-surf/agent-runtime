@@ -374,6 +374,12 @@ test "system_catalog_text_omits_native_core_tools" {
   let plain = c::obj([("role",c::str("system")),("content",c::str("rules")),("tools",meta)])
   require(content(plain)=="rules\n"+c::encode(meta),"remaining catalog unchanged")
   require(content(c::obj([("role",c::str("system")),("content",c::str("x"))]))=="x\nnull","absent catalog unchanged")
+  let plain_sys = c::obj([("role",c::str("system")),("plain_system",c::flag(true)),("content",c::str("summarizer only"))])
+  require(content(plain_sys)=="summarizer only","plain_system omits catalog suffix")
+  for protocol in ["anthropic_messages","openai_chat_completions","openai_responses","openai_codex_responses"] {
+    let encoded = c::encode(wire(execution(protocol),[plain_sys,c::obj([("role",c::str("user")),("content",c::str("hi"))])],"Compaction",false))
+    require(encoded.contains("summarizer only") && !encoded.contains("summarizer only\\nnull"),"plain_system wire clean "+protocol)
+  }
 }
 
 /// The text the provider receives for the single tool result in `body`.

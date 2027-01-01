@@ -260,3 +260,40 @@ fn chat_extra_content_roundtrip() -> Result[Unit,String] {
 test "chat_tool_call_extra_content_runner_roundtrip" {
   if chat_extra_content_roundtrip() is Err(e) { panic(e) }
 }
+
+fn compaction_prompt_framing_case() -> Result[Unit,String] {
+  let v = virtual()
+  let params = c::put(config(),"system_prompt",c::str("AGENT_SYSTEM_DO_NOT_LEAK"))
+  let r = runtime::open_session(v.ports(),params,tools::registry(c::obj()))?
+  r.handle(input("prompt",1L))?
+  reply(r,Ok(answer("",c::obj(),0L)))?
+  r.handle(c::Request::{method:"compact",id:c::num(2L),params:c::obj()})?
+  require(v.models.length()==2 && c::text(v.models[1],"purpose")=="Compaction","compaction started")
+  let body1 = c::field(v.models[1],"body")
+  let enc1 = c::encode(body1)
+  require(body1.get("tools").is_none(),"compaction omits tools")
+  require(!enc1.contains("AGENT_SYSTEM_DO_NOT_LEAK"),"compaction excludes agent system prompt from transcript")
+  require(enc1.contains("You are a conversation summarizer") && !enc1.contains("summarizer.\\nnull"),"compaction sends clean summarizer system prompt")
+  require(enc1.contains("<transcript>") && enc1.contains("</transcript>") && enc1.contains("End of transcript. Do NOT continue the task and do NOT call any tools."),"compaction frames transcript with closing no-tools instruction")
+  require(!enc1.contains("A previous compaction attempt failed"),"first attempt has no retry warning")
+  // Attempt 1 erroneously emits a tool call instead of plain-text summary.
+  let bad_call = c::obj([("id",c::str("c_bad")),("name",c::str("shell_run")),("arguments",c::str("{\"command\":\"ls\"}"))])
+  reply(r,Ok(c::obj([("assistant_text",c::str("")),("provider_calls",c::arr([bad_call])),("usage",c::obj([("input_tokens",c::num(20L))]))])))?
+  require(v.models.length()==3 && c::text(v.models[2],"purpose")=="Compaction","retry compaction issued")
+  let enc2 = c::encode(c::field(v.models[2],"body"))
+  require(enc2.contains("A previous compaction attempt failed because a tool call or empty response was returned"),"retry escalates compaction prompt")
+  let mut saw_diag = false
+  for notice in r.log.state.pending_notices {
+    if c::text(notice,"message").contains("model returned tool calls instead of summary text") { saw_diag=true }
+  }
+  require(saw_diag,"ContextFailed records diagnostic reason")
+  // Attempt 2 returns a plain-text summary and succeeds.
+  reply(r,Ok(c::obj([("assistant_text",c::str("Summary: tally app progress.")),("provider_calls",c::arr([])),("usage",c::obj([("input_tokens",c::num(22L))]))])))?
+  require(r.log.state.generation==2L && c::encode(c::arr(r.log.state.entries)).contains("Summary: tally app progress."),"compaction applied summary on retry")
+  r.log.close()
+  Ok(())
+}
+
+test "review_compaction_prompt_framing_and_tool_call_retry" {
+  if compaction_prompt_framing_case() is Err(e) { panic(e) }
+}

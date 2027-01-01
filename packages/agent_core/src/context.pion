@@ -65,9 +65,10 @@ pub fn summary_material(s : SessionState,cut : Int,budget : Int64,end : Int = -1
   let reserve = if tail<s.entries.length() { (limit/2).min(16000) } else { 0 }
   for i in 0..s.entries.length() {
     if i>=cut && i<tail { continue }
+    let e = s.entries[i]
+    if text(e,"role")=="system" { continue }
     let available = if i<cut { left-reserve } else { left }
     if available<=0 { continue }
-    let e = s.entries[i]
     let tool = text(e,"role")=="tool"
     let max_bytes = if tool { 2000 } else { 16000 }
     let data = field(e,"data")

@@ -261,3 +261,14 @@ test "contracts_project_wire_image_budget" {
   require(items(p_many[0],"images").length()==0 && text(field(p_many[0],"data"),"notice").contains("request payload limit"),"oldest evicted")
   require(items(p_many[1],"images").length()==1 && items(p_many[2],"images").length()==1 && items(p_many[3],"images").length()==1,"newest 3 kept")
 }
+
+test "contracts_summary_material_omits_system_prompt" {
+  let s = SessionState::{..active(),entries:[
+    obj([("role",str("system")),("content",str("AGENT_SYSTEM_PROMPT_SECRET_MARKER"))]),
+    obj([("role",str("user")),("content",str("user task details"))]),
+    obj([("role",str("assistant")),("assistant_text",str("assistant progress"))])
+  ]}
+  let mat = summary_material(s,3,4096L)
+  require(!mat.contains("AGENT_SYSTEM_PROMPT_SECRET_MARKER"),"summary_material must exclude system prompt")
+  require(mat.contains("user task details") && mat.contains("assistant progress"),"summary_material keeps conversation turns")
+}

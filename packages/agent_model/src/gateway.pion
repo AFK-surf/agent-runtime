@@ -170,7 +170,7 @@ fn native_specs() -> Array[(String,String,String,String)] {
     ("file_list","file.list","List a directory.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}"),
     ("shell_run","shell.run","Run a shell command in a fresh shell (cwd defaults to workspace; 45s default, pass wait seconds for >45s; wait:0 for servers). Use file_read/file_grep/file_glob/file_list instead of cat/sed/grep/find.",
-      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}")
+      "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Hard kill timeout in milliseconds (NOT seconds; omit for no kill timeout)\"},\"wait\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Foreground wait seconds (omit for 45s default; 0 backgrounds immediately)\"},\"pty\":{\"type\":\"boolean\",\"description\":\"Interactive terminal; type into it with shell.input\"}},\"required\":[\"command\"],\"additionalProperties\":false}")
   ]
 }
 

@@ -65,6 +65,12 @@ test "tools_real_files_and_process" (w : World) {
   require(c::text(result,"tail")=="hello" && c::count(result,"exit_code")==0L,"shell")
   let timeout = processes(w).run(shell_fixture(w,dir,"timeout","exec sleep 5","time.sleep(5)"),dir,dir+"/timeout.log",25L,m::cancellation()).unwrap_or(c::obj())
   require(c::text(timeout,"outcome")=="TimedOut" && c::count(timeout,"exit_code")!=0L,"timeout")
+  let inv_subsec = c::obj([("invocation_id",c::str("t1")),("tool",c::str("shell.run")),("arguments",c::obj([("command",c::str("sleep 5")),("timeout_ms",c::num(25L))]))])
+  let norm_subsec = normalize(io,c::obj([("inv",inv_subsec),("log",c::str(dir+"/timeout.log"))]),Ok(timeout),m::cancellation(),100L)
+  require(c::text(norm_subsec,"outcome")=="TimedOut" && c::text(c::field(norm_subsec,"data"),"error").contains("TimedOut after 25ms (timeout_ms is in milliseconds, not seconds"),"sub-second timeout_ms hint")
+  let inv_sec = c::obj([("invocation_id",c::str("t2")),("tool",c::str("shell.run")),("arguments",c::obj([("command",c::str("sleep 5")),("timeout_ms",c::num(5000L))]))])
+  let norm_sec = normalize(io,c::obj([("inv",inv_sec),("log",c::str(dir+"/timeout.log"))]),Ok(timeout),m::cancellation(),100L)
+  require(c::text(c::field(norm_sec,"data"),"error")=="TimedOut after 5000ms","normal timeout_ms error")
   let _ = fs::remove_all(w,dir)
 }
 

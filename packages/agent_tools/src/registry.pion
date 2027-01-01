@@ -50,9 +50,17 @@ pub fn ToolRegistry::catalog(self : ToolRegistry) -> json::Json {
   let names : Array[String] = []
   for name in c::keys(self.definitions) {
     let spec = c::field(self.definitions,name)
-    let params = spec.get_str("parameters").unwrap_or("")
-    let summary = if params=="" { c::prefix(c::text(spec,"description"),180) }
-    else { c::prefix(c::text(spec,"description")+" "+params,240) }
+    let desc = c::text(spec,"description")
+    let summary = match spec.get_str("parameters") {
+      Some(params) if params != "" => c::prefix(desc + " " + params, 240)
+      _ => {
+        let sig = schema_signature(c::field(spec,"parameters"))
+        let head = c::prefix(desc, 180)
+        if sig == "" { head }
+        else if head == "" { sig }
+        else { head + " " + sig }
+      }
+    }
     descriptions.push((name,c::str(summary)))
     if self.servers.get(name).is_some() && c::field(spec,"parameters").as_obj().is_some() { names.push(name) }
   }

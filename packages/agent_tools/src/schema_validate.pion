@@ -174,6 +174,106 @@ fn validate_value(schema : json::Json, value : json::Json, path : String, errors
   }
 }
 
+let MAX_SCHEMA_SIGNATURE_BYTES : Int = 240
+
+fn schema_type_tag(prop_schema : json::Json, depth : Int) -> String {
+  if depth > 4 || prop_schema.as_obj().is_none() { return "any" }
+  if prop_schema.get_array("enum") is Some(vals) && vals.length() > 0 && vals.length() <= 4 {
+    let parts : Array[String] = []
+    let mut all_short_str = true
+    let mut total = 0
+    for v in vals {
+      match v {
+        json::Json::Str(s) if s.length() <= 16 && !s.contains("\"") && !s.contains("|") => {
+          let lit = "\"" + s + "\""
+          total = total + lit.length() + 1
+          parts.push(lit)
+        }
+        _ => {
+          all_short_str = false
+          break
+        }
+      }
+    }
+    if all_short_str && total <= 36 { return parts.join("|") }
+  }
+  match prop_schema.get("type") {
+    Some(json::Json::Str("array")) => {
+      match prop_schema.get("items") {
+        Some(item) if item.as_obj().is_some() => {
+          let inner = schema_type_tag(item, depth + 1)
+          if inner.contains("|") { "array" } else { inner + "[]" }
+        }
+        _ => "array"
+      }
+    }
+    Some(json::Json::Str(t)) if t != "" => t
+    Some(json::Json::Array(ts)) if ts.length() > 0 => {
+      let names : Array[String] = []
+      for item in ts {
+        if item.as_str() is Some(s) && s != "" { names.push(s) }
+      }
+      if names.length() > 0 { names.join("|") } else { "any" }
+    }
+    _ => "any"
+  }
+}
+
+/// Renders a compact, bounded `{req:type,opt?:type}` signature for an object
+/// JSON Schema. Required keys are listed first (sorted), followed by optional
+/// keys (sorted), so large schemas truncate optional fields with `,...}` before
+/// ever dropping required parameters. Returns `""` when `properties` is absent
+/// or empty.
+pub fn schema_signature(schema : json::Json, max_bytes : Int = MAX_SCHEMA_SIGNATURE_BYTES) -> String {
+  let props = match schema.get("properties") {
+    Some(p) if p.as_obj().is_some() => p
+    _ => return ""
+  }
+  let all_keys = c::keys(props)
+  if all_keys.length() == 0 { return "" }
+  let req_set : Array[String] = []
+  if schema.get_array("required") is Some(req) {
+    for item in req {
+      if item.as_str() is Some(k) { req_set.push(k) }
+    }
+  }
+  let required_keys : Array[String] = []
+  let optional_keys : Array[String] = []
+  for k in all_keys {
+    if c::includes(req_set, k) { required_keys.push(k) } else { optional_keys.push(k) }
+  }
+  required_keys.sort()
+  optional_keys.sort()
+
+  let sb = StringBuilder::new()
+  sb.write_string("{")
+  let mut count = 0
+  let mut omitted = false
+  for k in required_keys {
+    let field = k + ":" + schema_type_tag(c::field(props, k), 0)
+    if count > 0 { sb.write_string(",") }
+    sb.write_string(field)
+    count = count + 1
+  }
+  for k in optional_keys {
+    let field = k + "?:" + schema_type_tag(c::field(props, k), 0)
+    let sep_len = if count > 0 { 1 } else { 0 }
+    // Reserve 5 bytes for `,...}` if more optional fields remain.
+    if count > 0 && sb.length() + sep_len + field.length() + 5 > max_bytes {
+      omitted = true
+      break
+    }
+    if count > 0 { sb.write_string(",") }
+    sb.write_string(field)
+    count = count + 1
+  }
+  if omitted {
+    if count > 0 { sb.write_string(",...") } else { sb.write_string("...") }
+  }
+  sb.write_string("}")
+  sb.to_string()
+}
+
 /// Validates MCP tool arguments against the tool's registered JSON `inputSchema`
 /// before forwarding to the remote server.
 pub fn validate_arguments(tool : String, schema : json::Json, args : json::Json) -> Result[Unit, String] {
@@ -181,5 +281,7 @@ pub fn validate_arguments(tool : String, schema : json::Json, args : json::Json)
   let errors : Array[String] = []
   validate_value(schema, args, "", errors, 0)
   if errors.length() == 0 { return Ok(()) }
-  Err("invalid arguments for " + tool + ": " + errors.join("; ") + ". Call tool.help for the full schema.")
+  let sig = schema_signature(schema)
+  let expected = if sig == "" { "" } else { " Expected: " + sig + "." }
+  Err("invalid arguments for " + tool + ": " + errors.join("; ") + "." + expected + " Call tool.help for the full schema.")
 }

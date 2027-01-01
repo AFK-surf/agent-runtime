@@ -437,6 +437,29 @@ test "catalog_appends_compact_mcp_param_signatures_and_error_hints" {
     }
     Ok(_) => panic("expected validation error for wrong param name")
   }
+
+  // Missing top-level required `action` notes `(pass inside "arguments")` and
+  // expands larger string enums (e.g. station_task's 10 actions) in Expected.
+  let station_task_schema = c::obj([
+    ("type", c::str("object")),
+    ("properties", c::obj([
+      ("action", c::obj([("type", c::str("string")), ("enum", c::arr([
+        c::str("run"), c::str("prepare"), c::str("start"), c::str("get"), c::str("log"),
+        c::str("stop"), c::str("release"), c::str("list"), c::str("mirrors"), c::str("clean")
+      ]))])),
+      ("station", c::obj([("type", c::str("string"))])),
+      ("command", c::obj([("type", c::str("string"))]))
+    ])),
+    ("required", c::arr([c::str("station"), c::str("action")])),
+    ("additionalProperties", c::flag(false))
+  ])
+  match validate_arguments("stillfail.station_task", station_task_schema, c::obj([("station", c::str("Windows"))])) {
+    Err(msg) => {
+      require(msg.contains("missing required parameter \"action\" (pass inside \"arguments\")"), "action hint: " + msg)
+      require(msg.contains("action:\"run\"|\"prepare\"|\"start\"|\"get\"|\"log\"|\"stop\"|\"release\"|\"list\"|\"mirrors\"|\"clean\""), "expanded enum in Expected: " + msg)
+    }
+    Ok(_) => panic("expected validation error for missing action")
+  }
 }
 
 test "file_tools_require_path_and_read_line_ranges" (w : World) {

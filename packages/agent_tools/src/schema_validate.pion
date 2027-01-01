@@ -122,7 +122,8 @@ fn validate_value(schema : json::Json, value : json::Json, path : String, errors
         if item.as_str() is Some(req_key) {
           required_keys.push(req_key)
           if obj.get(req_key).is_none() {
-            push_err(errors, "missing required parameter \"" + child_path(path, req_key) + "\"")
+            let note = if path == "" && req_key == "action" { " (pass inside \"arguments\")" } else { "" }
+            push_err(errors, "missing required parameter \"" + child_path(path, req_key) + "\"" + note)
             if errors.length() >= MAX_SCHEMA_ERRORS { return }
           }
         }
@@ -175,10 +176,11 @@ fn validate_value(schema : json::Json, value : json::Json, path : String, errors
 }
 
 let MAX_SCHEMA_SIGNATURE_BYTES : Int = 240
+let MAX_ERROR_SIGNATURE_BYTES : Int = 360
 
-fn schema_type_tag(prop_schema : json::Json, depth : Int) -> String {
+fn schema_type_tag(prop_schema : json::Json, depth : Int, max_enum : Int = 4, max_enum_bytes : Int = 36) -> String {
   if depth > 4 || prop_schema.as_obj().is_none() { return "any" }
-  if prop_schema.get_array("enum") is Some(vals) && vals.length() > 0 && vals.length() <= 4 {
+  if prop_schema.get_array("enum") is Some(vals) && vals.length() > 0 && vals.length() <= max_enum {
     let parts : Array[String] = []
     let mut all_short_str = true
     let mut total = 0
@@ -195,13 +197,13 @@ fn schema_type_tag(prop_schema : json::Json, depth : Int) -> String {
         }
       }
     }
-    if all_short_str && total <= 36 { return parts.join("|") }
+    if all_short_str && total <= max_enum_bytes { return parts.join("|") }
   }
   match prop_schema.get("type") {
     Some(json::Json::Str("array")) => {
       match prop_schema.get("items") {
         Some(item) if item.as_obj().is_some() => {
-          let inner = schema_type_tag(item, depth + 1)
+          let inner = schema_type_tag(item, depth + 1, max_enum, max_enum_bytes)
           if inner.contains("|") { "array" } else { inner + "[]" }
         }
         _ => "array"
@@ -224,7 +226,7 @@ fn schema_type_tag(prop_schema : json::Json, depth : Int) -> String {
 /// keys (sorted), so large schemas truncate optional fields with `,...}` before
 /// ever dropping required parameters. Returns `""` when `properties` is absent
 /// or empty.
-pub fn schema_signature(schema : json::Json, max_bytes : Int = MAX_SCHEMA_SIGNATURE_BYTES) -> String {
+pub fn schema_signature(schema : json::Json, max_bytes : Int = MAX_SCHEMA_SIGNATURE_BYTES, max_enum : Int = 4, max_enum_bytes : Int = 36) -> String {
   let props = match schema.get("properties") {
     Some(p) if p.as_obj().is_some() => p
     _ => return ""
@@ -250,13 +252,13 @@ pub fn schema_signature(schema : json::Json, max_bytes : Int = MAX_SCHEMA_SIGNAT
   let mut count = 0
   let mut omitted = false
   for k in required_keys {
-    let field = k + ":" + schema_type_tag(c::field(props, k), 0)
+    let field = k + ":" + schema_type_tag(c::field(props, k), 0, max_enum, max_enum_bytes)
     if count > 0 { sb.write_string(",") }
     sb.write_string(field)
     count = count + 1
   }
   for k in optional_keys {
-    let field = k + "?:" + schema_type_tag(c::field(props, k), 0)
+    let field = k + "?:" + schema_type_tag(c::field(props, k), 0, max_enum, max_enum_bytes)
     let sep_len = if count > 0 { 1 } else { 0 }
     // Reserve 5 bytes for `,...}` if more optional fields remain.
     if count > 0 && sb.length() + sep_len + field.length() + 5 > max_bytes {
@@ -281,7 +283,7 @@ pub fn validate_arguments(tool : String, schema : json::Json, args : json::Json)
   let errors : Array[String] = []
   validate_value(schema, args, "", errors, 0)
   if errors.length() == 0 { return Ok(()) }
-  let sig = schema_signature(schema)
+  let sig = schema_signature(schema, MAX_ERROR_SIGNATURE_BYTES, 12, 120)
   let expected = if sig == "" { "" } else { " Expected: " + sig + "." }
   Err("invalid arguments for " + tool + ": " + errors.join("; ") + "." + expected + " Call tool.help for the full schema.")
 }

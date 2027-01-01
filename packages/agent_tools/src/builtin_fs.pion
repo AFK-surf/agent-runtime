@@ -132,6 +132,10 @@ fn present(args : json::Json,key : String) -> Bool {
 /// the first 48 KiB of bytes.
 fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json::Json,String] {
   let by_line = present(args,"start_line") || present(args,"line_count")
+  let has_crop = present(args,"crop")
+  if has_crop && (by_line || present(args,"offset") || present(args,"limit")) {
+    return Err("cannot combine crop with line or byte range parameters")
+  }
   if by_line && present(args,"offset") && c::count(args,"offset")!=0L {
     return Err("cannot combine offset with start_line/line_count")
   }
@@ -145,16 +149,33 @@ fn read_file(io : m::FileSystem,path : String,args : json::Json) -> Result[json:
     if offset!=0L || size>20971520L { return Err("images require offset 0 and at most 20 MiB") }
     let bytes = io.read(path,0L,20971521)?
     if bytes.length()>20971520 { return Err("image too large") }
+    if has_crop {
+      let rect = parse_crop(c::field(args,"crop"))?
+      let cropped = crop_image(mime,bytes,rect)?
+      let image = c::obj([("mime",c::str(cropped.mime)),("base64",c::str(base64::encode(cropped.bytes)))])
+      let crop_meta = c::obj([("x",c::num(cropped.crop_x.to_int64())),("y",c::num(cropped.crop_y.to_int64())),
+        ("width",c::num(cropped.crop_width.to_int64())),("height",c::num(cropped.crop_height.to_int64()))])
+      let mut out = c::obj([("images",c::arr([image])),("size",c::num(size)),
+        ("encoded_bytes",c::num(cropped.bytes.length().to_int64())),("width",c::num(cropped.width.to_int64())),
+        ("height",c::num(cropped.height.to_int64())),("original_width",c::num(cropped.original_width.to_int64())),
+        ("original_height",c::num(cropped.original_height.to_int64())),("crop",crop_meta)])
+      if cropped.resized {
+        out=c::put(out,"hint",c::str("Cropped region exceeded 3 MiB PNG and was compressed; pass a smaller crop for 1:1 lossless pixels."))
+      }
+      return Ok(out)
+    }
     let norm = normalize_image(mime,bytes)?
     let image = c::obj([("mime",c::str(norm.mime)),("base64",c::str(base64::encode(norm.bytes)))])
     let mut out = c::obj([("images",c::arr([image])),("size",c::num(size))])
     if norm.resized {
-      out=c::put(c::put(c::put(c::put(c::put(out,"encoded_bytes",c::num(norm.bytes.length().to_int64())),
+      out=c::put(c::put(c::put(c::put(c::put(c::put(out,"encoded_bytes",c::num(norm.bytes.length().to_int64())),
         "width",c::num(norm.width.to_int64())),"height",c::num(norm.height.to_int64())),
-      "original_width",c::num(norm.original_width.to_int64())),"original_height",c::num(norm.original_height.to_int64()))
+      "original_width",c::num(norm.original_width.to_int64())),"original_height",c::num(norm.original_height.to_int64())),
+      "hint",c::str("Compressed preview; pass crop:{x,y,width,height} in original pixel coordinates for 1:1 lossless zoom."))
     }
     return Ok(out)
   }
+  if has_crop { return Err("crop is only supported for images") }
   if by_line { return read_lines(io,path,size,args) }
   if implicit {
     match read_lines(io,path,size,args) {

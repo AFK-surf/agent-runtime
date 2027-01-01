@@ -61,7 +61,16 @@ pub fn normalize(io : m::FileSystem,job : json::Json,result : Result[json::Json,
   if c::text(inv,"tool")=="shell.run" {
     let outcome = c::text(data,"outcome","Succeeded")
     let body = c::remove_keys(data,["outcome"])
-    let value = if outcome=="Succeeded" { body } else { c::put(body,"error",c::str(outcome)) }
+    let value = if outcome=="Succeeded" { body }
+    else if outcome=="TimedOut" {
+      let ms = c::count(c::field(inv,"arguments"),"timeout_ms")
+      let msg = if ms>0L && ms<1000L {
+        "TimedOut after "+ms.to_string()+"ms (timeout_ms is in milliseconds, not seconds; omit or pass e.g. "+(ms*1000L).to_string()+" for "+ms.to_string()+"s)"
+      } else if ms>0L {
+        "TimedOut after "+ms.to_string()+"ms"
+      } else { "TimedOut" }
+      c::put(body,"error",c::str(msg))
+    } else { c::put(body,"error",c::str(outcome)) }
     return terminal(inv,outcome,value,now)
   }
   let body = c::encode(c::remove_keys(data,["images"]))

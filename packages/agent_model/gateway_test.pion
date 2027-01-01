@@ -245,7 +245,7 @@ test "native_core_tools_hybrid_projection" {
       let described : Array[String] = []
       for key in c::keys(props) { if c::text(c::field(props,key),"description")!="" { described.push(key) } }
       let expected = match c::text(def,"name") {
-        "shell_run" => "wait,pty"
+        "shell_run" => "timeout_ms,wait,pty"
         "file_read" => "path,start_line,line_count,offset,limit,crop"
         _ => ""
       }

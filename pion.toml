@@ -33,7 +33,6 @@ webpki_roots = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5
 png = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/png" }
 jpeg = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/jpeg" }
 webp = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/webp" }
-image_resize = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "44ed3db3a09dccf207636d7fbbdd8754c15cd233", subdir = "packages/image_resize" }
 pion_auth = { git = "https://github.com/AFK-surf/pion-auth.git", rev = "07286ae772504b3b2668de5536d0d0d9fded069b", subdir = "packages/pion_auth" }
 
 [native]

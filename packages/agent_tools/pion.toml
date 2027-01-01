@@ -20,4 +20,3 @@ rand = { std = true }
 png = { workspace = true }
 jpeg = { workspace = true }
 webp = { workspace = true }
-image_resize = { workspace = true }

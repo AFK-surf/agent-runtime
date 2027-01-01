@@ -1,7 +1,6 @@
 import "png"
 import "jpeg"
 import "webp"
-import "image_resize"
 
 /// Maximum raw image input accepted from disk or MCP (20 MiB).
 pub let IMAGE_MAX_RAW_BYTES : Int = 20971520
@@ -137,14 +136,57 @@ fn flatten_alpha_white(rgba : Bytes) -> Unit {
   }
 }
 
-fn scale_rgba(rgba : Bytes,w : Int,h : Int,max_dim : Int) -> Result[(Int,Int,Bytes),String] {
+/// Pure-integer area-box downscaler for opaque RGBA8 buffers (`dst <= src`).
+/// Avoids floating-point math / libm while producing clean anti-aliased shrinks.
+fn scale_rgba(rgba : Bytes,w : Int,h : Int,max_dim : Int) -> (Int,Int,Bytes) {
   let (dst_w,dst_h) = fit_dimensions(w,h,max_dim)
-  if dst_w==w && dst_h==h { return Ok((w,h,rgba)) }
-  let rlimits = image_resize::ResizeLimits::{max_pixels:IMAGE_DECODE_MAX_PIXELS,max_working_bytes:268435456}
-  match image_resize::resize_rgba_with_limits(rgba,w,h,dst_w,dst_h,image_resize::FilterType::Triangle,true,rlimits) {
-    Ok(scaled) => Ok((dst_w,dst_h,scaled))
-    Err(e) => Err("image resize failed: "+e.to_string())
+  if dst_w==w && dst_h==h { return (w,h,rgba) }
+  let out = Bytes::new(dst_w*dst_h*4)
+  let sw = w.to_int64()
+  let sh = h.to_int64()
+  let dw = dst_w.to_int64()
+  let dh = dst_h.to_int64()
+  let mut dy = 0
+  while dy<dst_h {
+    let y0 = (dy.to_int64()*sh/dh).to_int()
+    let mut y1 = ((dy.to_int64()+1L)*sh/dh).to_int()
+    if y1<=y0 { y1=y0+1 }
+    if y1>h { y1=h }
+    let mut dx = 0
+    while dx<dst_w {
+      let x0 = (dx.to_int64()*sw/dw).to_int()
+      let mut x1 = ((dx.to_int64()+1L)*sw/dw).to_int()
+      if x1<=x0 { x1=x0+1 }
+      if x1>w { x1=w }
+      let mut r_sum = 0L
+      let mut g_sum = 0L
+      let mut b_sum = 0L
+      let mut count = 0L
+      let mut sy = y0
+      while sy<y1 {
+        let row_off = sy*w*4
+        let mut sx = x0
+        while sx<x1 {
+          let p = row_off+sx*4
+          r_sum+=rgba[p].to_int().to_int64()
+          g_sum+=rgba[p+1].to_int().to_int64()
+          b_sum+=rgba[p+2].to_int().to_int64()
+          count+=1L
+          sx+=1
+        }
+        sy+=1
+      }
+      let di = (dy*dst_w+dx)*4
+      let half = count/2L
+      out[di]=((r_sum+half)/count).to_int().to_byte()
+      out[di+1]=((g_sum+half)/count).to_int().to_byte()
+      out[di+2]=((b_sum+half)/count).to_int().to_byte()
+      out[di+3]=(255).to_byte()
+      dx+=1
+    }
+    dy+=1
   }
+  (dst_w,dst_h,out)
 }
 
 /// Keep images at or below `IMAGE_TARGET_BYTES` verbatim. Larger images (up to
@@ -159,15 +201,15 @@ pub fn normalize_image(mime : String,raw : Bytes) -> Result[NormalizedImage,Stri
     Ok(v) => v
     Err(e) => return Err("image exceeds 3 MiB and could not be compressed ("+e+")")
   }
-  let (w1,h1,buf1) = scale_rgba(decoded,orig_w,orig_h,IMAGE_MAX_DIMENSION)?
-  flatten_alpha_white(buf1)
+  flatten_alpha_white(decoded)
+  let (w1,h1,buf1) = scale_rgba(decoded,orig_w,orig_h,IMAGE_MAX_DIMENSION)
   if jpeg::encode_rgba(w1,h1,buf1,quality=85) is Ok(enc85) && enc85.length()<=IMAGE_TARGET_BYTES {
     return Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc85,resized:true,original_width:orig_w,original_height:orig_h,width:w1,height:h1})
   }
   if jpeg::encode_rgba(w1,h1,buf1,quality=70) is Ok(enc70) && enc70.length()<=IMAGE_TARGET_BYTES {
     return Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc70,resized:true,original_width:orig_w,original_height:orig_h,width:w1,height:h1})
   }
-  let (w2,h2,buf2) = scale_rgba(buf1,w1,h1,IMAGE_FALLBACK_DIMENSION)?
+  let (w2,h2,buf2) = scale_rgba(buf1,w1,h1,IMAGE_FALLBACK_DIMENSION)
   match jpeg::encode_rgba(w2,h2,buf2,quality=70) {
     Ok(enc_small) if enc_small.length()<=IMAGE_TARGET_BYTES => {
       Ok(NormalizedImage::{mime:"image/jpeg",bytes:enc_small,resized:true,original_width:orig_w,original_height:orig_h,width:w2,height:h2})

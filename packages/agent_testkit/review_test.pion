@@ -340,3 +340,34 @@ fn envelope_action_promotion_case() -> Result[Unit,String] {
 test "review_call_envelope_action_promotes_exact_enum" {
   if envelope_action_promotion_case() is Err(e) { panic(e) }
 }
+
+fn call_placeholder_tool_case() -> Result[Unit,String] {
+  let v = virtual()
+  let r = open(v,"")?
+  r.handle(input("prompt",1L))?
+  // Models occasionally set tool="call" and put the real tool name (or wire alias) in action.
+  let c1 = c::obj([("id",c::str("cp-1")),("name",c::str("call")),("arguments",c::str("{\"tool\":\"call\",\"action\":\"file_read\",\"arguments\":{\"path\":\"a.txt\"}}"))])
+  let c2 = c::obj([("id",c::str("cp-2")),("name",c::str("call")),("arguments",c::str("{\"tool\":\"call\",\"action\":\"shell.run\",\"arguments\":{\"command\":\"echo ok\"},\"wait\":120}"))])
+  let c3 = c::obj([("id",c::str("cp-3")),("name",c::str("call")),("arguments",c::str("{\"tool\":\"call\",\"action\":\"not_a_real_tool\",\"arguments\":{}}"))])
+  reply(r,Ok(c::obj([("assistant_text",c::str("")),("provider_calls",c::arr([c1,c2,c3])),("usage",c::obj([("input_tokens",c::num(25L))]))])))?
+  require(v.jobs.length()==2,"registered tool names inside action unwrapped from tool=call")
+  let inv0 = c::field(v.jobs[0],"inv")
+  let inv1 = c::field(v.jobs[1],"inv")
+  require(c::text(inv0,"tool")=="file.read" && c::text(c::field(inv0,"arguments"),"path")=="a.txt","wire alias file_read unwrapped")
+  require(c::text(inv1,"tool")=="shell.run" && c::count(inv1,"wait")==120L,"shell.run unwrapped keeping wait")
+  let mut saw_unknown = false
+  for entry in r.log.state.entries {
+    if c::text(entry,"role")=="assistant" {
+      for inv in c::items(entry,"invocations") {
+        if c::text(inv,"provider_id")=="cp-3" && c::text(inv,"error")=="Unknown tool" { saw_unknown=true }
+      }
+    }
+  }
+  require(saw_unknown,"unregistered action stays Unknown tool")
+  r.log.close()
+  Ok(())
+}
+
+test "review_call_tool_placeholder_unwraps_registered_action" {
+  if call_placeholder_tool_case() is Err(e) { panic(e) }
+}

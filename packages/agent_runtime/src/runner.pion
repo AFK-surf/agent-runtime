@@ -257,6 +257,18 @@ pub fn canonical_tool_name(name : String) -> String { m::canonical_name(name) }
 fn canonical_envelope(r : Runner,args : json::Json,catalog : m::ToolCatalog) -> json::Json {
   if args.as_obj().is_none() { return args }
   let tool = c::text(args,"tool")
+  // Some models put the literal outer function name `"call"` in `tool` and
+  // place the actual registered tool name (canonical or native wire alias) in
+  // `action`. Unwrap only when `"call"` itself is unregistered, `action`
+  // resolves to a registered tool, and `arguments` is an object.
+  if tool=="call" && r.registry.definitions.get("call").is_none() {
+    let action = c::text(args,"action").trim()
+    let target = envelope_target(r,action,catalog)
+    let arguments = c::field(args,"arguments")
+    if action!="" && r.registry.definitions.get(target).is_some() && arguments.as_obj().is_some() {
+      return c::put(c::put(args,"tool",c::str(target)),"action",c::str(auto_action(target,arguments)))
+    }
+  }
   let canon = envelope_target(r,tool,catalog)
   if canon==tool { args } else { c::put(args,"tool",c::str(canon)) }
 }
